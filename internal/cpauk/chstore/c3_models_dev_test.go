@@ -229,3 +229,46 @@ func TestModelsDevFeedPricesKiroWithBedrockFallback(t *testing.T) {
 		t.Fatalf("kiro prices with binding = %v", prices)
 	}
 }
+
+func TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback(t *testing.T) {
+	client := &http.Client{Transport: modelsDevTransport(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{
+			"google":{"models":{
+				"gemini-4-neon":{"id":"gemini-4-neon","cost":{"input":2,"output":12,"cache_read":0.2}},
+				"gemini-3.8-flash":{"id":"gemini-3.8-flash","cost":{"input":0.5,"output":3}},
+				"imagen-5":{"id":"imagen-5","cost":{"input":1,"output":1}}
+			}},
+			"antigravity-catalog":{"models":{"gemini-4-neon-high":{"id":"gemini-4-neon-high","cost":{"input":9,"output":9}}}}
+		}`))}, nil
+	})}
+	fetch := func(bindings []CatalogBinding) map[string]model.NanoUSD {
+		catalog, err := modelsDevFetcher{client: client, bindings: bindings}.Fetch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateFetchedCatalog(catalog.Rules, catalog.Digest); err != nil {
+			t.Fatal(err)
+		}
+		prices := make(map[string]model.NanoUSD)
+		for _, rule := range catalog.Rules {
+			if rule.Provider == "antigravity" {
+				prices[rule.Model] = *rule.InputPerMillion
+			}
+		}
+		return prices
+	}
+	prices := fetch(nil)
+	for _, id := range []string{"gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"} {
+		if prices[id] != 2_000_000_000 {
+			t.Fatalf("antigravity %s = %v, want Google gemini-4-neon input price", id, prices[id])
+		}
+	}
+	if prices["gemini-3.8-flash-low"] != 500_000_000 || len(prices) != 10 {
+		t.Fatalf("antigravity prices = %v", prices)
+	}
+	// An explicit Antigravity catalog binding keeps precedence over the Google fallback.
+	prices = fetch([]CatalogBinding{{Provider: "antigravity", Catalog: "antigravity-catalog"}})
+	if prices["gemini-4-neon-high"] != 9_000_000_000 || prices["gemini-4-neon-low"] != 2_000_000_000 {
+		t.Fatalf("antigravity prices with binding = %v", prices)
+	}
+}

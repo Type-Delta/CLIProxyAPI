@@ -1543,6 +1543,16 @@ precedence within catalog pricing. Existing events keep their stored cost until 
 reprice job runs (`internal/cpauk/store/pricing_discovery.go`,
 `TestModelsDevFeedPricesKiroWithBedrockFallback`).
 
+Antigravity Gemini models use Google rates from the models.dev `google` catalog when
+no other catalog rule covers the model. Each `gemini-*` ID is priced as-is and with
+Antigravity's `-low`, `-medium`, `-high` and `-xhigh` effort suffixes, because effort
+does not change token rates. An explicit `antigravity` catalog binding takes
+precedence. IDs with no Google counterpart, such as `gemini-3-flash` (models.dev only
+lists `gemini-3-flash-preview`), stay unpriced. Both the SQLite and ClickHouse stores
+build this fallback (`TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback`).
+On 2026-11-30, the live models.dev feed priced 13 of the 14 Antigravity Gemini models
+the production deployment listed as missing.
+
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/kiro_executor.go` retains shared once-only usage and final-wire model/profile context lookup; schema guidance is included in the shared estimator representation. Reported-zero, estimated usage, streamed correction, credits/pricing and model-catalog tests pass.
 
 Context-accounting regressions cover all three public protocols in both response

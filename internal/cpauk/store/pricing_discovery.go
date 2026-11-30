@@ -483,6 +483,11 @@ func (f modelsDevFetcher) Fetch(ctx context.Context) (PricingCatalog, error) {
 		return PricingCatalog{}, err
 	}
 	rules = append(rules, kiroRules...)
+	antigravityRules, err := antigravityGoogleFallbackRules(providers[googleModelsDevProvider], rules)
+	if err != nil {
+		return PricingCatalog{}, err
+	}
+	rules = append(rules, antigravityRules...)
 	sort.Slice(rules, func(i, j int) bool {
 		if rules[i].Provider != rules[j].Provider {
 			return rules[i].Provider < rules[j].Provider
@@ -538,7 +543,8 @@ type modelsDevProviderMapping struct {
 }
 
 // Provider mappings are deliberately explicit. Custom OpenAI-compatible
-// providers and Antigravity are not guessed into a vendor catalog.
+// providers are not guessed into a vendor catalog; Antigravity and Kiro only get
+// the narrow fallbacks below.
 var modelsDevProviderMappings = []modelsDevProviderMapping{
 	{cpa: "openai", modelsDev: "openai"},
 	{cpa: "codex", modelsDev: "openai"},
@@ -602,6 +608,49 @@ func kiroBedrockFallbackRules(bedrock modelsDevProvider, existing []aggregate.Pr
 		}
 		rule.ID = "models.dev:kiro:" + bedrockModelsDevProvider + ":" + bedrockID
 		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+
+const googleModelsDevProvider = "google"
+
+// antigravityEffortSuffixes are the reasoning-effort variants Antigravity appends to
+// a Gemini model ID (gemini-4-neon-high). Token prices do not depend on effort.
+var antigravityEffortSuffixes = []string{"", "-low", "-medium", "-high", "-xhigh"}
+
+// antigravityGoogleFallbackRules prices Antigravity's Gemini models with Google's
+// rates when no other catalog rule covers the model. Each Google "gemini-*" ID is
+// priced as-is and with every effort suffix; other Google models are not served by
+// Antigravity and are skipped.
+func antigravityGoogleFallbackRules(google modelsDevProvider, existing []aggregate.PricingRule) ([]aggregate.PricingRule, error) {
+	covered := make(map[string]struct{})
+	for _, rule := range existing {
+		if rule.Provider == "antigravity" && rule.Model != "" {
+			covered[rule.Model] = struct{}{}
+		}
+	}
+	rules := make([]aggregate.PricingRule, 0)
+	for modelID, entry := range google.Models {
+		if entry.ID == "" {
+			entry.ID = modelID
+		}
+		base := entry.ID
+		if !strings.HasPrefix(base, "gemini-") {
+			continue
+		}
+		for _, suffix := range antigravityEffortSuffixes {
+			variant := entry
+			variant.ID = base + suffix
+			if _, ok := covered[variant.ID]; ok {
+				continue
+			}
+			rule, err := modelsDevRule("antigravity", variant)
+			if err != nil {
+				return nil, err
+			}
+			rule.ID = "models.dev:antigravity:" + googleModelsDevProvider + ":" + variant.ID
+			rules = append(rules, rule)
+		}
 	}
 	return rules, nil
 }
