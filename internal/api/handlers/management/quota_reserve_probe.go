@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/tidwall/gjson"
 )
@@ -39,12 +40,26 @@ var (
 		"Authorization": "Bearer $TOKEN$",
 		"Accept":        "application/json",
 	}
+	// Keep in sync with ANTIGRAVITY_REQUEST_HEADERS and ANTIGRAVITY_QUOTA_URLS in CPAMC.
+	quotaReserveAntigravityHeaders = map[string]string{
+		"Authorization": "Bearer $TOKEN$",
+		"Content-Type":  "application/json",
+		"User-Agent":    "antigravity/hub/2.23.0 darwin/arm64",
+	}
+	quotaReserveAntigravityURLs = []string{
+		"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+		"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
+		"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+	}
 )
 
 // QuotaReserveBars is the coreauth.QuotaReserveProber for supported providers.
 func (h *Handler) QuotaReserveBars(ctx context.Context, auth *coreauth.Auth) ([]coreauth.QuotaReserveBar, error) {
 	if h == nil || auth == nil {
 		return nil, fmt.Errorf("quota reserve probe unavailable")
+	}
+	if isAntigravityQuotaReserveAuth(auth) {
+		return h.antigravityQuotaReserveProbe(ctx, auth)
 	}
 	switch coreauth.QuotaRecoveryProviderForAuth(auth) {
 	case "claude":
@@ -86,14 +101,18 @@ func (h *Handler) QuotaReserveBars(ctx context.Context, auth *coreauth.Auth) ([]
 }
 
 func (h *Handler) quotaReserveFetch(ctx context.Context, auth *coreauth.Auth, targetURL string, headers map[string]string) ([]byte, error) {
+	return h.quotaReserveRequest(ctx, auth, http.MethodGet, targetURL, headers, "")
+}
+
+func (h *Handler) quotaReserveRequest(ctx context.Context, auth *coreauth.Auth, method, targetURL string, headers map[string]string, body string) ([]byte, error) {
 	parsedURL, errParse := url.Parse(targetURL)
 	if errParse != nil || parsedURL.Host == "" {
 		return nil, fmt.Errorf("invalid usage URL")
 	}
 	headers = cloneStringMap(headers)
-	key := buildQuotaCacheKey(h, auth, http.MethodGet, parsedURL, "", headers, "")
+	key := buildQuotaCacheKey(h, auth, method, parsedURL, "", headers, body)
 	outcome := h.getQuotaCache().do(ctx, key, func(requestContext context.Context) quotaCallOutcome {
-		return h.executeAPICall(requestContext, http.MethodGet, targetURL, "", auth, "", headers, "")
+		return h.executeAPICall(requestContext, method, targetURL, "", auth, "", headers, body)
 	})
 	if outcome.outerError != "" {
 		return nil, fmt.Errorf("usage request failed: %s", outcome.outerError)
@@ -114,6 +133,16 @@ func (h *Handler) applyQuotaReserveFromQuotaRead(ctx context.Context, auth *core
 		bars []coreauth.QuotaReserveBar
 		err  error
 	)
+	if isAntigravityQuotaReserveAuth(auth) {
+		if !isAntigravityQuotaURL(parsedURL) {
+			return
+		}
+		bars, err = antigravityQuotaReserveBars(body)
+		if err == nil {
+			h.authManager.ApplyQuotaReserveBarsWithContext(ctx, auth, bars)
+		}
+		return
+	}
 	switch coreauth.QuotaRecoveryProviderForAuth(auth) {
 	case "claude":
 		if !exactQuotaURL(parsedURL, claudeUsageQuotaURL, claudeResetGrantsQuotaURL) {
@@ -500,4 +529,82 @@ func codexQuotaReserveAccountID(auth *coreauth.Auth) string {
 	}
 	value, _ := auth.Metadata["account_id"].(string)
 	return strings.TrimSpace(value)
+}
+
+func isAntigravityQuotaReserveAuth(auth *coreauth.Auth) bool {
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity")
+}
+
+// antigravityQuotaReserveProbe mirrors CPAMC's Antigravity quota read: hosts are tried
+// in order and bars are merged until one response reports a Gemini pool, because the
+// daily hosts can answer with a partial Claude/GPT-only summary.
+func (h *Handler) antigravityQuotaReserveProbe(ctx context.Context, auth *coreauth.Auth) ([]coreauth.QuotaReserveBar, error) {
+	projectID := authProjectID(auth)
+	if projectID == "" {
+		return nil, fmt.Errorf("antigravity credential has no project_id")
+	}
+	payload := ojson.NewDoc([]byte(`{}`))
+	if errSet := payload.Set("project", projectID); errSet != nil {
+		return nil, fmt.Errorf("encode Antigravity quota request: %w", errSet)
+	}
+	requestBody := payload.String()
+	var (
+		bars      []coreauth.QuotaReserveBar
+		seen      = make(map[string]bool)
+		hasGemini bool
+		lastErr   error
+	)
+	for _, targetURL := range quotaReserveAntigravityURLs {
+		body, errFetch := h.quotaReserveRequest(ctx, auth, http.MethodPost, targetURL, quotaReserveAntigravityHeaders, requestBody)
+		if errFetch != nil {
+			lastErr = errFetch
+			continue
+		}
+		parsed, errParse := antigravityQuotaReserveBars(body)
+		if errParse != nil {
+			lastErr = errParse
+			continue
+		}
+		for _, bar := range parsed {
+			if !seen[bar.ID] {
+				seen[bar.ID] = true
+				bars = append(bars, bar)
+				hasGemini = hasGemini || strings.HasPrefix(bar.ID, "gemini-")
+			}
+		}
+		if hasGemini {
+			break
+		}
+	}
+	if len(bars) == 0 {
+		if lastErr == nil {
+			lastErr = fmt.Errorf("Antigravity quota response had no buckets")
+		}
+		return nil, lastErr
+	}
+	return bars, nil
+}
+
+// antigravityQuotaReserveBars mirrors buildAntigravityQuotaGroups: one bar per bucket,
+// keyed by its upstream bucketId (e.g. "gemini-5h", "3p-weekly").
+func antigravityQuotaReserveBars(body []byte) ([]coreauth.QuotaReserveBar, error) {
+	if !ojson.ValidBytes(body) {
+		return nil, fmt.Errorf("decode Antigravity quota response: invalid JSON")
+	}
+	var bars []coreauth.QuotaReserveBar
+	for _, group := range ojson.ParseBytes(body).Get("groups").Array() {
+		for _, bucket := range group.Get("buckets").Array() {
+			id := strings.TrimSpace(firstQuotaValue(bucket, "bucketId", "bucket_id").String())
+			fraction, ok := parseNumericFraction(firstQuotaValue(bucket, "remainingFraction", "remaining_fraction"))
+			if id == "" || !ok {
+				continue
+			}
+			bars = append(bars, coreauth.QuotaReserveBar{
+				ID:               id,
+				RemainingPercent: clampRemaining(fraction * 100),
+				ResetAt:          quotaResetTime(firstQuotaValue(bucket, "resetTime", "reset_time")),
+			})
+		}
+	}
+	return bars, nil
 }

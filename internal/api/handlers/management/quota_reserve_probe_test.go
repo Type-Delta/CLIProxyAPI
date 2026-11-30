@@ -103,3 +103,28 @@ func TestKiroQuotaReserveBarsMatchCPAMCIDs(t *testing.T) {
 		t.Fatalf("bars = %v, want %v", got, want)
 	}
 }
+
+func TestAntigravityQuotaReserveBarsMatchCPAMCIDs(t *testing.T) {
+	body := []byte(`{"groups": [
+		{"displayName": "Gemini Models", "buckets": [
+			{"bucketId": "gemini-weekly", "window": "weekly", "resetTime": "2026-12-06T17:10:09Z", "remainingFraction": 0.75},
+			{"bucketId": "gemini-5h", "window": "5h", "resetTime": "2026-11-30T08:16:27Z", "remainingFraction": 0}
+		]},
+		{"displayName": "Claude and GPT models", "buckets": [
+			{"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1},
+			{"bucketId": "3p-5h", "window": "5h", "remainingFraction": "0.5"},
+			{"window": "daily", "remainingFraction": 0.2}
+		]}
+	]}`)
+	bars, err := antigravityQuotaReserveBars(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"gemini-weekly": 75, "gemini-5h": 0, "3p-weekly": 100, "3p-5h": 50}
+	if got := barSummary(bars); !reflect.DeepEqual(got, want) {
+		t.Fatalf("bars = %v, want %v", got, want)
+	}
+	if bars[0].ResetAt.IsZero() || !bars[2].ResetAt.IsZero() {
+		t.Fatalf("reset times = %v / %v", bars[0].ResetAt, bars[2].ResetAt)
+	}
+}

@@ -19,7 +19,8 @@ import (
 // "zai-hour-5") and the minimum remaining percent that bar may reach. When CPA
 // observes a bar at or below its reserve, applicable models are withheld from
 // routing until that bar resets, except for client keys on its bypass list.
-// Claude's Fable, Opus and Sonnet bars apply only to their model family.
+// Claude's Fable, Opus and Sonnet bars apply only to their model family, and
+// Antigravity's per-group bars only to that group's models.
 //
 // OAuth credentials store reserves in auth-file metadata ("quota_reserve",
 // "quota_reserve_bypass_keys"). Config API-key entries store them as "quota-reserve"
@@ -353,20 +354,11 @@ func (m *Manager) quotaReserveHeldUntil(auth *Auth, keyID string, model ...strin
 	if !held {
 		return time.Time{}, false
 	}
-	if strings.EqualFold(auth.Provider, "claude") && len(model) > 0 && strings.TrimSpace(model[0]) != "" {
+	if scope := strings.ToLower(auth.Provider); (scope == "claude" || scope == "antigravity") && len(model) > 0 && strings.TrimSpace(model[0]) != "" {
 		upstream := strings.ToLower(m.applyAPIKeyModelAlias(auth, m.selectionModelKeyForAuth(auth, model[0])))
-		hits := state.Hits[:0]
+		hits := state.Hits[:0:0]
 		for _, hit := range state.Hits {
-			family := ""
-			switch hit.BarID {
-			case "seven-day-fable":
-				family = "fable"
-			case "seven-day-opus":
-				family = "opus"
-			case "seven-day-sonnet":
-				family = "sonnet"
-			}
-			if family == "" || strings.Contains(upstream, family) {
+			if quotaReserveBarAppliesToModel(auth.Provider, hit.BarID, upstream) {
 				hits = append(hits, hit)
 			}
 		}
@@ -384,6 +376,34 @@ func (m *Manager) quotaReserveHeldUntil(auth *Auth, keyID string, model ...strin
 		}
 	}
 	return state.Until, true
+}
+
+// quotaReserveBarAppliesToModel reports whether a held bar limits the given
+// upstream model. Claude's Fable, Opus and Sonnet bars cover their family only.
+// Antigravity buckets are per model group: "gemini-*" bars cover Gemini models and
+// "3p-*" bars cover the Claude and GPT group. Every other bar covers all models.
+func quotaReserveBarAppliesToModel(provider, barID, upstream string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "claude":
+		family := ""
+		switch barID {
+		case "seven-day-fable":
+			family = "fable"
+		case "seven-day-opus":
+			family = "opus"
+		case "seven-day-sonnet":
+			family = "sonnet"
+		}
+		return family == "" || strings.Contains(upstream, family)
+	case "antigravity":
+		switch {
+		case strings.HasPrefix(barID, "gemini-"):
+			return strings.HasPrefix(upstream, "gemini")
+		case strings.HasPrefix(barID, "3p-"):
+			return strings.HasPrefix(upstream, "claude") || strings.HasPrefix(upstream, "gpt")
+		}
+	}
+	return true
 }
 
 // hasHeldQuotaReserve reports whether any credential is currently held, so the

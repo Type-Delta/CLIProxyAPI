@@ -454,3 +454,31 @@ func TestRoutingTraceCooldownPrecedesQuotaReserve(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityReserveHoldsOnlyItsModelGroup(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	auth := &Auth{ID: "antigravity-reserve-group", Provider: "antigravity", Attributes: map[string]string{AttributeQuotaReserve: `{"gemini-weekly":30,"3p-5h":20}`}}
+	reset := time.Now().Add(time.Hour)
+	manager.ApplyQuotaReserveBars(auth, []QuotaReserveBar{
+		{ID: "gemini-weekly", RemainingPercent: 10, ResetAt: reset},
+		{ID: "3p-5h", RemainingPercent: 80, ResetAt: reset},
+	})
+	if !manager.quotaReserveHolds(auth, "", "gemini-3-pro") {
+		t.Fatal("Gemini reserve did not hold a Gemini model")
+	}
+	for _, model := range []string{"claude-sonnet-4-5", "gpt-oss-120b"} {
+		if manager.quotaReserveHolds(auth, "", model) {
+			t.Fatalf("Gemini reserve held %s", model)
+		}
+	}
+	manager.ApplyQuotaReserveBars(auth, []QuotaReserveBar{{ID: "3p-5h", RemainingPercent: 5, ResetAt: reset}})
+	if !manager.quotaReserveHolds(auth, "", "claude-sonnet-4-5") {
+		t.Fatal("Claude/GPT reserve did not hold a Claude model")
+	}
+	if manager.quotaReserveHolds(auth, "", "mistral-large") {
+		t.Fatal("Claude/GPT reserve held a model outside its group")
+	}
+	if !manager.quotaReserveHolds(auth, "") {
+		t.Fatal("credential-level check must still report the hold")
+	}
+}
