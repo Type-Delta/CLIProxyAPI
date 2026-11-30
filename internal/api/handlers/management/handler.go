@@ -47,7 +47,9 @@ type Handler struct {
 	configFilePath string
 	mu             sync.Mutex
 	// manualResetClaims holds one *sync.Mutex per credential ID; see lockManualResetClaim.
-	manualResetClaims        sync.Map
+	manualResetClaims sync.Map
+	// manualResetPoolLocks holds one *sync.Mutex per provider; see lockManualResetPool.
+	manualResetPoolLocks     sync.Map
 	authStatusMu             sync.Mutex
 	reloadMu                 sync.Mutex
 	reloadGeneration         uint64

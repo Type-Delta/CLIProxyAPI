@@ -131,7 +131,7 @@ func TestPatchManualResetArmedField(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			auth := &coreauth.Auth{Provider: test.provider, Metadata: map[string]any{manualResetArmedKey: true}}
-			err := applyAuthFileFieldsPatch(auth, map[string]json.RawMessage{manualResetArmedKey: json.RawMessage(test.body)}, authFileRequestRetryPatch{})
+			err := applyAuthFileFieldsPatch(auth, map[string]json.RawMessage{manualResetArmedKey: json.RawMessage(test.body)}, authFileRequestRetryPatch{}, false)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("error = %v, want %q", err, test.wantErr)
@@ -144,8 +144,31 @@ func TestPatchManualResetArmedField(t *testing.T) {
 		})
 	}
 	nested := &coreauth.Auth{Provider: "codex", Metadata: map[string]any{}}
-	if err := applyAuthFileFieldsPatch(nested, map[string]json.RawMessage{manualResetArmedKey + ".x": json.RawMessage(`true`)}, authFileRequestRetryPatch{}); err == nil {
+	if err := applyAuthFileFieldsPatch(nested, map[string]json.RawMessage{manualResetArmedKey + ".x": json.RawMessage(`true`)}, authFileRequestRetryPatch{}, false); err == nil {
 		t.Fatal("nested manual_reset_armed path was accepted")
+	}
+	if err := applyAuthFileFieldsPatch(nested, map[string]json.RawMessage{manualResetWaitForPoolKey: json.RawMessage(`true`)}, authFileRequestRetryPatch{}, false); err == nil {
+		t.Fatal("direct manual_reset_wait_for_pool patch was accepted")
+	}
+	// Arming with waitForPool sets the flag; re-arming while already armed preserves it; disarming clears both.
+	deferred := &coreauth.Auth{Provider: "codex", Metadata: map[string]any{}}
+	if err := applyAuthFileFieldsPatch(deferred, map[string]json.RawMessage{manualResetArmedKey: json.RawMessage(`true`)}, authFileRequestRetryPatch{}, true); err != nil {
+		t.Fatalf("deferred arm err = %v", err)
+	}
+	if !manualResetArmed(deferred) || !manualResetWaitForPool(deferred) {
+		t.Fatalf("armed=%t wait=%t", manualResetArmed(deferred), manualResetWaitForPool(deferred))
+	}
+	if err := applyAuthFileFieldsPatch(deferred, map[string]json.RawMessage{manualResetArmedKey: json.RawMessage(`true`)}, authFileRequestRetryPatch{}, false); err != nil {
+		t.Fatalf("idempotent re-arm err = %v", err)
+	}
+	if !manualResetWaitForPool(deferred) {
+		t.Fatal("re-arming an already-armed credential cleared manual_reset_wait_for_pool")
+	}
+	if err := applyAuthFileFieldsPatch(deferred, map[string]json.RawMessage{manualResetArmedKey: json.RawMessage(`false`)}, authFileRequestRetryPatch{}, false); err != nil {
+		t.Fatalf("disarm err = %v", err)
+	}
+	if manualResetArmed(deferred) || manualResetWaitForPool(deferred) {
+		t.Fatalf("after disarm armed=%t wait=%t", manualResetArmed(deferred), manualResetWaitForPool(deferred))
 	}
 }
 
@@ -526,4 +549,445 @@ func TestArmedResetIgnoresUnbypassableFiveHourReserve(t *testing.T) {
 	if len(upstream.claims) != 0 || !h.armedForTest(t, auth.ID) {
 		t.Fatalf("claims=%v armed=%t", upstream.claims, h.armedForTest(t, auth.ID))
 	}
+}
+
+func patchArmViaV8(t *testing.T, h *Handler, name string, armed any) int {
+	t.Helper()
+	raw, errMarshal := json.Marshal(map[string]any{"name": name, manualResetArmedKey: armed})
+	if errMarshal != nil {
+		t.Fatalf("Marshal() error = %v", errMarshal)
+	}
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodPatch, "/credentials/fields", strings.NewReader(string(raw)))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	ctx.Set(ConfigV8ContextKey, true)
+	h.PatchAuthFileFields(ctx)
+	return rec.Code
+}
+
+func TestArmedWhenAlreadyExhaustedWaitsUntilNoOtherSameTypeAvailable(t *testing.T) {
+	upstream := &armingUpstream{}
+	newGSRProbeFixture(t, upstream)
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	// Target Claude credential (Max tier, priority 10), not yet armed.
+	target, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "claude-a.json",
+		FileName:   "claude-a.json",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/claude-a.json", "api_key": "token-a", "plan_type": "max_20x", "priority": "10"},
+		Metadata:   map[string]any{"type": "claude"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	// Peer Claude credential with a different subscription tier and priority tier.
+	peer, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "claude-b.json",
+		FileName:   "claude-b.json",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/claude-b.json", "api_key": "token-b", "plan_type": "pro", "priority": "-5"},
+		Metadata:   map[string]any{"type": "claude"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	// Another provider's credential must not block a Claude reset.
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex-other.json",
+		FileName:   "codex-other.json",
+		Provider:   "codex",
+		Attributes: map[string]string{"path": "/tmp/codex-other.json", "api_key": "token-c"},
+		Metadata:   map[string]any{"type": "codex"},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	upstream.grants = claudeArmingStatus(100, true, time.Now().Add(72*time.Hour))
+	upstream.result = `{"result":"reset"}`
+
+	if code := patchArmViaV8(t, h, target.FileName, true); code != http.StatusOK {
+		t.Fatalf("arm status = %d", code)
+	}
+	armedTarget, _ := manager.GetByID(target.ID)
+	if !manualResetArmed(armedTarget) || !manualResetWaitForPool(armedTarget) {
+		t.Fatalf("armed=%t wait=%t, want both true", manualResetArmed(armedTarget), manualResetWaitForPool(armedTarget))
+	}
+
+	// Peer Claude credential (different tier) is available: must NOT trigger.
+	h.checkArmedManualReset(context.Background(), armedTarget)
+	if len(upstream.claims) != 0 || !h.armedForTest(t, target.ID) {
+		t.Fatalf("claimed while same-type peer was available: claims=%v armed=%t", upstream.claims, h.armedForTest(t, target.ID))
+	}
+
+	// Peer enters active cooldown -> no other Claude credential is available -> must trigger (Codex peer is ignored).
+	_, _, _ = manager.Modify(context.Background(), peer.ID, 0, func(current *coreauth.Auth) error {
+		current.Unavailable = true
+		current.NextRetryAfter = time.Now().Add(time.Hour)
+		return nil
+	})
+	h.checkArmedManualReset(context.Background(), armedTarget)
+	if len(upstream.claims) != 1 || h.armedForTest(t, target.ID) {
+		t.Fatalf("expected claim once no other Claude cred available: claims=%v armed=%t", upstream.claims, h.armedForTest(t, target.ID))
+	}
+	afterClaim, _ := manager.GetByID(target.ID)
+	if manualResetWaitForPool(afterClaim) {
+		t.Fatal("manual_reset_wait_for_pool still true after automatic claim")
+	}
+}
+
+func TestArmedWhenNotMetTriggersImmediatelyEvenWithOtherSameTypeAvailable(t *testing.T) {
+	upstream := &armingUpstream{}
+	newGSRProbeFixture(t, upstream)
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	target, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "claude-a.json",
+		FileName:   "claude-a.json",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/claude-a.json", "api_key": "token-a"},
+		Metadata:   map[string]any{"type": "claude"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if _, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "claude-b.json",
+		FileName:   "claude-b.json",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/claude-b.json", "api_key": "token-b"},
+		Metadata:   map[string]any{"type": "claude"},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	// Healthy when armed (40% weekly usage).
+	upstream.grants = claudeArmingStatus(40, false, time.Now().Add(72*time.Hour))
+	upstream.result = `{"result":"reset"}`
+	if code := patchArmViaV8(t, h, target.FileName, true); code != http.StatusOK {
+		t.Fatalf("arm status = %d", code)
+	}
+	armedTarget, _ := manager.GetByID(target.ID)
+	if !manualResetArmed(armedTarget) || manualResetWaitForPool(armedTarget) {
+		t.Fatalf("armed=%t wait=%t, want armed=true wait=false", manualResetArmed(armedTarget), manualResetWaitForPool(armedTarget))
+	}
+
+	// Later becomes exhausted while peer is still available: normal arming fires immediately.
+	h.quotaCache = newAPICallQuotaCache(nil)
+	upstream.grants = claudeArmingStatus(100, true, time.Now().Add(72*time.Hour))
+	h.checkArmedManualReset(context.Background(), armedTarget)
+	if len(upstream.claims) != 1 || h.armedForTest(t, target.ID) {
+		t.Fatalf("normal arm should claim immediately: claims=%v armed=%t", upstream.claims, h.armedForTest(t, target.ID))
+	}
+}
+
+func TestDeferredCodexArmWaitsForPeerAndRespectsUnbypassableReserve(t *testing.T) {
+	const liveKey = "live-key"
+	upstream := &armingUpstream{}
+	newGSRProbeFixture(t, upstream)
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.APIKeys = []config.APIKeyEntry{{Key: liveKey}}
+	h := NewHandlerWithoutConfigFilePath(cfg, manager)
+
+	target, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex-a.json",
+		FileName:   "codex-a.json",
+		Provider:   "codex",
+		Attributes: map[string]string{"path": "/tmp/codex-a.json", "api_key": "token-a", "plan_type": "pro"},
+		Metadata:   map[string]any{"type": "codex"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	bypassRaw, _ := json.Marshal([]string{config.APIKeyID(liveKey)})
+	peer, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+		ID:       "codex-b.json",
+		FileName: "codex-b.json",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"path":                                   "/tmp/codex-b.json",
+			"api_key":                                "token-b",
+			"plan_type":                              "plus",
+			coreauth.AttributeQuotaReserve:           `{"weekly":30}`,
+			coreauth.AttributeQuotaReserveBypassKeys: string(bypassRaw),
+		},
+		Metadata: map[string]any{"type": "codex"},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+
+	reset := time.Now().Add(3 * time.Hour).Unix()
+	upstream.usage = fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_at":%d},`+
+		`"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":%d}}}`, reset, reset)
+	upstream.credits = fmt.Sprintf(`{"credits":[{"reset_type":"codex_rate_limits","status":"available","expires_at":%q}]}`, time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339))
+	upstream.result = `{"code":"reset"}`
+
+	if code := patchArmViaV8(t, h, target.FileName, true); code != http.StatusOK {
+		t.Fatalf("arm status = %d", code)
+	}
+	armedTarget, _ := manager.GetByID(target.ID)
+	if !manualResetWaitForPool(armedTarget) {
+		t.Fatal("expected wait_for_pool on already-exhausted Codex arm")
+	}
+
+	// Peer is held by a BYPASSABLE reserve -> still available -> deferred arm waits.
+	manager.ApplyQuotaReserveBars(peer, []coreauth.QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: time.Now().Add(2 * time.Hour)}})
+	h.checkArmedManualReset(context.Background(), armedTarget)
+	if len(upstream.claims) != 0 {
+		t.Fatalf("claimed while peer reserve was bypassable: %v", upstream.claims)
+	}
+
+	// Remove the bypass key so peer's reserve is unbypassable -> peer is unavailable -> deferred arm triggers.
+	_, _, _ = manager.Modify(context.Background(), peer.ID, 0, func(current *coreauth.Auth) error {
+		delete(current.Attributes, coreauth.AttributeQuotaReserveBypassKeys)
+		return nil
+	})
+	h.checkArmedManualReset(context.Background(), armedTarget)
+	if len(upstream.claims) != 1 || h.armedForTest(t, target.ID) {
+		t.Fatalf("expected claim once peer reserve became unbypassable: claims=%v armed=%t", upstream.claims, h.armedForTest(t, target.ID))
+	}
+}
+
+func TestDeferredArmStillClaimsExpiringOffer(t *testing.T) {
+	h, auth, upstream := newArmingHandler(t, "codex", nil)
+	_, _, _ = h.authManager.Modify(context.Background(), auth.ID, 0, func(current *coreauth.Auth) error {
+		current.Metadata[manualResetWaitForPoolKey] = true
+		return nil
+	})
+	if _, errRegister := h.authManager.Register(context.Background(), &coreauth.Auth{
+		ID:         "codex-peer",
+		Provider:   "codex",
+		Attributes: map[string]string{"api_key": "peer-token"},
+	}); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	reset := time.Now().Add(3 * time.Hour).Unix()
+	upstream.usage = fmt.Sprintf(`{"rate_limit":{"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_at":%d},`+
+		`"secondary_window":{"used_percent":100,"limit_window_seconds":604800,"reset_at":%d}}}`, reset, reset)
+	upstream.credits = fmt.Sprintf(`{"credits":[{"reset_type":"codex_rate_limits","status":"available","expires_at":%q}]}`, time.Now().Add(10*time.Minute).UTC().Format(time.RFC3339))
+	upstream.result = `{"code":"reset"}`
+
+	armedAuth, _ := h.authManager.GetByID(auth.ID)
+	h.checkArmedManualReset(context.Background(), armedAuth)
+	if len(upstream.claims) != 1 || h.armedForTest(t, auth.ID) {
+		t.Fatalf("expiring offer should still claim: claims=%v armed=%t", upstream.claims, h.armedForTest(t, auth.ID))
+	}
+}
+
+func TestTwoDeferredArmedCredentialsOnlyResetOneWhenPoolExhausted(t *testing.T) {
+	upstream := &armingUpstream{}
+	newGSRProbeFixture(t, upstream)
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	reg := func(id string) *coreauth.Auth {
+		a, err := manager.Register(context.Background(), &coreauth.Auth{
+			ID:             id,
+			FileName:       id,
+			Provider:       "claude",
+			Unavailable:    true,
+			NextRetryAfter: time.Now().Add(time.Hour),
+			Attributes:     map[string]string{"path": "/tmp/" + id, "api_key": "token-" + id},
+			Metadata:       map[string]any{"type": "claude", manualResetArmedKey: true, manualResetWaitForPoolKey: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	first := reg("claude-1.json")
+	second := reg("claude-2.json")
+
+	upstream.grants = claudeArmingStatus(100, true, time.Now().Add(72*time.Hour))
+	upstream.result = `{"result":"reset"}`
+
+	// First claims and reconciles back to available; second then sees first is available and waits.
+	h.checkArmedManualReset(context.Background(), first)
+	h.checkArmedManualReset(context.Background(), second)
+	if len(upstream.claims) != 1 {
+		t.Fatalf("claims = %d, want 1 (second should wait once first recovered)", len(upstream.claims))
+	}
+	if h.armedForTest(t, first.ID) || !h.armedForTest(t, second.ID) {
+		t.Fatalf("first armed=%t second armed=%t, want false/true", h.armedForTest(t, first.ID), h.armedForTest(t, second.ID))
+	}
+}
+
+func TestClaudeModelSpecificReserveDoesNotMakePeerUnavailable(t *testing.T) {
+	h, auth, upstream := newArmingHandler(t, "claude", nil)
+	_, _, _ = h.authManager.Modify(context.Background(), auth.ID, 0, func(current *coreauth.Auth) error {
+		current.Metadata[manualResetWaitForPoolKey] = true
+		return nil
+	})
+	peer, errRegister := h.authManager.Register(context.Background(), &coreauth.Auth{
+		ID:         "claude-peer",
+		Provider:   "claude",
+		Attributes: map[string]string{"api_key": "peer-token", coreauth.AttributeQuotaReserve: `{"seven-day-opus":30}`},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	h.authManager.ApplyQuotaReserveBars(peer, []coreauth.QuotaReserveBar{{ID: "seven-day-opus", RemainingPercent: 10, ResetAt: time.Now().Add(2 * time.Hour)}})
+
+	upstream.grants = claudeArmingStatus(100, true, time.Now().Add(72*time.Hour))
+	upstream.result = `{"result":"reset"}`
+	armedAuth, _ := h.authManager.GetByID(auth.ID)
+	h.checkArmedManualReset(context.Background(), armedAuth)
+	if len(upstream.claims) != 0 || !h.armedForTest(t, auth.ID) {
+		t.Fatalf("peer with only model-specific reserve is still available: claims=%v armed=%t", upstream.claims, h.armedForTest(t, auth.ID))
+	}
+}
+
+func TestTwoDeferredArmedCredentialsConcurrentOnlyResetOne(t *testing.T) {
+	upstream := &armingUpstream{}
+	newGSRProbeFixture(t, upstream)
+	manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+
+	reg := func(id string) *coreauth.Auth {
+		a, err := manager.Register(context.Background(), &coreauth.Auth{
+			ID:             id,
+			FileName:       id,
+			Provider:       "claude",
+			Unavailable:    true,
+			NextRetryAfter: time.Now().Add(time.Hour),
+			Attributes:     map[string]string{"path": "/tmp/" + id, "api_key": "token-" + id},
+			Metadata:       map[string]any{"type": "claude", manualResetArmedKey: true, manualResetWaitForPoolKey: true},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	first := reg("claude-c1.json")
+	second := reg("claude-c2.json")
+
+	upstream.grants = claudeArmingStatus(100, true, time.Now().Add(72*time.Hour))
+	upstream.result = `{"result":"reset"}`
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		h.checkArmedManualReset(context.Background(), first)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		h.checkArmedManualReset(context.Background(), second)
+	}()
+	close(start)
+	wg.Wait()
+
+	if len(upstream.claims) != 1 {
+		t.Fatalf("concurrent deferred claims = %d, want 1", len(upstream.claims))
+	}
+	a1, _ := manager.GetByID(first.ID)
+	a2, _ := manager.GetByID(second.ID)
+	armedCount := 0
+	if manualResetArmed(a1) {
+		armedCount++
+	} else if manualResetWaitForPool(a1) {
+		t.Fatal("claimed credential kept manual_reset_wait_for_pool")
+	}
+	if manualResetArmed(a2) {
+		armedCount++
+	} else if manualResetWaitForPool(a2) {
+		t.Fatal("claimed credential kept manual_reset_wait_for_pool")
+	}
+	if armedCount != 1 {
+		t.Fatalf("armedCount = %d, want 1", armedCount)
+	}
+}
+
+func TestPatchArmAndReserveInSameRequestUsesNewReserveState(t *testing.T) {
+	const liveKey = "live-bypass-key"
+	patchFields := func(h *Handler, body map[string]any) int {
+		raw, errMarshal := json.Marshal(body)
+		if errMarshal != nil {
+			t.Fatalf("Marshal() error = %v", errMarshal)
+		}
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPatch, "/credentials/fields", strings.NewReader(string(raw)))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		ctx.Set(ConfigV8ContextKey, true)
+		h.PatchAuthFileFields(ctx)
+		return rec.Code
+	}
+
+	t.Run("adding unbypassable reserve in same PATCH defers arm", func(t *testing.T) {
+		upstream := &armingUpstream{}
+		newGSRProbeFixture(t, upstream)
+		manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+		target, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:         "claude-r1.json",
+			FileName:   "claude-r1.json",
+			Provider:   "claude",
+			Attributes: map[string]string{"path": "/tmp/claude-r1.json", "api_key": "token-r1"},
+			Metadata:   map[string]any{"type": "claude"},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		// 80% used = 20% remaining: not exhausted on its own, but held by the new 30% reserve.
+		upstream.grants = claudeArmingStatus(80, false, time.Now().Add(72*time.Hour))
+		code := patchFields(h, map[string]any{
+			"name":                         target.FileName,
+			manualResetArmedKey:            true,
+			coreauth.AttributeQuotaReserve: map[string]float64{"seven-day": 30},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("status = %d", code)
+		}
+		got, _ := manager.GetByID(target.ID)
+		if !manualResetArmed(got) || !manualResetWaitForPool(got) {
+			t.Fatalf("armed=%t wait=%t, want both true", manualResetArmed(got), manualResetWaitForPool(got))
+		}
+	})
+
+	t.Run("adding live bypass key in same PATCH clears deferred condition", func(t *testing.T) {
+		upstream := &armingUpstream{}
+		newGSRProbeFixture(t, upstream)
+		manager := coreauth.NewManager(&memoryAuthStore{}, nil, nil)
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		cfg.APIKeys = []config.APIKeyEntry{{Key: liveKey}}
+		h := NewHandlerWithoutConfigFilePath(cfg, manager)
+		target, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:       "claude-r2.json",
+			FileName: "claude-r2.json",
+			Provider: "claude",
+			Attributes: map[string]string{
+				"path":                         "/tmp/claude-r2.json",
+				"api_key":                      "token-r2",
+				coreauth.AttributeQuotaReserve: `{"seven-day":30}`,
+			},
+			Metadata: map[string]any{"type": "claude", coreauth.AttributeQuotaReserve: map[string]any{"seven-day": 30}},
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+		// Pre-populate reserve hold before the PATCH.
+		manager.ApplyQuotaReserveBars(target, []coreauth.QuotaReserveBar{{ID: "seven-day", RemainingPercent: 20, ResetAt: time.Now().Add(2 * time.Hour)}})
+		upstream.grants = claudeArmingStatus(80, false, time.Now().Add(72*time.Hour))
+		code := patchFields(h, map[string]any{
+			"name":                                   target.FileName,
+			manualResetArmedKey:                      true,
+			coreauth.AttributeQuotaReserveBypassKeys: []string{config.APIKeyID(liveKey)},
+		})
+		if code != http.StatusOK {
+			t.Fatalf("status = %d", code)
+		}
+		got, _ := manager.GetByID(target.ID)
+		if !manualResetArmed(got) || manualResetWaitForPool(got) {
+			t.Fatalf("armed=%t wait=%t, want armed=true wait=false", manualResetArmed(got), manualResetWaitForPool(got))
+		}
+	})
 }

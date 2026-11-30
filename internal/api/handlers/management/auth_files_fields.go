@@ -342,8 +342,24 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 
+	waitForPool := false
+	if raw, ok := req[manualResetArmedKey]; ok && strings.TrimSpace(string(raw)) == "true" && manualResetSupported(targetAuth) && !manualResetArmed(targetAuth) {
+		preview := targetAuth.Clone()
+		reserveEdited := false
+		for key := range req {
+			root := rootAuthFileField(strings.TrimSpace(key))
+			if root == coreauth.AttributeQuotaReserve || root == coreauth.AttributeQuotaReserveBypassKeys {
+				reserveEdited = true
+				break
+			}
+		}
+		if errPreview := applyAuthFileFieldsPatch(preview, req, requestRetryPatch, false); errPreview == nil {
+			waitForPool = h.manualResetConditionMetAtArm(ctx, preview, time.Now(), reserveEdited)
+		}
+	}
+
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
-		return applyAuthFileFieldsPatch(current, req, requestRetryPatch)
+		return applyAuthFileFieldsPatch(current, req, requestRetryPatch, waitForPool)
 	})
 	if errModify != nil {
 		var patchErr *authFileFieldPatchError
@@ -391,7 +407,7 @@ func (e *authFileFieldPatchError) Error() string {
 	return e.message
 }
 
-func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.RawMessage, requestRetryPatch authFileRequestRetryPatch) error {
+func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.RawMessage, requestRetryPatch authFileRequestRetryPatch, manualResetWaitForPool bool) error {
 	coreauth.NormalizeCredentialMetadata(targetAuth.Metadata)
 
 	changed := false
@@ -457,10 +473,20 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 				return &authFileFieldPatchError{message: manualResetArmedKey + " is only supported for Claude and Codex credentials"}
 			}
 			if armed {
-				targetAuth.Metadata[manualResetArmedKey] = true
+				if !manualResetArmed(targetAuth) {
+					targetAuth.Metadata[manualResetArmedKey] = true
+					if manualResetWaitForPool {
+						targetAuth.Metadata[manualResetWaitForPoolKey] = true
+					} else {
+						delete(targetAuth.Metadata, manualResetWaitForPoolKey)
+					}
+				}
 			} else {
 				delete(targetAuth.Metadata, manualResetArmedKey)
+				delete(targetAuth.Metadata, manualResetWaitForPoolKey)
 			}
+		} else if rootAuthFileField(fieldPath) == manualResetWaitForPoolKey {
+			return &authFileFieldPatchError{message: manualResetWaitForPoolKey + " is managed automatically"}
 		} else if fieldPath == "headers" {
 			applyAuthFileHeadersPatch(targetAuth, value)
 		} else if errSet := setAuthFileMetadataValue(targetAuth.Metadata, fieldPath, value); errSet != nil {

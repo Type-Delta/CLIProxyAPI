@@ -3269,6 +3269,8 @@ An administrator can arm a Claude or Codex auth-file credential with `PATCH /v8/
 - a reserve that no configured client key can bypass holds that bar and the reset refills it;
 - a usable grant or credit expires within 15 minutes.
 
+When an operator arms a credential whose weekly trigger condition is already met at arm time (weekly bar already spent or held by an unbypassable weekly reserve, evaluated against the patched reserve configuration when edited in the same request), CPA records `manual_reset_wait_for_pool` in auth-file metadata (managed automatically and cleared on disarm or automatic claim). In that deferred mode, checks are serialized per provider so concurrent deferred credentials cannot both claim before one recovers, and the weekly-bar trigger waits until no other credential of the same provider is available (ignoring subscription and priority tiers, and treating disabled, cooled-down, unavailable, or unbypassably whole-credential reserve-held peers as unavailable), while an expiring-soon offer still fires within 15 minutes so it is not lost. Arming a credential whose weekly trigger condition is not yet met keeps the immediate trigger behavior.
+
 Five-hour, monthly, and model-specific bars (such as Claude's weekly Fable bar) never trigger a claim, whether spent or held.
 
 Claude offers mirror CPAMC's claim blockers. The grant must be eligible, usable now, not paused, started, not in cooldown, and not a give-back with nothing to give back. A grant that requires the account to be at its limit is not claimable while a reserve holds the account above that limit. Codex credits refill the standard five-hour, weekly, and monthly bars. Among triggering offers, the one expiring soonest is spent.

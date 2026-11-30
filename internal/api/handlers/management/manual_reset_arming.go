@@ -26,9 +26,10 @@ import (
 // monthly and model-specific limits never trigger it. It is one-shot: CPA durably clears the flag before it
 // sends the claim and never re-arms, whatever the provider answers.
 const (
-	manualResetArmedKey   = "manual_reset_armed"
-	manualResetArmTick    = time.Minute
-	manualResetExpiryLead = 15 * time.Minute
+	manualResetArmedKey       = "manual_reset_armed"
+	manualResetWaitForPoolKey = "manual_reset_wait_for_pool"
+	manualResetArmTick        = time.Minute
+	manualResetExpiryLead     = 15 * time.Minute
 )
 
 // manualResetTriggerBars are the normal weekly bars: Codex "weekly" and Claude
@@ -59,6 +60,14 @@ func manualResetArmed(auth *coreauth.Auth) bool {
 	return armed
 }
 
+func manualResetWaitForPool(auth *coreauth.Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	wait, _ := auth.Metadata[manualResetWaitForPoolKey].(bool)
+	return wait
+}
+
 func manualResetSupported(auth *coreauth.Auth) bool {
 	if auth == nil {
 		return false
@@ -72,6 +81,18 @@ func manualResetSupported(auth *coreauth.Auth) bool {
 // read to its claim, so neither acts on a reading the other has already spent.
 func (h *Handler) lockManualResetClaim(authID string) func() {
 	value, _ := h.manualResetClaims.LoadOrStore(authID, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// lockManualResetPool serializes deferred armed checks per provider so two
+// concurrent deferred credentials cannot both observe the pool as empty and
+// both claim a reset before either recovers. Always acquire before
+// lockManualResetClaim to maintain a single lock order.
+func (h *Handler) lockManualResetPool(provider string) func() {
+	key := strings.ToLower(strings.TrimSpace(provider))
+	value, _ := h.manualResetPoolLocks.LoadOrStore(key, &sync.Mutex{})
 	mu := value.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
@@ -131,6 +152,10 @@ func (h *Handler) RunManualResetArmer(ctx context.Context) {
 // checkArmedManualReset reads current usage and reset offers, then claims one
 // offer when a trigger holds.
 func (h *Handler) checkArmedManualReset(ctx context.Context, auth *coreauth.Auth) {
+	waitForPool := manualResetWaitForPool(auth)
+	if waitForPool {
+		defer h.lockManualResetPool(auth.Provider)()
+	}
 	defer h.lockManualResetClaim(auth.ID)()
 	now := time.Now()
 	var (
@@ -170,10 +195,14 @@ func (h *Handler) checkArmedManualReset(ctx context.Context, auth *coreauth.Auth
 		hits = state.Hits
 	}
 	blocked := manualResetBlockedBars(bars, hits, now)
+	if waitForPool && h.hasOtherAvailableCredential(auth, time.Now()) {
+		blocked = nil
+	}
 	offer, ok := pickManualResetOffer(offers, blocked, now)
 	if !ok {
-		// Explains a wait, e.g. a Claude grant that needs the account at its limit.
-		log.WithFields(log.Fields{"auth_id": auth.ID, "offers": len(offers), "blocked_bars": len(blocked)}).Debug("armed manual reset: waiting")
+		// Explains a wait, e.g. a Claude grant that needs the account at its limit
+		// or a deferred arm waiting until no other credential of the same provider is available.
+		log.WithFields(log.Fields{"auth_id": auth.ID, "offers": len(offers), "blocked_bars": len(blocked), "wait_for_pool": waitForPool}).Debug("armed manual reset: waiting")
 		return
 	}
 
@@ -194,14 +223,144 @@ func (h *Handler) checkArmedManualReset(ctx context.Context, auth *coreauth.Auth
 	// disable landed during the reads, or if the store cannot record it, so a
 	// restart can never reload an arm that already spent.
 	stillArmed := func(current *coreauth.Auth) bool {
-		return manualResetArmed(current) && !current.Disabled && current.Status != coreauth.StatusDisabled
+		return manualResetArmed(current) &&
+			(!manualResetWaitForPool(current) || waitForPool) &&
+			!current.Disabled && current.Status != coreauth.StatusDisabled
 	}
 	disarmed, _ := h.authManager.PersistMetadataEntry(ctx, auth.ID, auth.RegistrationEpoch, manualResetArmedKey, false, stillArmed)
 	if !disarmed {
 		log.WithField("auth_id", auth.ID).Warn("armed manual reset: could not consume the arm; nothing was sent")
 		return
 	}
+	if waitForPool {
+		_, _ = h.authManager.PersistMetadataEntry(ctx, auth.ID, auth.RegistrationEpoch, manualResetWaitForPoolKey, false, func(current *coreauth.Auth) bool {
+			return !manualResetArmed(current)
+		})
+	}
 	log.WithFields(log.Fields{"auth_id": auth.ID, "provider": auth.Provider, "result": send()}).Info("armed manual reset sent; disarmed")
+}
+
+// manualResetConditionMetAtArm reports whether auth already satisfies the
+// weekly reset trigger when the operator arms it. When true, the arm waits
+// until no other credential of the same provider is available. Callers pass
+// ignoreStoredReserveState=true when the arming PATCH also edits quota_reserve
+// or quota_reserve_bypass_keys, so evaluation uses the patched config on auth
+// rather than the pre-PATCH tracker state.
+func (h *Handler) manualResetConditionMetAtArm(ctx context.Context, auth *coreauth.Auth, now time.Time, ignoreStoredReserveState bool) bool {
+	if h == nil || h.authManager == nil || !manualResetSupported(auth) {
+		return false
+	}
+	if !ignoreStoredReserveState && h.manualResetReserveBlocked(auth, now) {
+		return true
+	}
+	var (
+		bars    []coreauth.QuotaReserveBar
+		errRead error
+	)
+	switch strings.ToLower(strings.TrimSpace(auth.Provider)) {
+	case "claude":
+		var body []byte
+		body, errRead = h.quotaReserveFetch(ctx, auth, claudeResetGrantsQuotaURL, quotaReserveClaudeHeaders)
+		if errRead == nil {
+			bars, _ = claudeQuotaReserveBars(body)
+		}
+	case "codex":
+		bars, errRead = h.QuotaReserveBars(ctx, auth)
+	}
+	if errRead != nil {
+		return manualResetSignalBlocked(auth, now)
+	}
+	var hits []coreauth.QuotaReserveHit
+	if !ignoreStoredReserveState {
+		if state, held := h.authManager.QuotaReserveState(auth.ID); held && !h.quotaReserveBypassable(auth) {
+			hits = state.Hits
+		}
+	}
+	if len(hits) == 0 && !h.quotaReserveBypassable(auth) {
+		if reserves := coreauth.QuotaReservesForAuth(auth); len(reserves) > 0 {
+			hits = coreauth.EvaluateQuotaReserves(reserves, bars)
+		}
+	}
+	return len(manualResetBlockedBars(bars, hits, now)) > 0
+}
+
+func (h *Handler) manualResetReserveBlocked(auth *coreauth.Auth, now time.Time) bool {
+	if h == nil || h.authManager == nil || auth == nil {
+		return false
+	}
+	if state, held := h.authManager.QuotaReserveState(auth.ID); held && !h.quotaReserveBypassable(auth) {
+		return len(manualResetBlockedBars(nil, state.Hits, now)) > 0
+	}
+	return false
+}
+
+// manualResetSignalBlocked checks cached GSR quota windows on auth when a live
+// or cached quota fetch is unavailable at arm time.
+func manualResetSignalBlocked(auth *coreauth.Auth, now time.Time) bool {
+	if auth == nil || len(auth.Quota.Signals) == 0 {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	prefix := "gsr-quota:" + provider + ":"
+	for barID := range manualResetTriggerBars {
+		raw, ok := auth.Quota.Signals[prefix+barID]
+		if !ok {
+			continue
+		}
+		percent, reset, okCut := strings.Cut(raw, ":")
+		if !okCut {
+			continue
+		}
+		remaining, errPercent := strconv.ParseFloat(percent, 64)
+		ms, errReset := strconv.ParseInt(reset, 10, 64)
+		if errPercent == nil && remaining <= 0 && errReset == nil && time.UnixMilli(ms).After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasOtherAvailableCredential reports whether any other credential of the same
+// provider is currently available, ignoring subscription and priority tiers.
+func (h *Handler) hasOtherAvailableCredential(auth *coreauth.Auth, now time.Time) bool {
+	if h == nil || h.authManager == nil || auth == nil {
+		return false
+	}
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if provider == "" {
+		return false
+	}
+	for _, other := range h.authManager.List() {
+		if other == nil || other.ID == auth.ID {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(other.Provider)) != provider {
+			continue
+		}
+		if !coreauth.IsAuthAvailableForModel(other, "", now) {
+			continue
+		}
+		if state, held := h.authManager.QuotaReserveState(other.ID); held && !h.quotaReserveBypassable(other) && quotaReserveBlocksWholeCredential(other, state) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func quotaReserveBlocksWholeCredential(auth *coreauth.Auth, state coreauth.QuotaReserveState) bool {
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+		return len(state.Hits) > 0
+	}
+	for _, hit := range state.Hits {
+		switch hit.BarID {
+		case "seven-day-fable", "seven-day-opus", "seven-day-sonnet":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // claimClaudeResetGrant sends the cedar_ember claim through executeAPICall, so
