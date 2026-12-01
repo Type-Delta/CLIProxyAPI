@@ -249,3 +249,13 @@ func TestShouldNormalizeOpenAIToolResultsForModel(t *testing.T) {
 		t.Fatal("nil compatibility config unexpectedly enabled normalization")
 	}
 }
+
+func TestShouldNormalizeOpenAIToolResultsForProvider(t *testing.T) {
+	compat := &config.OpenAICompatibility{Name: "Opencode Go"}
+	if !ShouldNormalizeOpenAIToolResultsForProvider(compat, "openai-compatible-opencode go", "deepseek-v4.1-flash", "") {
+		t.Fatal("OpenCode Go tool results should be normalized without input modality metadata")
+	}
+	if ShouldNormalizeOpenAIToolResultsForProvider(&config.OpenAICompatibility{Name: "other"}, "openai-compatible-other", "model", "") {
+		t.Fatal("generic OpenAI-compatible provider unexpectedly enabled OpenCode normalization")
+	}
+}

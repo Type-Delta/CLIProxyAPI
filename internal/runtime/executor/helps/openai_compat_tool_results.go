@@ -29,6 +29,21 @@ func ShouldNormalizeOpenAIToolResultsForModel(compat *config.OpenAICompatibility
 	return normalize
 }
 
+// ShouldNormalizeOpenAIToolResultsForProvider reports whether the selected
+// OpenAI-compatible provider requires string-only tool results even when its
+// model metadata does not declare input modalities.
+func ShouldNormalizeOpenAIToolResultsForProvider(compat *config.OpenAICompatibility, provider string, upstreamModel, requestedModel string) bool {
+	if ShouldNormalizeOpenAIToolResultsForModel(compat, upstreamModel, requestedModel) {
+		return true
+	}
+
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if strings.Contains(provider, "opencode") && strings.Contains(provider, "go") {
+		return true
+	}
+	return compat != nil && strings.EqualFold(strings.TrimSpace(compat.Name), "opencode go")
+}
+
 // NormalizeOpenAIToolResultsTextOnly converts tool message content to strings
 // and strips relayed tool result images for text-only compatibility models.
 // Text parts are preserved and image parts are replaced with a short marker.

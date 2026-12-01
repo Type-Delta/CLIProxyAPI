@@ -3461,6 +3461,29 @@ preserve close-code handling when the upstream close arrives behind queued outpu
 
 **Last updated:** 2026-11-26
 
+### DL082 — OpenCode Go string-only tool results
+
+OpenCode Go's OpenAI-compatible endpoint rejects multimodal tool-result content with
+`messages.<n>.tool.content.str` and HTTP 422, even for models that accept image input in
+ordinary user messages. CPA therefore normalizes tool-result content to a string for the
+OpenCode Go compatibility provider after request translation. Text remains intact and image
+parts become the existing unsupported-image marker. User message image parts remain unchanged.
+Model-level `input-modalities: [text]` continues to enable the same normalization for other
+OpenAI-compatible providers.
+
+**Implementation evidence:** `internal/runtime/executor/helps/openai_compat_tool_results.go`,
+`internal/runtime/executor/openai_compat_executor.go`,
+`internal/runtime/executor/helps/openai_compat_tool_results_test.go`, and
+`internal/runtime/executor/openai_compat_executor_tool_results_test.go`.
+
+**Recorded validation:** Production ClickHouse telemetry on 2026-11-30 contained repeated
+DeepSeek/OpenCode Go HTTP 422 responses whose parameter was
+`messages.<n>.tool.content.str`; the captured tool content was an array containing an
+`image_url` part. Focused helper, buffered executor, and streaming executor regressions pass
+with OpenCode Go model metadata that omits input modalities.
+
+**Last updated:** 2026-12-01
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

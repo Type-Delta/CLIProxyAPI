@@ -175,3 +175,66 @@ func TestTextOnlyModelDoesNotReceiveImageURL(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAICompatExecutorOpenCodeGoNormalizesToolResultImages(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "non-stream", true: "stream"}[stream], func(t *testing.T) {
+			var gotBody []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotBody, _ = io.ReadAll(r.Body)
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: [DONE]\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer server.Close()
+
+			exec := NewOpenAICompatExecutor("openai-compatible-opencode go", &config.Config{
+				OpenAICompatibility: []config.OpenAICompatibility{{
+					Name:   "Opencode Go",
+					Models: []config.OpenAICompatibilityModel{{Name: "deepseek-v4.1-flash"}},
+				}},
+			})
+			auth := &cliproxyauth.Auth{
+				Provider: "openai-compatible-opencode go",
+				Attributes: map[string]string{
+					"base_url":     server.URL,
+					"api_key":      "test",
+					"compat_name":  "Opencode Go",
+					"provider_key": "openai-compatible-opencode go",
+				},
+			}
+			payload := []byte(`{"model":"deepseek-v4.1-flash","input":[{"type":"function_call","call_id":"call_1","name":"inspect_image","arguments":"{}"},{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"image inspected"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}`)
+			req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: payload}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, ResponseFormat: sdktranslator.FormatOpenAIResponse, Stream: stream}
+
+			if stream {
+				result, errExecute := exec.ExecuteStream(context.Background(), auth, req, opts)
+				if errExecute != nil {
+					t.Fatalf("ExecuteStream: %v", errExecute)
+				}
+				for chunk := range result.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk error: %v", chunk.Err)
+					}
+				}
+			} else if _, errExecute := exec.Execute(context.Background(), auth, req, opts); errExecute != nil {
+				t.Fatalf("Execute: %v", errExecute)
+			}
+
+			content := ojson.GetBytes(gotBody, "messages.1.content")
+			if content.Type != ojson.String {
+				t.Fatalf("tool content type = %s, want string; body=%s", content.Type, string(gotBody))
+			}
+			if content.String() != "image inspected\n\n[image omitted: unsupported by upstream]" {
+				t.Fatalf("tool content = %q", content.String())
+			}
+			if strings.Contains(string(gotBody), "image_url") {
+				t.Fatalf("OpenCode Go received an image tool part: %s", string(gotBody))
+			}
+		})
+	}
+}
