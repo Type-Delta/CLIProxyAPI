@@ -28,12 +28,14 @@ func TestAntigravityWireModel(t *testing.T) {
 	for _, tc := range []struct {
 		name, model, effort, wantID, wantEffort string
 		baseOnWire, legacyCatalog               bool
+		// Usage always names the family; only a catalog without groups keeps the combined ID.
+		wantUsageModel, wantUsageEffort string
 	}{
-		{"split to combined", base, "low", low, "LOW", false, false},
-		{"combined preserved", high, "", high, "", false, false},
-		{"split to split", base, "low", base, "LOW", true, false},
-		{"combined to split", high, "", base, "HIGH", true, false},
-		{"legacy catalog", high, "low", high, "low", false, true},
+		{"split to combined", base, "low", low, "LOW", false, false, base, "low"},
+		{"combined preserved", high, "", high, "", false, false, base, "high"},
+		{"split to split", base, "low", base, "LOW", true, false, base, "low"},
+		{"combined to split", high, "", base, "HIGH", true, false, base, "high"},
+		{"legacy catalog", high, "low", high, "low", false, true, high, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := ojson.NewDocString(`{"request":{"generationConfig":{}}}`)
@@ -68,6 +70,9 @@ func TestAntigravityWireModel(t *testing.T) {
 			got := model.ID
 			if err != nil || got != tc.wantID || doc.Get(path).Str != tc.wantEffort {
 				t.Fatalf("wire model=%q effort=%q error=%v", got, doc.Get(path).Str, err)
+			}
+			if usageModel, usageEffort := model.UsageModel(); usageModel != tc.wantUsageModel || usageEffort != tc.wantUsageEffort {
+				t.Fatalf("usage model=%q effort=%q, want %q %q", usageModel, usageEffort, tc.wantUsageModel, tc.wantUsageEffort)
 			}
 		})
 	}

@@ -162,3 +162,26 @@ func TestGetAvailableModelsInvalidatesCacheOnRegistryChanges(t *testing.T) {
 		t.Fatalf("expected model to reappear after resume, got %d", len(models))
 	}
 }
+
+func TestGetAvailableModelsListsAntigravityFamilyWithoutEffortRoutes(t *testing.T) {
+	r := newTestModelRegistry()
+	group := &AntigravityThinking{BaseID: "gemini-4-neon", WireModels: map[string]string{"high": "gemini-4-neon-high"}}
+	r.RegisterClient("agy", "antigravity", []*ModelInfo{
+		{ID: "gemini-4-neon", AntigravityThinking: group},
+		{ID: "gemini-4-neon-high", AntigravityThinking: group},
+		{ID: "gpt-oss-120b-medium"},
+	})
+
+	var listed []any
+	for _, model := range r.GetAvailableModels("openai") {
+		listed = append(listed, model["id"])
+	}
+	if len(listed) != 2 || !r.ClientSupportsModel("agy", "gemini-4-neon-high") {
+		t.Fatalf("listed %v; the effort route must stay routable but unlisted", listed)
+	}
+	for _, id := range listed {
+		if id == "gemini-4-neon-high" {
+			t.Fatalf("listed %v", listed)
+		}
+	}
+}

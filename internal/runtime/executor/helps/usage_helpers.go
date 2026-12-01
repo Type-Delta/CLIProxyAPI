@@ -60,6 +60,7 @@ type UsageReporter struct {
 	parentSessionID      string
 	source               string
 	reasoning            string
+	attemptEffort        string
 	serviceTier          string
 	generate             bool
 	stream               bool
@@ -264,6 +265,21 @@ func (r *UsageReporter) SetAttemptModel(model string) {
 	if r != nil {
 		r.model = model
 	}
+}
+
+// SetAttemptEffort records the effort selected by the model route, such as an
+// Antigravity effort variant. The outbound payload's own effort still wins.
+func (r *UsageReporter) SetAttemptEffort(effort string) {
+	if r != nil {
+		r.attemptEffort = effort
+	}
+}
+
+func (r *UsageReporter) reasoningEffort() string {
+	if r.reasoning != "" {
+		return r.reasoning
+	}
+	return r.attemptEffort
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -927,7 +943,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		AuthIndex:            r.authIndex,
 		AccessTokenSHA256:    r.accessTokenFingerprint(),
 		AuthType:             r.authType,
-		ReasoningEffort:      r.reasoning,
+		ReasoningEffort:      r.reasoningEffort(),
 		ServiceTier:          r.serviceTier,
 		ResponseServiceTier:  strings.TrimSpace(detail.ResponseServiceTier),
 		ResponseModel:        responseModel,

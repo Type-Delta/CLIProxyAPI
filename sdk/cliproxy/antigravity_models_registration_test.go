@@ -185,8 +185,9 @@ func TestAntigravityEffortRouteExclusions(t *testing.T) {
 				}
 			}
 			for id, want := range map[string]bool{base: tc.wantBase, low: false, high: tc.wantHigh, "gemini-4-hydrogen-xhigh": true} {
-				if listed[id] != want {
-					t.Errorf("catalog lists %s = %t, want %t", id, listed[id], want)
+				// Grouped effort IDs stay routable but only the family's base ID is listed.
+				if wantListed := want && id != low && id != high; listed[id] != wantListed {
+					t.Errorf("catalog lists %s = %t, want %t", id, listed[id], wantListed)
 				}
 				if routable := reg.ClientSupportsModel(auth.ID, id); routable != want {
 					t.Errorf("credential routes %s = %t, want %t", id, routable, want)

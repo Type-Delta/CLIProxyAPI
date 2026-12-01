@@ -77,9 +77,11 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	originalPayload, translated := prepared.originalPayload, prepared.translated
 	req.Payload = originalPayload
 	selection := prepared.model
-	if selection.ID != baseModel {
-		reporter.SetAttemptModel(selection.ID)
+	usageModel, usageEffort := selection.UsageModel()
+	if usageModel != baseModel {
+		reporter.SetAttemptModel(usageModel)
 	}
+	reporter.SetAttemptEffort(usageEffort)
 	doc := ojson.NewDoc(translated)
 	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 		return resp, errThinking
@@ -270,9 +272,11 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	originalPayload, translated := prepared.originalPayload, prepared.translated
 	req.Payload = originalPayload
 	selection := prepared.model
-	if selection.ID != baseModel {
-		reporter.SetAttemptModel(selection.ID)
+	usageModel, usageEffort := selection.UsageModel()
+	if usageModel != baseModel {
+		reporter.SetAttemptModel(usageModel)
 	}
+	reporter.SetAttemptEffort(usageEffort)
 	doc := ojson.NewDoc(translated)
 	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 		return resp, errThinking

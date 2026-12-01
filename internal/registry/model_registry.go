@@ -120,6 +120,13 @@ type ModelInfo struct {
 	IsCompat bool `json:"-"`
 }
 
+// IsAntigravityEffortRoute reports a combined effort ID such as gemini-4-neon-high
+// in a grouped Antigravity family. These stay routable for older clients but are
+// not listed; clients see the base ID and choose the effort separately.
+func (m *ModelInfo) IsAntigravityEffortRoute() bool {
+	return m != nil && m.AntigravityThinking != nil && !strings.EqualFold(m.ID, m.AntigravityThinking.BaseID)
+}
+
 type AntigravityThinking struct {
 	BaseID       string
 	DefaultLevel string
@@ -1771,7 +1778,7 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 		if !registrationExpiresAt.IsZero() && (expiresAt.IsZero() || registrationExpiresAt.Before(expiresAt)) {
 			expiresAt = registrationExpiresAt
 		}
-		if !available || registration == nil {
+		if !available || registration == nil || registration.Info.IsAntigravityEffortRoute() {
 			continue
 		}
 

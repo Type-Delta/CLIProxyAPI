@@ -614,14 +614,10 @@ func kiroBedrockFallbackRules(bedrock modelsDevProvider, existing []aggregate.Pr
 
 const googleModelsDevProvider = "google"
 
-// antigravityEffortSuffixes are the reasoning-effort variants Antigravity appends to
-// a Gemini model ID (gemini-4-neon-high). Token prices do not depend on effort.
-var antigravityEffortSuffixes = []string{"", "-low", "-medium", "-high", "-xhigh"}
-
 // antigravityGoogleFallbackRules prices Antigravity's Gemini models with Google's
-// rates when no other catalog rule covers the model. Each Google "gemini-*" ID is
-// priced as-is and with every effort suffix; other Google models are not served by
-// Antigravity and are skipped.
+// rates when no other catalog rule covers the model. Usage records the base model
+// with the effort separately, so each Google "gemini-*" ID is priced as-is; other
+// Google models are not served by Antigravity and are skipped.
 func antigravityGoogleFallbackRules(google modelsDevProvider, existing []aggregate.PricingRule) ([]aggregate.PricingRule, error) {
 	covered := make(map[string]struct{})
 	for _, rule := range existing {
@@ -634,23 +630,18 @@ func antigravityGoogleFallbackRules(google modelsDevProvider, existing []aggrega
 		if entry.ID == "" {
 			entry.ID = modelID
 		}
-		base := entry.ID
-		if !strings.HasPrefix(base, "gemini-") {
+		if !strings.HasPrefix(entry.ID, "gemini-") {
 			continue
 		}
-		for _, suffix := range antigravityEffortSuffixes {
-			variant := entry
-			variant.ID = base + suffix
-			if _, ok := covered[variant.ID]; ok {
-				continue
-			}
-			rule, err := modelsDevRule("antigravity", variant)
-			if err != nil {
-				return nil, err
-			}
-			rule.ID = "models.dev:antigravity:" + googleModelsDevProvider + ":" + variant.ID
-			rules = append(rules, rule)
+		if _, ok := covered[entry.ID]; ok {
+			continue
 		}
+		rule, err := modelsDevRule("antigravity", entry)
+		if err != nil {
+			return nil, err
+		}
+		rule.ID = "models.dev:antigravity:" + googleModelsDevProvider + ":" + entry.ID
+		rules = append(rules, rule)
 	}
 	return rules, nil
 }

@@ -231,7 +231,7 @@ func TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback(t *testing.T) {
 				"gemini-3.8-flash":{"id":"gemini-3.8-flash","cost":{"input":0.5,"output":3}},
 				"imagen-5":{"id":"imagen-5","cost":{"input":1,"output":1}}
 			}},
-			"antigravity-catalog":{"models":{"gemini-4-neon-high":{"id":"gemini-4-neon-high","cost":{"input":9,"output":9}}}}
+			"antigravity-catalog":{"models":{"gemini-4-neon":{"id":"gemini-4-neon","cost":{"input":9,"output":9}}}}
 		}`))}, nil
 	})}
 	fetch := func(bindings []CatalogBinding) map[string]model.NanoUSD {
@@ -251,17 +251,13 @@ func TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback(t *testing.T) {
 		return prices
 	}
 	prices := fetch(nil)
-	for _, id := range []string{"gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"} {
-		if prices[id] != 2_000_000_000 {
-			t.Fatalf("antigravity %s = %v, want Google gemini-4-neon input price", id, prices[id])
-		}
-	}
-	if prices["gemini-3.8-flash-low"] != 500_000_000 || len(prices) != 10 {
+	// Usage records the base model, so effort variants get no rules of their own.
+	if prices["gemini-4-neon"] != 2_000_000_000 || prices["gemini-3.8-flash"] != 500_000_000 || len(prices) != 2 {
 		t.Fatalf("antigravity prices = %v", prices)
 	}
 	// An explicit Antigravity catalog binding keeps precedence over the Google fallback.
 	prices = fetch([]CatalogBinding{{Provider: "antigravity", Catalog: "antigravity-catalog"}})
-	if prices["gemini-4-neon-high"] != 9_000_000_000 || prices["gemini-4-neon-low"] != 2_000_000_000 {
+	if prices["gemini-4-neon"] != 9_000_000_000 || prices["gemini-3.8-flash"] != 500_000_000 {
 		t.Fatalf("antigravity prices with binding = %v", prices)
 	}
 }

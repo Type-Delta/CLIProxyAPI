@@ -75,9 +75,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	originalPayload, translated := prepared.originalPayload, prepared.translated
 	req.Payload = originalPayload
 	selection := prepared.model
-	if selection.ID != baseModel {
-		reporter.SetAttemptModel(selection.ID)
+	usageModel, usageEffort := selection.UsageModel()
+	if usageModel != baseModel {
+		reporter.SetAttemptModel(usageModel)
 	}
+	reporter.SetAttemptEffort(usageEffort)
 	doc := ojson.NewDoc(translated)
 	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 		return nil, errThinking

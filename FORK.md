@@ -1544,14 +1544,13 @@ reprice job runs (`internal/cpauk/store/pricing_discovery.go`,
 `TestModelsDevFeedPricesKiroWithBedrockFallback`).
 
 Antigravity Gemini models use Google rates from the models.dev `google` catalog when
-no other catalog rule covers the model. Each `gemini-*` ID is priced as-is and with
-Antigravity's `-low`, `-medium`, `-high` and `-xhigh` effort suffixes, because effort
-does not change token rates. An explicit `antigravity` catalog binding takes
-precedence. IDs with no Google counterpart, such as `gemini-3-flash` (models.dev only
-lists `gemini-3-flash-preview`), stay unpriced. Both the SQLite and ClickHouse stores
-build this fallback (`TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback`).
-On 2026-11-30, the live models.dev feed priced 13 of the 14 Antigravity Gemini models
-the production deployment listed as missing.
+no other catalog rule covers the model. Each `gemini-*` ID is priced as-is: usage
+records a grouped family under its base ID with the effort in `reasoning_effort`
+(DL079), so effort variants need no rules of their own. An explicit `antigravity`
+catalog binding takes precedence. IDs with no Google counterpart, such as
+`gemini-3-flash` (models.dev only lists `gemini-3-flash-preview`), stay unpriced.
+Both the SQLite and ClickHouse stores build this fallback
+(`TestModelsDevFeedPricesAntigravityGeminiWithGoogleFallback`).
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/kiro_executor.go` retains shared once-only usage and final-wire model/profile context lookup; schema guidance is included in the shared estimator representation. Reported-zero, estimated usage, streamed correction, credits/pricing and model-catalog tests pass.
 
@@ -3330,6 +3329,13 @@ definitions list a group only by effort variants, excluding all of those
 entries also removes the group. Individual effort exclusions still apply
 within enabled groups. Catalogs without groups keep their existing behavior.
 Model cooldowns are recorded against the wire model that returned the limit.
+Model lists (`/v1/models`, the Gemini and Claude listings, and a credential's
+model list in management) show only the base ID of a grouped family; its
+combined effort IDs stay routable for older clients but are not listed
+(`ModelInfo.IsAntigravityEffortRoute`). Usage records a grouped request under
+the base ID and records the selected effort in `reasoning_effort` when the
+outbound payload names none, so analytics and pricing see one model per family.
+Catalogs without groups still record the requested ID.
 The public route hints retain declared efforts, timestamps, and route fingerprints across restarts. Request preparation uses the upstream credential-scoped catalog to obtain the combined wire ID, enum, output cap, and search capability for the effective effort. An implicit group default and the effort encoded in a combined public ID both use that catalog. Public group routes also support split wire IDs and older combined catalogs. The selected wire ID is checked for model-level cooldown before translation and token refresh.
 
 The authenticated native `/v1internal:generateContent`,
@@ -3351,7 +3357,7 @@ coverage. Live consumer catalogs advertised combined wire IDs. Split and
 combined client requests completed against Claude Sonnet 5.5 and Gemini 3.8
 Flash on that catalog, and native Gemini token counting returned a count.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-01
 
 ### DL080 — Antigravity OAuth request safeguard
 

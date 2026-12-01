@@ -71,6 +71,16 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 	return result
 }
 
+// UsageModel is the model and effort recorded for usage. A grouped family
+// reports its base ID with the selected level, so effort variants and their
+// combined wire IDs share one analytics model.
+func (model AntigravityRequestModel) UsageModel() (string, string) {
+	if model.group == nil {
+		return model.ID, ""
+	}
+	return model.group.AntigravityThinking.BaseID, string(model.Level)
+}
+
 // AntigravityGroupedModel looks up the catalog published for the selected
 // credential, including routes exposed under a prefix or alias.
 func AntigravityGroupedModel(auth *cliproxyauth.Auth, model string, opts cliproxyexecutor.Options) *registry.ModelInfo {
