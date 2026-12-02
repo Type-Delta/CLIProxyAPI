@@ -409,6 +409,7 @@ requests:
 
   # Optional payload configuration
   # payload:
+  #   cap-reasoning-effort-at-high: false # Cap xhigh/max and equivalent budgets on upstream requests. Records the client's effort separately.
   #   default: # Default rules only set parameters when they are missing in the payload.
   #     - models:
   #         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")

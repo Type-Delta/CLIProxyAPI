@@ -205,6 +205,24 @@ func TestAntigravityThinkingGroupsPayloadRulesLast(t *testing.T) {
 	assertAntigravityThinkingGroupRequest(t, count, "request.model", "", "", "OVERRIDE", 1234)
 }
 
+func TestAntigravityEffortCapSelectsHighWireVariant(t *testing.T) {
+	client := newFakeAntigravityKVClient()
+	useFakeAntigravityKVClient(t, client, true, nil)
+	auth := newIssue7865TestAuth("thinking-groups-cap")
+	scope := strings.Repeat("d", 64)
+	auth.Attributes = map[string]string{cliproxyauth.AntigravityModelEnumHomeScopeAttribute: scope}
+	key := "antigravity:model-enums:v1:" + kvstore.HashKeyPart(auth.ID) + ":" + scope
+	client.values[key] = []byte(`{"scope":"` + scope + `","models":{"gemini-demo-high":"HIGH_ENUM","gemini-demo-xhigh":"XHIGH_ENUM","gemini-demo-low":"LOW_ENUM"},"thinkingGroups":{"gemini-demo":{"high":40000,"xhigh":60000,"low":50000}}}`)
+	cfg := &config.Config{Payload: config.PayloadConfig{CapReasoningEffortAtHigh: true}}
+	const input = `{"messages":[{"role":"user","content":"hi"}]}`
+	for _, model := range []string{"gemini-demo-xhigh", "gemini-demo(xhigh)"} {
+		got := captureAntigravityThinkingGroupRequest(t, cfg, auth, model, sdktranslator.FormatOpenAI, input, antigravityGeneratePath)
+		assertAntigravityThinkingGroupRequest(t, got, "model", "gemini-demo-high", "HIGH_ENUM", "HIGH", 40000)
+	}
+	got := captureAntigravityThinkingGroupRequest(t, cfg, auth, "gemini-demo-low", sdktranslator.FormatOpenAI, input, antigravityStreamPath)
+	assertAntigravityThinkingGroupRequest(t, got, "model", "gemini-demo-low", "LOW_ENUM", "", 0)
+}
+
 type antigravityThinkingGroupsDispatcher struct {
 	t     *testing.T
 	auths []*cliproxyauth.Auth

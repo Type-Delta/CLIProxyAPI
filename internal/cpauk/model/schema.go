@@ -34,6 +34,8 @@ type FieldSpec struct {
 // EventV1FieldSpecs is the complete persisted-field allowlist. Fields absent
 // from this map cannot be stored in an Event v1 row.
 var EventV1FieldSpecs = map[string]FieldSpec{
+	"requested_reasoning_effort": {Type: "enum", Nullable: true, MaxBytes: 16},
+
 	"schema_version":          {Type: "integer", Nullable: false},
 	"attempt_id":              {Type: "hex-128", Nullable: false, MaxBytes: 32},
 	"proxy_request_id":        {Type: "hex-128", Nullable: false, MaxBytes: 32},

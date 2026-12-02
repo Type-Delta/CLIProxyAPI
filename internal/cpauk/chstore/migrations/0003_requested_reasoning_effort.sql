@@ -1,0 +1,2 @@
+ALTER TABLE {database}.analytics_events ADD COLUMN IF NOT EXISTS requested_reasoning_effort LowCardinality(Nullable(String)) COMMENT 'Canonical client-requested effort before translation and payload rules. NULL when unspecified, unavailable, or older events.';
+ALTER TABLE {database}.analytics_events COMMENT COLUMN reasoning_effort 'Effective attempt hint from the finalized upstream payload where available.';

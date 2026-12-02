@@ -145,7 +145,7 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 	}
 
 	rules := cfg.Payload
-	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
+	hasPayloadRules := rules.CapReasoningEffortAtHigh || len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if hasPayloadRules {
 		model = strings.TrimSpace(model)
 		candidates := payloadModelCandidates(model, requestedModel, sourceModelIDs...)
@@ -418,6 +418,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 						markTouched(resolvedPath)
 					}
 				}
+			}
+			if rules.CapReasoningEffortAtHigh && capPayloadReasoningEffort(effects, protocol, root, noteRuleWrite) {
+				mutated = true
 			}
 			if plan != nil {
 				removedAutoImage := false

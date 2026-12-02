@@ -82,6 +82,8 @@ type Source struct {
 	RawOutputFallback bool
 	Tokens            SourceTokens
 	RoutingTrace      *routing.Trace
+
+	RequestedReasoningEffort string
 }
 
 type SourceTokens struct {
@@ -282,6 +284,10 @@ func (s *Sanitizer) Sanitize(record Source) (SanitizeResult, error) {
 	if value := strings.ToLower(strings.TrimSpace(record.ReasoningEffort)); model.ValidReasoningEffort(value) {
 		reasoningEffort = &value
 	}
+	var requestedReasoningEffort *string
+	if value := strings.ToLower(strings.TrimSpace(record.RequestedReasoningEffort)); model.ValidReasoningEffort(value) {
+		requestedReasoningEffort = &value
+	}
 	var credits *string
 	if record.ProviderCredits != "" {
 		if !model.ValidProviderCredits(record.ProviderCredits) {
@@ -342,6 +348,7 @@ func (s *Sanitizer) Sanitize(record Source) (SanitizeResult, error) {
 			Quality:       quality,
 		},
 	}
+	event.RequestedReasoningEffort = requestedReasoningEffort
 	event.Outcome = record.Outcome
 	if record.FailureHop != "" {
 		event.FailureHop = &record.FailureHop

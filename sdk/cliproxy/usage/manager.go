@@ -73,6 +73,8 @@ type Record struct {
 	UpstreamStatusCode int
 	// ReasoningEffort stores the translated upstream thinking level for request event logs.
 	ReasoningEffort string
+	// RequestedReasoningEffort overrides the client context for provider-specific model aliases.
+	RequestedReasoningEffort string
 	// ServiceTier stores the client-requested service tier.
 	ServiceTier string
 	// EffectiveServiceTier stores the tier in the final outbound request after

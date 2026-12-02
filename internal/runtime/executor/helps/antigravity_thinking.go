@@ -19,9 +19,11 @@ import (
 // thinking level used for the selection on this attempt.
 type AntigravityRequestModel struct {
 	cliproxyauth.AntigravityModelSelection
-	Level thinking.ThinkingLevel
-	group *registry.ModelInfo
-	Err   error
+	Level          thinking.ThinkingLevel
+	RequestedLevel string
+	group          *registry.ModelInfo
+	capped         bool
+	Err            error
 }
 
 // SelectAntigravityRequestModel reads caller intent before translation or static
@@ -31,13 +33,32 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 		from = "antigravity"
 	}
 	level := thinking.RequestedAntigravityThinkingLevel(source, from, model)
+	requestedLevel := string(level)
+	info := AntigravityGroupedModel(auth, baseModel, opts)
+	capEnabled := cfg != nil && cfg.Payload.CapReasoningEffortAtHigh
+	wireEffort := ""
+	if level == "" {
+		wireEffort = antigravityWireEffort(baseModel)
+		requestedLevel = antigravityWireEffort(PayloadRequestedModel(opts, model))
+		if info != nil && strings.EqualFold(baseModel, info.AntigravityThinking.BaseID) {
+			wireEffort = info.AntigravityThinking.DefaultLevel
+		}
+	}
+	capped := capEnabled && (thinking.AboveHigh(string(level)) || thinking.AboveHigh(wireEffort))
+	if capped {
+		level = thinking.LevelHigh
+	}
 	selection := cliproxyauth.AntigravityModelSelection{ID: baseModel}
 	if level != "" || !countTokens {
 		selection = cliproxyauth.SelectAntigravityModel(ctx, auth, baseModel, string(level), cfg)
 	}
-	result := AntigravityRequestModel{AntigravityModelSelection: selection, Level: level}
-	info := AntigravityGroupedModel(auth, baseModel, opts)
+	result := AntigravityRequestModel{AntigravityModelSelection: selection, Level: level, RequestedLevel: requestedLevel, capped: capped}
 	if info == nil {
+		// An effort encoded in the wire ID needs a real high variant, not just
+		// a lower thinkingLevel on the original high-effort target.
+		if capped && thinking.AboveHigh(antigravityWireEffort(result.ID)) {
+			result.Err = antigravityThinkingUnavailable(model, string(thinking.LevelHigh))
+		}
 		return result
 	}
 	group := info.AntigravityThinking
@@ -51,7 +72,7 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 	}
 	wire := group.WireModels[levelName]
 	if wire == "" {
-		if thinking.HasLevel(group.KnownLevels, levelName) {
+		if capped || thinking.HasLevel(group.KnownLevels, levelName) {
 			result.Err = antigravityThinkingUnavailable(model, levelName)
 		}
 		return result
@@ -69,6 +90,15 @@ func SelectAntigravityRequestModel(ctx context.Context, cfg *config.Config, auth
 	}
 	result.AntigravityModelSelection = cliproxyauth.SelectAntigravityModel(ctx, auth, wire, "", cfg)
 	return result
+}
+
+func antigravityWireEffort(id string) string {
+	if suffix := strings.LastIndexByte(id, '-'); suffix >= 0 {
+		if level := strings.ToLower(id[suffix+1:]); thinking.AboveHigh(level) {
+			return level
+		}
+	}
+	return ""
 }
 
 // UsageModel is the model and effort recorded for usage. A grouped family
@@ -170,7 +200,11 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 		return model.Err
 	}
 	if model.group != nil && model.MaxOutputTokens == 0 {
-		if err := applyPublishedAntigravityThinkingDoc(doc, req, opts, model.group); err != nil {
+		thinkingRequest := req
+		if model.capped {
+			thinkingRequest.Model = model.group.AntigravityThinking.BaseID + "(high)"
+		}
+		if err := applyPublishedAntigravityThinkingDoc(doc, thinkingRequest, opts, model.group); err != nil {
 			return err
 		}
 		const path = "request.generationConfig.thinkingConfig"

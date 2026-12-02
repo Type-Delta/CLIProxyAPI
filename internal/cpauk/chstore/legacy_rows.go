@@ -17,7 +17,7 @@ input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_read_tokens,
 cache_creation_tokens, total_tokens, accounting_schema, token_quality, known_cost_nano, unpriced_tokens,
 price_rule_id, price_source, import_batch_id, generation_time_ms,
 client_method, client_path, received_at_ns, upstream_method, upstream_url, upstream_sent_at_ns,
-upstream_usage_raw, upstream_error_body, proxy_status_code, proxy_error, responded_at_ns, first_token_latency_ms, provider_latency_ms, routing_time_ms, session_digest, output_timing, stream, reasoning_effort, provider_credits, price_usd_per_credit_nano, pricing_breakdown, session_id, outcome, failure_hop, cancellation_source,
+upstream_usage_raw, upstream_error_body, proxy_status_code, proxy_error, responded_at_ns, first_token_latency_ms, provider_latency_ms, routing_time_ms, session_digest, output_timing, stream, reasoning_effort, requested_reasoning_effort, provider_credits, price_usd_per_credit_nano, pricing_breakdown, session_id, outcome, failure_hop, cancellation_source,
 (session_id IS NOT NULL OR outcome IS NOT NULL OR
 (import_batch_id IS NULL AND requested_at_ns >= (SELECT applied_at_ns FROM schema_migrations WHERE version = 18))) AS session_captured`
 
@@ -36,7 +36,7 @@ func c4bScanEvent(rows c4bEventScanner) (model.Event, error) {
 	var knownCost sql.NullInt64
 	var clientMethod, clientPath, upstreamMethod, upstreamURL, usageRaw, errorBody, proxyError sql.NullString
 	var receivedNS, sentNS, respondedNS, proxyStatus sql.NullInt64
-	var outputTiming, reasoningEffort sql.NullString
+	var outputTiming, reasoningEffort, requestedReasoningEffort sql.NullString
 	var stream sql.NullBool
 	var credits, breakdown, sessionID, outcome, failureHop, cancellationSource sql.NullString
 	var creditRate sql.NullInt64
@@ -49,7 +49,7 @@ func c4bScanEvent(rows c4bEventScanner) (model.Event, error) {
 		&event.Tokens.Schema, &tokenQuality, &knownCost, &event.UnpricedTokens,
 		&priceRuleID, &priceSource, &importBatchID, &generation,
 		&clientMethod, &clientPath, &receivedNS, &upstreamMethod, &upstreamURL, &sentNS,
-		&usageRaw, &errorBody, &proxyStatus, &proxyError, &respondedNS, &firstTokenLatency, &providerLatency, &routingTime, &sessionDigest, &outputTiming, &stream, &reasoningEffort, &credits, &creditRate, &breakdown, &sessionID, &outcome, &failureHop, &cancellationSource, &event.SessionCaptured)
+		&usageRaw, &errorBody, &proxyStatus, &proxyError, &respondedNS, &firstTokenLatency, &providerLatency, &routingTime, &sessionDigest, &outputTiming, &stream, &reasoningEffort, &requestedReasoningEffort, &credits, &creditRate, &breakdown, &sessionID, &outcome, &failureHop, &cancellationSource, &event.SessionCaptured)
 	if err != nil {
 		return model.Event{}, fmt.Errorf("scan analytics event: %w", err)
 	}
@@ -82,6 +82,7 @@ func c4bScanEvent(rows c4bEventScanner) (model.Event, error) {
 		event.Stream = &stream.Bool
 	}
 	event.ReasoningEffort = c4bNullableString(reasoningEffort)
+	event.RequestedReasoningEffort = c4bNullableString(requestedReasoningEffort)
 	if outputTiming.Valid {
 		event.OutputTiming = &model.OutputTiming{}
 		if err := json.Unmarshal([]byte(outputTiming.String), event.OutputTiming); err != nil || event.OutputTiming.Validate() != nil {

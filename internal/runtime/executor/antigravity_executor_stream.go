@@ -80,6 +80,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		reporter.SetAttemptModel(usageModel)
 	}
 	reporter.SetAttemptEffort(usageEffort)
+	reporter.SetRequestedEffort(selection.RequestedLevel)
 	doc := ojson.NewDoc(translated)
 	if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 		return nil, errThinking

@@ -765,6 +765,8 @@ func ResolveOAuthModelSetting(settings []OAuthModelSetting, modelID string, mode
 
 // PayloadConfig defines parameter and text mutation rules applied to provider payloads.
 type PayloadConfig struct {
+	// CapReasoningEffortAtHigh limits outgoing effort for the token-efficiency experiment.
+	CapReasoningEffortAtHigh bool `yaml:"cap-reasoning-effort-at-high,omitempty" json:"cap-reasoning-effort-at-high,omitempty"`
 	// Default defines rules that only set parameters when they are missing in the payload.
 	Default []PayloadRule `yaml:"default" json:"default"`
 	// DefaultRaw defines rules that set raw JSON values only when they are missing.

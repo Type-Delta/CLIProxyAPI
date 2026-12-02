@@ -3767,3 +3767,17 @@ regressions cover the byte limits and stream propagation.
 Merged upstream `main` into the fork without rebasing or rewriting the six published fork commits. The merge resolved upstream's server and configuration file splits by moving DL001 hooks into the new route, reload, management, middleware, and config-load files instead of restoring the pre-refactor monoliths. Direct OpenAI Realtime routes receive the limiter after authentication. DL002 files remain unchanged from `53866c01`.
 
 The integration resolved content conflicts in `internal/api/server.go`, `internal/config/config.go`, and `internal/config/parse.go`. It kept upstream's refactored `server.go` and `config.go`, then reapplied the fork behavior in the split files listed under DL001.
+
+### Reasoning effort cap and requested-effort telemetry
+
+`requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
+The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
+budgets at `high`. It caps existing fields, including Codex configuration
+updates and Claude effort directives, at the payload rule barrier.
+Antigravity selects a credential's advertised high variant when the
+model ID encodes effort and returns a retryable unavailable-target error
+if the required variant cannot be selected.
+
+Analytics records the canonical client setting as
+`requested_reasoning_effort` alongside the existing effective attempt
+`reasoning_effort`. The new field is optional on historical rows.

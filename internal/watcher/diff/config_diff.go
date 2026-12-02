@@ -671,6 +671,9 @@ func trimStrings(in []string) []string {
 }
 
 func appendPayloadConfigChanges(changes []string, oldPayload, newPayload config.PayloadConfig) []string {
+	if oldPayload.CapReasoningEffortAtHigh != newPayload.CapReasoningEffortAtHigh {
+		changes = append(changes, fmt.Sprintf("payload.cap-reasoning-effort-at-high: %t -> %t", oldPayload.CapReasoningEffortAtHigh, newPayload.CapReasoningEffortAtHigh))
+	}
 	changes = appendPayloadRuleChanges(changes, "default", oldPayload.Default, newPayload.Default)
 	changes = appendPayloadRuleChanges(changes, "default-raw", oldPayload.DefaultRaw, newPayload.DefaultRaw)
 	changes = appendPayloadRuleChanges(changes, "override", oldPayload.Override, newPayload.Override)

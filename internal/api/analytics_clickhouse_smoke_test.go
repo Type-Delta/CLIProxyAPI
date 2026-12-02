@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse/chtest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
@@ -69,6 +70,10 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || ojson.GetBytesNoCopy(body, "reasoning_effort").String() != "high" {
+			t.Errorf("upstream effort = %q, read error = %v", ojson.GetBytesNoCopy(body, "reasoning_effort").String(), err)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"chat-i2","object":"chat.completion","model":"smoke-model","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`)
 	}))
@@ -78,12 +83,14 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []config.APIKeyEntry{{Key: "smoke-client"}}, RequestLog: true}, ClickHouse: config.DefaultClickHouseConfig(), Analytics: config.DefaultAnalyticsConfig()}
+	cfg.Payload.CapReasoningEffortAtHigh = true
 	cfg.RemoteManagement = config.RemoteManagement{AllowRemote: true, SecretKey: string(hash)}
 	cfg.ClickHouse.DSN, cfg.ClickHouse.Database = dsn, db.Database()
 	cfg.Analytics.Enabled, cfg.Analytics.Path = true, legacyPath
 	cfg.Analytics.FlushInterval, cfg.Analytics.BatchSize = 10*time.Millisecond, 1
 	cfg.Analytics.MaxStorageBytes, cfg.Analytics.MinFreeBytes = 64<<20, 0
-	cfg.OpenAICompatibility = []config.OpenAICompatibility{{Name: "smoke-provider", BaseURL: upstream.URL + "/v1", Models: []config.OpenAICompatibilityModel{{Name: "smoke-model", Alias: "smoke-model"}}}}
+	thinkingSupport := &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh"}}
+	cfg.OpenAICompatibility = []config.OpenAICompatibility{{Name: "smoke-provider", BaseURL: upstream.URL + "/v1", Models: []config.OpenAICompatibilityModel{{Name: "smoke-model", Alias: "smoke-model", Thinking: thinkingSupport}}}}
 	start := func() (*Server, *httptest.Server) {
 		t.Helper()
 		server := newTestServerWithConfig(t, cfg)
@@ -96,7 +103,7 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		if _, err := manager.Register(ctx, cred); err != nil {
 			t.Fatal(err)
 		}
-		registry.GetGlobalRegistry().RegisterClient(cred.ID, cred.Provider, []*registry.ModelInfo{{ID: "smoke-model"}})
+		registry.GetGlobalRegistry().RegisterClient(cred.ID, cred.Provider, []*registry.ModelInfo{{ID: "smoke-model", Thinking: thinkingSupport}})
 		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(cred.ID) })
 		live := httptest.NewServer(server.engine)
 		server.server = live.Config
@@ -220,7 +227,7 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		t.Logf("%s: %s", endpoint, data)
 	}
 	send := func() {
-		request(live, "POST", "/v1/chat/completions", "smoke-client", map[string]any{"model": "smoke-model", "messages": []map[string]string{{"role": "user", "content": "hello"}}})
+		request(live, "POST", "/v1/chat/completions", "smoke-client", map[string]any{"model": "smoke-model", "reasoning_effort": "xhigh", "messages": []map[string]string{{"role": "user", "content": "hello"}}})
 	}
 	send()
 	wait(func() bool { return summary(2) })
@@ -231,6 +238,13 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 	}
 	if len(livePage.Events) != 2 {
 		t.Fatalf("combined events %s", liveEvents)
+	}
+	if got := livePage.Events[0]; got.RequestedReasoningEffort == nil || *got.RequestedReasoningEffort != "xhigh" || got.ReasoningEffort == nil || *got.ReasoningEffort != "high" {
+		t.Fatalf("missing separate requested and effective effort: %s", liveEvents)
+	}
+	var requestedEffort, appliedEffort string
+	if err := db.Conn().QueryRow(ctx, "SELECT requested_reasoning_effort,reasoning_effort FROM `"+db.Database()+"`.analytics_events FINAL WHERE attempt_id=?", livePage.Events[0].AttemptID).Scan(&requestedEffort, &appliedEffort); err != nil || requestedEffort != "xhigh" || appliedEffort != "high" {
+		t.Fatalf("ClickHouse effort = %q/%q, error = %v", requestedEffort, appliedEffort, err)
 	}
 	t.Logf("combined imported/live events: %s", liveEvents)
 	job := func(path string, body any) model.JobStatus {

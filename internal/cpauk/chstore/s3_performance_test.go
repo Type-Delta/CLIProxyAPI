@@ -10,6 +10,7 @@ import (
 	"time"
 
 	ch "github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse/chtest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
@@ -26,7 +27,21 @@ func TestS3MigrationExistingDataAndRetry(t *testing.T) {
 	}
 	s := &Store{db: db, config: Config{PriceBook: fixturePriceBook()}}
 	events := loadFixtureEvents(t)
-	if err = s.WriteBatch(ctx, events); err != nil {
+	batch, err := db.Conn().PrepareBatch(ctx, "INSERT INTO "+s.table("analytics_events")+" (attempt_id,requested_at_ns,provider,model,auth_type,event_json,version,is_deleted)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = batch.Abort() }()
+	for _, event := range events {
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := batch.Append(event.AttemptID, event.RequestedAt.UnixNano(), event.Provider, event.Model, event.AuthType, string(encoded), s.nextVersion(), uint8(0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = batch.Send(); err != nil {
 		t.Fatal(err)
 	}
 	files, err := fs.Sub(migrationFiles, "migrations")
@@ -35,7 +50,7 @@ func TestS3MigrationExistingDataAndRetry(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		result, err := db.Migrate(ctx, "analytics", files)
-		if err != nil || result.ToVersion != 2 {
+		if err != nil || result.ToVersion != 3 {
 			t.Fatalf("migration %+v %v", result, err)
 		}
 	}
@@ -46,16 +61,18 @@ func TestS3MigrationExistingDataAndRetry(t *testing.T) {
 	// Native driver inserts and nullable LowCardinality scans must still work.
 	next := events[0]
 	next.AttemptID = strings.Repeat("f", 32)
+	next.RequestedReasoningEffort = new("xhigh")
 	if err = s.WriteBatch(ctx, []model.Event{next}); err != nil {
 		t.Fatal(err)
 	}
 	var provider string
 	var auth *string
-	if err = db.Conn().QueryRow(ctx, "SELECT provider,auth_type FROM "+s.table("analytics_events")+" FINAL WHERE attempt_id=?", next.AttemptID).Scan(&provider, &auth); err != nil {
+	var requestedEffort *string
+	if err = db.Conn().QueryRow(ctx, "SELECT provider,auth_type,requested_reasoning_effort FROM "+s.table("analytics_events")+" FINAL WHERE attempt_id=?", next.AttemptID).Scan(&provider, &auth, &requestedEffort); err != nil {
 		t.Fatal(err)
 	}
-	if provider != next.Provider || (auth == nil) != (next.AuthType == nil) {
-		t.Fatalf("dimension scan %q %v", provider, auth)
+	if provider != next.Provider || (auth == nil) != (next.AuthType == nil) || requestedEffort == nil || *requestedEffort != "xhigh" {
+		t.Fatalf("dimension scan provider=%q auth=%v requested effort=%v", provider, auth, requestedEffort)
 	}
 }
 

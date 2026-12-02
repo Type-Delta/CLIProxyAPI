@@ -910,6 +910,7 @@ func freezeObserverSnapshot(ctx context.Context, record Record) (Record, context
 	record.UpstreamMethod = copyString(record.UpstreamMethod)
 	record.UpstreamURL = copyString(record.UpstreamURL)
 	record.ReasoningEffort = copyString(record.ReasoningEffort)
+	record.RequestedReasoningEffort = copyString(record.RequestedReasoningEffort)
 	record.ServiceTier = copyString(record.ServiceTier)
 	record.RequestServiceTier = copyString(record.RequestServiceTier)
 	record.ResponseServiceTier = copyString(record.ResponseServiceTier)

@@ -61,6 +61,7 @@ type UsageReporter struct {
 	source               string
 	reasoning            string
 	attemptEffort        string
+	requestedEffort      string
 	serviceTier          string
 	generate             bool
 	stream               bool
@@ -272,6 +273,13 @@ func (r *UsageReporter) SetAttemptModel(model string) {
 func (r *UsageReporter) SetAttemptEffort(effort string) {
 	if r != nil {
 		r.attemptEffort = effort
+	}
+}
+
+// SetRequestedEffort fills provider-specific intent that the client context cannot see.
+func (r *UsageReporter) SetRequestedEffort(effort string) {
+	if r != nil && usage.ReasoningEffortFromContext(r.requestContext) == "" {
+		r.requestedEffort = effort
 	}
 }
 
@@ -963,6 +971,8 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Detail:               detail,
 		SelectionID:          r.selectionID,
 		EffectiveServiceTier: r.effectiveServiceTier,
+
+		RequestedReasoningEffort: r.requestedEffort,
 	}
 }
 

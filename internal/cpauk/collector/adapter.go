@@ -59,6 +59,9 @@ func (a *Adapter) HandleUsage(ctx context.Context, record coreusage.Record) {
 		return
 	}
 	source := adaptRecord(record)
+	if source.RequestedReasoningEffort == "" {
+		source.RequestedReasoningEffort = coreusage.ReasoningEffortFromContext(ctx)
+	}
 	if a.assumeCodexServiceTier.Load() && record.Provider == "codex" && strings.TrimSpace(record.EffectiveServiceTier) != "" {
 		source.ResponseTier = record.EffectiveServiceTier
 	}
@@ -159,7 +162,7 @@ func adaptRecord(record coreusage.Record) Source {
 		}
 	}
 	return Source{
-		Stream: stream, ReasoningEffort: record.ReasoningEffort,
+		Stream: stream, ReasoningEffort: record.ReasoningEffort, RequestedReasoningEffort: record.RequestedReasoningEffort,
 		ProxyRequestID: record.ProxyRequestID, RequestQuality: requestQuality,
 		EndpointClass: record.EndpointClass, Provider: record.Provider,
 		ExecutorType: record.ExecutorType, Model: record.Model, Alias: record.Alias,

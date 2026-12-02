@@ -91,7 +91,7 @@ type Event struct {
 	OutputTiming        *OutputTiming   `json:"output_timing,omitempty"`
 	RoutingTrace        json.RawMessage `json:"routing_trace,omitempty"`
 	Stream              *bool           `json:"stream,omitempty"`
-	// ReasoningEffort is the recorded request hint, not proof of applied upstream settings.
+	// ReasoningEffort is the effective attempt hint, usually read from the outgoing body.
 	ReasoningEffort      *string    `json:"reasoning_effort,omitempty"`
 	TimeToFirstTokenMS   *int64     `json:"time_to_first_token_ms"`
 	ServiceTierRequested *string    `json:"service_tier_requested"`
@@ -122,6 +122,10 @@ type Event struct {
 	PriceSource       string            `json:"price_source,omitempty"`
 	ImportBatchID     string            `json:"import_batch_id,omitempty"`
 	Source            string            `json:"source,omitempty"`
+
+	// RequestedReasoningEffort is the client setting before translation or payload rules.
+	RequestedReasoningEffort *string `json:"requested_reasoning_effort,omitempty"`
+
 	// Query-time arrival and whole-attempt rates are derived from this event alone.
 	ThroughputInfo                 *ThroughputInfo `json:"throughput,omitempty"`
 	EffectiveOutputTokensPerSecond *float64        `json:"effective_output_tokens_per_second,omitempty"`
@@ -157,6 +161,9 @@ func (e Event) Validate() error {
 	}
 	if e.ReasoningEffort != nil && !ValidReasoningEffort(*e.ReasoningEffort) {
 		return fmt.Errorf("invalid reasoning effort")
+	}
+	if e.RequestedReasoningEffort != nil && !ValidReasoningEffort(*e.RequestedReasoningEffort) {
+		return fmt.Errorf("invalid requested reasoning effort")
 	}
 	if err := e.OutputTiming.Validate(); err != nil {
 		return err

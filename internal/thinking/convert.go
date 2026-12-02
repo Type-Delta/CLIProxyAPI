@@ -110,6 +110,16 @@ func HasLevel(levels []string, target string) bool {
 	return false
 }
 
+// AboveHigh reports whether a named effort exceeds high.
+func AboveHigh(level string) bool {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case string(LevelXHigh), string(LevelMax):
+		return true
+	default:
+		return false
+	}
+}
+
 // MapToClaudeEffort maps a generic thinking level string to a Claude adaptive
 // thinking effort value (low/medium/high/max).
 //
