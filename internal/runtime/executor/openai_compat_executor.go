@@ -1363,6 +1363,7 @@ type statusErr struct {
 	tosAppealURLText   string
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
+	headers    http.Header
 }
 
 func (e statusErr) Error() string {
@@ -1374,8 +1375,22 @@ func (e statusErr) Error() string {
 func (e statusErr) Unwrap() error              { return e.cause }
 func (e statusErr) StatusCode() int            { return e.code }
 func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
-func (e statusErr) IsRequestScoped() bool      { return e.requestScoped }
-func (e statusErr) IsCredentialScoped() bool   { return e.credentialScoped }
+func (e statusErr) Headers() http.Header {
+	headers := e.headers.Clone()
+	if e.retryAfter != nil && *e.retryAfter >= 0 {
+		seconds := int64((*e.retryAfter + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set("Retry-After", strconv.FormatInt(seconds, 10))
+	}
+	return headers
+}
+func (e statusErr) IsRequestScoped() bool    { return e.requestScoped }
+func (e statusErr) IsCredentialScoped() bool { return e.credentialScoped }
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }

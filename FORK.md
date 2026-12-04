@@ -3510,6 +3510,25 @@ fixture retried a direct 429 rate-limit response for comparison.
 
 **Last updated:** 2026-12-04
 
+### DL084 — Preserve Antigravity stream quota retry hints
+
+Antigravity can return quota exhaustion inside an HTTP 200 SSE stream. CPA
+preserves the parsed quota reset delay on the executor error carrier so the
+Gemini stream handler can send the terminal quota error and `Retry-After` to the
+client after the stream has been committed. This prevents an empty successful
+stream from hiding a provider `429 RESOURCE_EXHAUSTED` response.
+
+**Implementation evidence:** `internal/runtime/executor/openai_compat_executor.go`,
+`internal/runtime/executor/antigravity_executor_credits.go`, and
+`sdk/api/handlers/gemini/antigravity_quota_stream_regression_test.go`.
+
+**Recorded validation:** The regression reproduces a `200 text/event-stream`
+response containing `RESOURCE_EXHAUSTED`, verifies the quota error reaches the
+Gemini client, and verifies that `Retry-After` is present. Focused Antigravity
+executor and Gemini handler suites pass.
+
+**Last updated:** 2026-12-04
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.
