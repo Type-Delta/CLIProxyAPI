@@ -3490,6 +3490,26 @@ with OpenCode Go model metadata that omits input modalities.
 
 **Last updated:** 2026-12-01
 
+### DL083 — Normalize Codex capacity failures for client retry
+
+Codex can report temporary capacity through `server_is_overloaded`,
+`model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normalizes these
+transient failures to HTTP 429 with `rate_limit_error` and
+`rate_limit_exceeded`, including terminal SSE and WebSocket paths. This matches
+Codex's retryable rate-limit classification while preserving upstream retry
+hints and human-readable messages.
+
+**Implementation evidence:** `internal/runtime/executor/codex_executor_terminal.go`,
+`internal/runtime/executor/codex_websockets_errors.go`, and the Codex overload and
+bootstrap buffering tests.
+
+**Recorded validation:** Focused executor tests pass. A real Codex CLI 0.174.0
+request through a local CPA instance retried after CPA returned the normalized
+429 response and completed on the second upstream attempt. The same client
+fixture retried a direct 429 rate-limit response for comparison.
+
+**Last updated:** 2026-12-04
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

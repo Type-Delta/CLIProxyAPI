@@ -368,15 +368,17 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 	errCode := statusCode
 	isUsageLimit := isCodexUsageLimitError(body)
 	credentialScoped := isUsageLimit && !modelLevelCooling
-	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(body)
+	transientCapacity := !isUsageLimit && isCodexCapacityError(body)
 	if transientCapacity || isUsageLimit {
 		errCode = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(errCode, body)
+	if transientCapacity {
+		body = normalizeCodexCapacityError(body)
+	}
 	err := statusErr{
 		code: errCode, msg: string(body), credentialScoped: credentialScoped,
-		transientRateLimit: errCode == http.StatusTooManyRequests && !isUsageLimit &&
-			(transientCapacity || strings.EqualFold(codexErrorCodeOf(body), "server_is_overloaded")),
+		transientRateLimit: errCode == http.StatusTooManyRequests && !isUsageLimit && transientCapacity,
 	}
 	// A usage_limit_reached body reset describes quota recovery and wins over
 	// the generic Retry-After header. Other 429s and recoverable transient
@@ -390,6 +392,36 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 		}
 	}
 	return err
+}
+
+// normalizeCodexCapacityError presents all transient capacity failures using
+// the retryable Responses error contract understood by Codex clients.
+func normalizeCodexCapacityError(errorBody []byte) []byte {
+	if !isCodexCapacityError(errorBody) {
+		return errorBody
+	}
+	message := ""
+	for _, path := range []string{"error.message", "message", "body.error.message", "response.error.message"} {
+		if candidate := strings.TrimSpace(ojson.GetBytesNoCopy(errorBody, path).String()); candidate != "" {
+			message = candidate
+			break
+		}
+	}
+	if message == "" {
+		message = "The Codex service is temporarily at capacity. Please try again later."
+	}
+	doc := ojson.NewDocString(`{"error":{}}`)
+	_ = doc.Set("error.type", "rate_limit_error")
+	_ = doc.Set("error.code", "rate_limit_exceeded")
+	_ = doc.Set("error.message", message)
+	return doc.Bytes()
+}
+
+// isCodexCapacityError covers model and provider capacity failures that are
+// safe for Codex clients to retry.
+func isCodexCapacityError(errorBody []byte) bool {
+	return isCodexTransientCapacityError(errorBody) ||
+		strings.EqualFold(codexErrorCodeOf(errorBody), "server_is_overloaded")
 }
 
 func classifyCodexStatusError(statusCode int, body []byte) []byte {
@@ -750,18 +782,14 @@ func observeCodexTokenEvent(reporter *helps.UsageReporter, payload []byte) {
 	reporter.ObserveResponseModel(payload)
 }
 
-// newCodexBootstrapOverloadErr reports a buffered overload rejection with its real status.
-//
-// The status is deliberately produced here instead of in codexTerminalFailureStatus: that mapping
-// is shared with the unbuffered path, where the rejection is delivered in-stream and a status
-// change would alter cooldown classification and retry-after parsing for everyone. Keeping 503
-// scoped to this path means disabling the feature restores the previous behaviour exactly.
+// newCodexBootstrapOverloadErr reports a buffered overload rejection using the
+// retryable status and payload contract exposed to Codex clients.
 func newCodexBootstrapOverloadErr(body []byte) statusErr {
-	return newCodexStatusErrWithHeaders(http.StatusServiceUnavailable, parseCodexWebsocketErrorHeaders(body), body)
+	return newCodexStatusErrWithHeaders(http.StatusTooManyRequests, parseCodexWebsocketErrorHeaders(body), body)
 }
 
 func newCodexBootstrapOverloadErrWithRetryAfter(body []byte, preferredRetryAfter *time.Duration) statusErr {
-	err := newCodexStatusErr(http.StatusServiceUnavailable, body)
+	err := newCodexStatusErr(http.StatusTooManyRequests, body)
 	if preferredRetryAfter != nil {
 		delay := *preferredRetryAfter
 		err.retryAfter = &delay

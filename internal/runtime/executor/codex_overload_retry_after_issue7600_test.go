@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -16,6 +17,28 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestCodexCapacityErrorsNormalizeToRetryableRateLimit(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded"}}`,
+		`{"error":{"message":"Selected model is at capacity. Please try a different model."}}`,
+		`{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`,
+	} {
+		err := newCodexStatusErr(http.StatusServiceUnavailable, []byte(body))
+		if got := err.StatusCode(); got != http.StatusTooManyRequests {
+			t.Fatalf("StatusCode() = %d, want 429 for %s", got, body)
+		}
+		if !err.IsTransientRateLimit() {
+			t.Fatalf("capacity error is not marked transient: %s", err)
+		}
+		if got := ojson.Get(err.Error(), "error.type").String(); got != "rate_limit_error" {
+			t.Fatalf("error.type = %q, want rate_limit_error", got)
+		}
+		if got := ojson.Get(err.Error(), "error.code").String(); got != "rate_limit_exceeded" {
+			t.Fatalf("error.code = %q, want rate_limit_exceeded", got)
+		}
+	}
+}
 
 const (
 	issue7600CapturedOverload326 = `{"type":"error","error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"326","retry-after-ms":"326000"}},"sequence_number":3}`
@@ -47,37 +70,37 @@ func TestIssue7600CodexTerminalOverloadHonorsNestedRetryAfter(t *testing.T) {
 		{
 			name:       "captured ws overload 326s",
 			payload:    issue7600CapturedOverload326,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  326 * time.Second,
 		},
 		{
 			name:       "captured ws overload 303s",
 			payload:    issue7600CapturedOverload303,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  303 * time.Second,
 		},
 		{
 			name:       "response failed overload with nested headers",
 			payload:    `{"type":"response.failed","response":{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"326"}}},"sequence_number":3}`,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  326 * time.Second,
 		},
 		{
 			name:       "error event with top-level headers and omitted status",
 			payload:    `{"type":"error","headers":{"retry-after":"180"},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded."},"sequence_number":3}`,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  180 * time.Second,
 		},
 		{
 			name:       "mixed-case Retry-After inside nested error.headers",
 			payload:    `{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"Retry-After":"45"}},"sequence_number":3}`,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  45 * time.Second,
 		},
 		{
 			name:       "conflicting top-level headers outrank nested error.headers",
 			payload:    `{"type":"error","headers":{"retry-after":"326"},"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded.","headers":{"retry-after":"1"}},"sequence_number":3}`,
-			wantStatus: http.StatusBadGateway,
+			wantStatus: http.StatusTooManyRequests,
 			wantDelay:  326 * time.Second,
 		},
 	}
@@ -139,8 +162,8 @@ func TestIssue7600CodexWebsocketOverloadExplicit503HonorsRetryAfter(t *testing.T
 				t.Fatal("parseCodexWebsocketErrorWithCooling returned ok=false, want true")
 			}
 			var status interface{ StatusCode() int }
-			if !errors.As(errWS, &status) || status.StatusCode() != http.StatusServiceUnavailable {
-				t.Fatalf("StatusCode() = %v, want 503", errWS)
+			if !errors.As(errWS, &status) || status.StatusCode() != http.StatusTooManyRequests {
+				t.Fatalf("StatusCode() = %v, want 429", errWS)
 			}
 			var withHeaders interface{ Headers() http.Header }
 			if !errors.As(errWS, &withHeaders) || withHeaders.Headers().Get("Retry-After") != tc.wantHeader {
@@ -157,8 +180,8 @@ func TestIssue7600CodexBootstrapOverloadPreservesRetryAfter(t *testing.T) {
 		t.Fatal("codexTerminalFailureErrWithCooling returned ok=false, want true")
 	}
 	bootstrapErr := newCodexBootstrapOverloadErr(terminalBody)
-	if got := bootstrapErr.StatusCode(); got != http.StatusServiceUnavailable {
-		t.Fatalf("StatusCode() = %d, want 503", got)
+	if got := bootstrapErr.StatusCode(); got != http.StatusTooManyRequests {
+		t.Fatalf("StatusCode() = %d, want 429", got)
 	}
 	assertIssue7600RetryAfter(t, bootstrapErr, 326*time.Second)
 
@@ -171,8 +194,8 @@ func TestIssue7600CodexBootstrapOverloadPreservesRetryAfter(t *testing.T) {
 		assertIssue7600RetryAfter(t, streamErr, 326*time.Second)
 
 		overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(body, streamErr.RetryAfter())
-		if got := overloadErr.StatusCode(); got != http.StatusServiceUnavailable {
-			t.Fatalf("StatusCode() = %d, want 503", got)
+		if got := overloadErr.StatusCode(); got != http.StatusTooManyRequests {
+			t.Fatalf("StatusCode() = %d, want 429", got)
 		}
 		assertIssue7600RetryAfter(t, overloadErr, 326*time.Second)
 	})
@@ -213,8 +236,8 @@ func TestIssue7600CodexBootstrapOverloadPreservesRetryAfter(t *testing.T) {
 				}
 
 				overloadErr := newCodexBootstrapOverloadErrWithRetryAfter(body, streamErr.RetryAfter())
-				if got := overloadErr.StatusCode(); got != http.StatusServiceUnavailable {
-					t.Fatalf("StatusCode() = %d, want 503", got)
+				if got := overloadErr.StatusCode(); got != http.StatusTooManyRequests {
+					t.Fatalf("StatusCode() = %d, want 429", got)
 				}
 				if got := overloadErr.RetryAfter(); got != nil {
 					t.Fatalf("overloadErr.RetryAfter() = %v, want nil", *got)
@@ -265,19 +288,19 @@ func TestIssue7600CodexWebsocketsExecuteStreamPreservesOverloadRetryAfter(t *tes
 			name:      "unbuffered",
 			buffering: false,
 			payload:   issue7600CapturedOverload326,
-			wantCode:  http.StatusServiceUnavailable,
+			wantCode:  http.StatusTooManyRequests,
 		},
 		{
 			name:      "bootstrap_buffering",
 			buffering: true,
 			payload:   issue7600CapturedOverload326,
-			wantCode:  http.StatusServiceUnavailable,
+			wantCode:  http.StatusTooManyRequests,
 		},
 		{
 			name:      "bootstrap_buffering_conflicting_headers",
 			buffering: true,
 			payload:   `{"type":"error","headers":{"retry-after":"326"},"error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after":"1"}},"sequence_number":3}`,
-			wantCode:  http.StatusServiceUnavailable,
+			wantCode:  http.StatusTooManyRequests,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -373,8 +396,8 @@ func TestIssue7600CodexSSEBootstrapConflictingHeadersPreservesTopLevelRetryAfter
 	if result != nil {
 		t.Fatal("expected nil result so buffered frames do not leak")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("StatusCode() = %d, want 503", got)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("StatusCode() = %d, want 429", got)
 	}
 	assertIssue7600RetryAfter(t, err, 326*time.Second)
 }

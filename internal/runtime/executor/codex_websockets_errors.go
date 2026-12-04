@@ -66,7 +66,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexTransientCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexCapacityError(body) {
 		return http.StatusTooManyRequests
 	}
 	if codexTerminalErrorIsContextLength(body) {
@@ -81,7 +81,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	errorType := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.type").String()))
 	errorCode := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))
 	if errorType == "service_unavailable_error" || errorCode == "server_is_overloaded" {
-		return http.StatusServiceUnavailable
+		return http.StatusTooManyRequests
 	}
 	return codexTerminalFailureStatus(body)
 }
@@ -100,13 +100,21 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
+	isCapacity := isCodexCapacityError(out)
+	if isCapacity {
+		status = http.StatusTooManyRequests
+		out = normalizeCodexCapacityError(out)
+		doc := ojson.NewDoc(out)
+		_ = doc.Set("type", "error")
+		_ = doc.Set("status", status)
+		out = doc.Bytes()
+	}
 	isUsageLimit := isCodexUsageLimitError(out)
 	statusError := statusErr{
-		code:             status,
-		msg:              string(out),
-		credentialScoped: isUsageLimit && !modelLevelCooling,
-		transientRateLimit: status == http.StatusTooManyRequests && !isUsageLimit &&
-			(isCodexTransientCapacityError(out) || strings.EqualFold(codexErrorCodeOf(out), "server_is_overloaded")),
+		code:               status,
+		msg:                string(out),
+		credentialScoped:   isUsageLimit && !modelLevelCooling,
+		transientRateLimit: status == http.StatusTooManyRequests && !isUsageLimit && isCapacity,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.

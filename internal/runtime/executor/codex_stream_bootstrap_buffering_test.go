@@ -131,8 +131,8 @@ func TestCodexExecutor_BootstrapBuffering_OverloadFailsAttemptWithoutLeakingHand
 	if result != nil {
 		t.Fatal("expected nil result so no buffered handshake chunk can reach the client")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d (upstream hides 503 behind HTTP 200)", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d (upstream hides the overload status behind HTTP 200)", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -705,8 +705,8 @@ func TestCodexExecutor_BootstrapBuffering_NonContentFramesDoNotReleaseStream(t *
 			if result != nil {
 				t.Fatal("expected nil result so no buffered chunk can reach the client")
 			}
-			if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-				t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+			if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+				t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 			}
 		})
 	}
@@ -1022,11 +1022,10 @@ func TestCodexExecutor_BootstrapBuffering_DefaultDisabledPassthrough(t *testing.
 	if streamErr == nil {
 		t.Fatal("expected stream error in chunks for default unbuffered mode")
 	}
-	// Disabling the feature must restore the previous behaviour exactly, status classification
-	// included: the 503 restoration is scoped to the buffered failover path, so an unbuffered
-	// overload still classifies as a bad gateway and keeps its old cooldown treatment.
-	if got := statusCodeFromTestError(t, streamErr); got != http.StatusBadGateway {
-		t.Fatalf("status code = %d, want %d while buffering is disabled", got, http.StatusBadGateway)
+	// Disabling the feature keeps the same retryable overload classification while
+	// delivering the failure in-stream instead of failing over before commitment.
+	if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d while buffering is disabled", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1062,8 +1061,8 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_OverloadFailsAttempt(t *test
 	if result != nil {
 		t.Fatal("expected nil result so no buffered handshake frame can reach the client")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1084,8 +1083,8 @@ func TestCodexExecutor_BootstrapBuffering_OverloadAfterModerationMetadataFailsAt
 	if result != nil {
 		t.Fatal("expected nil result so no buffered frame can reach the client")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1102,8 +1101,8 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_OverloadAfterModerationMetad
 	if result != nil {
 		t.Fatal("expected nil result so no buffered frame can reach the client")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1149,8 +1148,8 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_PrivateHandshakeFramesDoNotE
 	if result != nil {
 		t.Fatal("expected nil result so no buffered frame can reach the client")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 }
 
@@ -1234,13 +1233,12 @@ func TestCodexWebsocketsExecutor_BootstrapBuffering_DefaultDisabledPassthrough(t
 	if streamErr == nil {
 		t.Fatal("expected stream error in chunks for default unbuffered mode")
 	}
-	if got := statusCodeFromTestError(t, streamErr); got != http.StatusBadGateway {
-		t.Fatalf("status code = %d, want %d while buffering is disabled", got, http.StatusBadGateway)
+	if got := statusCodeFromTestError(t, streamErr); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d while buffering is disabled", got, http.StatusTooManyRequests)
 	}
 }
 
-// The 503 restoration is scoped to the buffered failover path, so this only covers which
-// rejections are eligible to replace the whole attempt.
+// This covers which rejections are eligible to replace the whole attempt.
 func TestIsCodexOverloadBootstrapFailureRejectsRequestFaults(t *testing.T) {
 	notOverload := []string{
 		`{"error":{"type":"invalid_request_error","code":"invalid_value"}}`,
@@ -1344,8 +1342,8 @@ func TestCodexWebsocketsExecutor_BootstrapOverload_DoesNotNotifyDownstreamDiscon
 	if err == nil {
 		t.Fatal("expected the overload rejection to fail the attempt")
 	}
-	if got := statusCodeFromTestError(t, err); got != http.StatusServiceUnavailable {
-		t.Fatalf("status code = %d, want %d", got, http.StatusServiceUnavailable)
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
 	}
 	if notified {
 		t.Fatal("bootstrap overload must not signal a downstream disconnect: the conductor still has to retry on another credential, and signalling closes the client connection with zero frames delivered")
