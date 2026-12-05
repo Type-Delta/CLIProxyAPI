@@ -331,7 +331,7 @@ routing:
   session-affinity-rebind-on: "any"
 
   # Absolute session affinity (ASA) binds a session on a target credential type to
-  # the first credential it uses, permanently: no TTL and no failover. It replaces
+  # the first credential that accepts its request, permanently: no TTL and no failover. It replaces
   # session affinity and custom rules for those requests and works without
   # routing.session-affinity. A model served by several providers binds only when
   # routing picks a target credential. Set false to disable ASA.

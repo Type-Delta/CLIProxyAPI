@@ -2036,7 +2036,7 @@ func (s *SessionAffinitySelector) boundMixedAbsoluteKeys(model string, opts clip
 	return "", ""
 }
 
-// bindMixedAbsolute binds an unbound mixed-provider session when routing picked a target credential.
+// bindMixedAbsolute stages a binding for an unbound mixed-provider session when routing picked a target credential.
 func (s *SessionAffinitySelector) bindMixedAbsolute(ctx context.Context, model string, opts cliproxyexecutor.Options, auth *Auth) {
 	if !isAbsoluteAffinityTarget(auth, s.absoluteTargets) {
 		return
@@ -2050,7 +2050,7 @@ func (s *SessionAffinitySelector) bindMixedAbsolute(ctx context.Context, model s
 	if c, _ := ctx.Value(routingCaptureKey{}).(*routingCapture); c == nil || c.trace.Affinity == nil || c.trace.Affinity.State != routing.AffinityKept {
 		captureAffinity(ctx, routing.AffinityNew, "")
 	}
-	s.bindAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
+	s.stageAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
 }
 
 // lookupAbsolute finds the binding under key, then under fallbackKey.
@@ -2603,17 +2603,27 @@ func (s *SessionAffinitySelector) pickAbsolute(ctx context.Context, provider, mo
 	if auth == nil {
 		return nil, true, absoluteAffinityNoTargetError(provider)
 	}
-	s.bindAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
+	s.stageAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
 	return auth, true, nil
 }
 
-// bindAbsolute writes a permanent ASA binding and marks the request as governed by it.
-func (s *SessionAffinitySelector) bindAbsolute(ctx context.Context, provider string, opts cliproxyexecutor.Options, authID, key, fallbackKey string) {
-	keys := []string{key}
-	if fallbackKey != "" {
-		keys = append(keys, fallbackKey)
+// absolutePendingBindingMetadataKey carries a staged ASA binding from Pick to OnResult.
+const absolutePendingBindingMetadataKey = "cpa_absolute_pending_binding"
+
+type pendingAbsoluteBinding struct {
+	authID      string
+	key         string
+	fallbackKey string
+	binding     sessionBinding
+}
+
+// stageAbsolute marks the request as governed by ASA. OnResult writes the permanent
+// binding only once the picked credential accepts the request.
+func (s *SessionAffinitySelector) stageAbsolute(ctx context.Context, provider string, opts cliproxyexecutor.Options, authID, key, fallbackKey string) {
+	opts.Metadata[absolutePendingBindingMetadataKey] = pendingAbsoluteBinding{
+		authID: authID, key: key, fallbackKey: fallbackKey,
+		binding: sessionBinding{provider: canonicalSchedulingProvider(provider), boundAt: time.Now(), requestID: coreusage.ProxyRequestIDFromContext(ctx)},
 	}
-	s.absoluteCache.setAliases(authID, sessionBinding{provider: canonicalSchedulingProvider(provider), boundAt: time.Now(), requestID: coreusage.ProxyRequestIDFromContext(ctx)}, keys...)
 	opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey] = key
 	opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = authID
 }
@@ -3082,10 +3092,21 @@ func (s *SessionAffinitySelector) OnResult(res Result) {
 		return
 	}
 	if key, _ := res.Options.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey].(string); key != "" {
-		// The binding was written at pick time and never moves; results only refresh persistence.
-		if res.Success && s.absoluteCache != nil {
-			s.absoluteCache.Touch(key, res.AuthID)
+		// Bindings never move once written; failed results leave a staged binding unwritten.
+		if !res.Success || s.absoluteCache == nil {
+			return
 		}
+		if p, ok := res.Options.Metadata[absolutePendingBindingMetadataKey].(pendingAbsoluteBinding); ok && p.authID == res.AuthID {
+			if _, _, bound := s.lookupAbsolute(p.key, p.fallbackKey); !bound {
+				keys := []string{p.key}
+				if p.fallbackKey != "" {
+					keys = append(keys, p.fallbackKey)
+				}
+				s.absoluteCache.setAliases(p.authID, p.binding, keys...)
+				return
+			}
+		}
+		s.absoluteCache.Touch(key, res.AuthID)
 		return
 	}
 

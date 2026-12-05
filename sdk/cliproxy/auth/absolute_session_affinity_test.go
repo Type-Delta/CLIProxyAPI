@@ -31,6 +31,7 @@ func TestAbsoluteSessionAffinityBindsOAuthAntigravityWithoutFallback(t *testing.
 	if picked.ID != first.ID {
 		t.Fatalf("first auth = %q, want %q", picked.ID, first.ID)
 	}
+	selector.OnResult(Result{AuthID: picked.ID, Success: true, Options: opts})
 
 	secondPick, errSecond := selector.Pick(context.Background(), "antigravity", "gemini-test", opts, []*Auth{first, second})
 	if errSecond != nil || secondPick == nil || secondPick.ID != first.ID {
@@ -102,7 +103,11 @@ func TestAbsoluteSessionAffinityTraceAndDryRunMatchLiveBinding(t *testing.T) {
 	}
 	pick := func(p string) (*Auth, *routing.Trace, error) {
 		ctx, holder := routing.WithTraceHolder(context.Background())
-		selected, _, err := manager.pickNext(ctx, p, p+"-"+model, opts(), nil)
+		o := opts()
+		selected, _, err := manager.pickNext(ctx, p, p+"-"+model, o, nil)
+		if selected != nil {
+			affinity.OnResult(Result{AuthID: selected.ID, Success: true, Options: o})
+		}
 		return selected, holder.Last(), err
 	}
 
@@ -180,10 +185,12 @@ func TestAbsoluteSessionAffinityKeepsHashSessionAcrossTurns(t *testing.T) {
 	turn2 := []byte(`{"systemInstruction":{"parts":[{"text":"sys"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{"role":"user","parts":[{"text":"next"}]}]}`)
 	pick := func(payload []byte) string {
 		t.Helper()
-		picked, err := selector.Pick(context.Background(), "antigravity", "gemini-test", cliproxyexecutor.Options{OriginalRequest: payload, Metadata: map[string]any{}}, auths)
+		opts := cliproxyexecutor.Options{OriginalRequest: payload, Metadata: map[string]any{}}
+		picked, err := selector.Pick(context.Background(), "antigravity", "gemini-test", opts, auths)
 		if err != nil || picked == nil {
 			t.Fatalf("Pick() = %v, %v", picked, err)
 		}
+		selector.OnResult(Result{AuthID: picked.ID, Success: true, Options: opts})
 		return picked.ID
 	}
 	first := pick(turn1)
@@ -216,10 +223,11 @@ func TestAbsoluteSessionAffinityMixedProviderBindsOnlyTargetPicks(t *testing.T) 
 	if err != nil || picked.ID != claude.ID || opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey] != nil {
 		t.Fatalf("non-target pick = %v, %v, metadata %v", picked, err, opts.Metadata)
 	}
-	// The strategy picks a target credential: the session is bound.
+	// The strategy picks a target credential: the session binds once the request is accepted.
 	if picked, opts, err = pick("mixed-session", agy); err != nil || picked.ID != agy.ID || opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey] == nil {
 		t.Fatalf("target pick = %v, %v, metadata %v", picked, err, opts.Metadata)
 	}
+	selector.OnResult(Result{AuthID: agy.ID, Success: true, Options: opts})
 	// The binding now outranks the strategy, which would prefer the Claude credential.
 	if picked, _, err = pick("mixed-session", claude, agy); err != nil || picked.ID != agy.ID {
 		t.Fatalf("bound pick = %v, %v, want %q", picked, err, agy.ID)
@@ -267,6 +275,9 @@ func TestAbsoluteSessionAffinityMixedProviderTraceAndDryRun(t *testing.T) {
 		ctx, holder := routing.WithTraceHolder(context.Background())
 		opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"asa-mix"}}, Metadata: map[string]any{}}
 		selected, _, _, err := manager.pickNextMixed(ctx, []string{plain, target}, model, opts, nil)
+		if selected != nil {
+			affinity.OnResult(Result{AuthID: selected.ID, Success: true, Options: opts})
+		}
 		return selected, holder.Last(), err
 	}
 	dryRun := func() *DryRunProjection {
@@ -305,5 +316,64 @@ func TestAbsoluteSessionAffinityMixedProviderTraceAndDryRun(t *testing.T) {
 	}
 	if dry := dryRun(); dry.Trace.Candidates[dry.Trace.Pick].ID != "mix-b-target" || dry.Trace.Affinity.State != routing.AffinityKept {
 		t.Fatalf("bound dry run pick=%d affinity=%+v", dry.Trace.Pick, dry.Trace.Affinity)
+	}
+}
+
+type asaRejectingExecutor struct {
+	schedulerTestExecutor
+	reject *bool
+}
+
+func (e asaRejectingExecutor) Execute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if *e.reject {
+		return cliproxyexecutor.Response{}, &Error{Code: "rejected", Message: "endpoint not allowed", HTTPStatus: http.StatusBadRequest}
+	}
+	return cliproxyexecutor.Response{}, nil
+}
+
+func TestAbsoluteSessionAffinityBindsOnlyAcceptedRequests(t *testing.T) {
+	const provider = "asa-accept"
+	const model = "asa-accept-model"
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:        &RoundRobinSelector{},
+		TTL:             time.Hour,
+		Absolute:        true,
+		AbsoluteTargets: []string{"oauth-" + provider},
+		AbsoluteOnly:    true,
+	})
+	defer affinity.Stop()
+	reject := true
+	manager := NewManager(nil, affinity, nil)
+	manager.RegisterExecutor(asaRejectingExecutor{schedulerTestExecutor{provider: provider}, &reject})
+	oauth := map[string]string{AttributeAuthKind: AuthKindOAuth}
+	for _, a := range []*Auth{
+		{ID: "accept-a", Provider: provider, Status: StatusActive, Attributes: oauth},
+		{ID: "accept-b", Provider: provider, Status: StatusActive, Attributes: oauth},
+	} {
+		if _, err := manager.Register(WithSkipPersist(context.Background()), a); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+		id := a.ID
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	execute := func() error {
+		opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"asa-accept"}}, Metadata: map[string]any{}}
+		_, err := manager.Execute(context.Background(), []string{provider}, cliproxyexecutor.Request{Model: model}, opts)
+		return err
+	}
+
+	if err := execute(); err == nil {
+		t.Fatal("rejected request succeeded")
+	}
+	if n := affinity.absoluteCache.Len(); n != 0 {
+		t.Fatalf("rejected request left %d ASA bindings", n)
+	}
+	reject = false
+	if err := execute(); err != nil {
+		t.Fatalf("accepted request err=%v", err)
+	}
+	if n := affinity.absoluteCache.Len(); n == 0 {
+		t.Fatal("accepted request left no ASA binding")
 	}
 }
