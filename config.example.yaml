@@ -330,6 +330,16 @@ routing:
   # Ignored when routing.session-affinity is false.
   session-affinity-rebind-on: "any"
 
+  # Absolute session affinity (ASA) binds a session on a target credential type to
+  # the first credential it uses, permanently: no TTL and no failover. It replaces
+  # session affinity and custom rules for those requests and works without
+  # routing.session-affinity. A model served by several providers binds only when
+  # routing picks a target credential. Set false to disable ASA.
+  absolute-session-affinity: true
+  # Target credential types as "<kind>-<provider>", kind "oauth" or "apikey",
+  # e.g. "oauth-antigravity" or "apikey-gemini". Default: ["oauth-antigravity"].
+  absolute-session-affinity-targets: ["oauth-antigravity"]
+
   # When true, unprefixed model requests only use credentials without a prefix (except when prefix == model name).
   force-model-prefix: false
 

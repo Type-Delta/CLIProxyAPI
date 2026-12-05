@@ -1928,10 +1928,15 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 type SessionAffinitySelector struct {
 	fallback          Selector
 	cache             *SessionCache
+	absoluteCache     *SessionCache
 	matcher           *cliproxysession.MerklePrefixMatcher
 	subagentAffinity  bool
 	rebindOnQuotaOnly bool
 	rebindOnNever     bool
+	absoluteEnabled   bool
+	absoluteTargets   map[string]struct{}
+	// absoluteOnly leaves requests outside ASA to the fallback strategy.
+	absoluteOnly bool
 }
 
 const (
@@ -1954,6 +1959,111 @@ func normalizeSessionAffinityRebindOn(value string) string {
 	default:
 		return SessionAffinityRebindOnAny
 	}
+}
+
+// normalizeAbsoluteAffinityTargets parses "<kind>-<provider>" credential types such as
+// "oauth-antigravity" or "apikey-claude". Unset defaults to OAuth Antigravity.
+func normalizeAbsoluteAffinityTargets(values []string) map[string]struct{} {
+	if len(values) == 0 {
+		values = []string{"oauth-antigravity"}
+	}
+	targets := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		value = strings.ToLower(strings.TrimSpace(value))
+		kind, provider, ok := strings.Cut(value, "-")
+		if ok && provider != "" && (kind == AuthKindOAuth || kind == AuthKindAPIKey) {
+			targets[value] = struct{}{}
+		}
+	}
+	return targets
+}
+
+func absoluteAffinityTargetKey(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	return auth.AuthKind() + "-" + strings.ToLower(strings.TrimSpace(auth.Provider))
+}
+
+func isAbsoluteAffinityTarget(auth *Auth, targets map[string]struct{}) bool {
+	_, ok := targets[absoluteAffinityTargetKey(auth)]
+	return ok
+}
+
+// absoluteKeys returns the ASA binding keys when ASA governs a request for provider:
+// ASA is enabled, a target credential type belongs to provider, and the request has a session.
+// fallbackKey is the earlier identity of the same conversation, such as the first-turn hash.
+func (s *SessionAffinitySelector) absoluteKeys(provider, model string, opts cliproxyexecutor.Options) (key, fallbackKey string) {
+	if s == nil || !s.absoluteEnabled {
+		return "", ""
+	}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	covered := false
+	for target := range s.absoluteTargets {
+		if _, targetProvider, _ := strings.Cut(target, "-"); targetProvider == provider {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		return "", ""
+	}
+	primaryID, fallbackID := extractSessionIDs(opts.Headers, opts.OriginalRequest, opts.Metadata)
+	if primaryID == "" {
+		return "", ""
+	}
+	format := func(id string) string {
+		return "absolute::" + provider + "::" + cliproxysession.BoundSessionIdentity(id) + "::" + canonicalModelKey(model)
+	}
+	key = format(primaryID)
+	if fallbackID != "" && fallbackID != primaryID {
+		fallbackKey = format(fallbackID)
+	}
+	return key, fallbackKey
+}
+
+// boundMixedAbsoluteKeys returns the ASA keys of a mixed-provider request whose session is
+// already bound under one of the target providers. Unbound sessions return no keys: routing
+// runs normally and bindMixedAbsolute binds only when it picks a target credential.
+func (s *SessionAffinitySelector) boundMixedAbsoluteKeys(model string, opts cliproxyexecutor.Options) (key, fallbackKey string) {
+	for target := range s.absoluteTargets {
+		_, provider, _ := strings.Cut(target, "-")
+		key, fallbackKey = s.absoluteKeys(provider, model, opts)
+		if _, _, ok := s.lookupAbsolute(key, fallbackKey); ok {
+			return key, fallbackKey
+		}
+	}
+	return "", ""
+}
+
+// bindMixedAbsolute binds an unbound mixed-provider session when routing picked a target credential.
+func (s *SessionAffinitySelector) bindMixedAbsolute(ctx context.Context, model string, opts cliproxyexecutor.Options, auth *Auth) {
+	if !isAbsoluteAffinityTarget(auth, s.absoluteTargets) {
+		return
+	}
+	_, provider, _ := strings.Cut(absoluteAffinityTargetKey(auth), "-")
+	key, fallbackKey := s.absoluteKeys(provider, model, opts)
+	if key == "" {
+		return
+	}
+	captureAbsoluteAffinity(ctx)
+	if c, _ := ctx.Value(routingCaptureKey{}).(*routingCapture); c == nil || c.trace.Affinity == nil || c.trace.Affinity.State != routing.AffinityKept {
+		captureAffinity(ctx, routing.AffinityNew, "")
+	}
+	s.bindAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
+}
+
+// lookupAbsolute finds the binding under key, then under fallbackKey.
+func (s *SessionAffinitySelector) lookupAbsolute(key, fallbackKey string) (authID, boundKey string, ok bool) {
+	for _, candidate := range []string{key, fallbackKey} {
+		if candidate == "" {
+			continue
+		}
+		if authID, _, _, ok = s.absoluteCache.LookupBinding(candidate); ok {
+			return authID, candidate, true
+		}
+	}
+	return "", "", false
 }
 
 type sessionAffinityTransientAuthIDsKey struct{}
@@ -2094,7 +2204,11 @@ type SessionAffinityConfig struct {
 	SubagentAffinity *bool
 	RebindOn         string
 	// Persistent uses the existing local KV store for restart continuity.
-	Persistent bool
+	Persistent      bool
+	Absolute        bool
+	AbsoluteTargets []string
+	// AbsoluteOnly disables regular session affinity while keeping ASA.
+	AbsoluteOnly bool
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -2121,10 +2235,14 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	return &SessionAffinitySelector{
 		fallback:          cfg.Fallback,
 		cache:             newSessionCache(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent),
+		absoluteCache:     newSessionCacheWithPrefix(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent, true, "routing:absolute-session-affinity:v1:"),
 		matcher:           cliproxysession.NewMerklePrefixMatcherWithConfig(cliproxysession.MerklePrefixMatcherConfig{TTL: cfg.TTL, Persistent: cfg.Persistent}),
 		subagentAffinity:  subagentAffinity,
 		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
 		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
+		absoluteEnabled:   cfg.Absolute,
+		absoluteTargets:   normalizeAbsoluteAffinityTargets(cfg.AbsoluteTargets),
+		absoluteOnly:      cfg.Absolute && cfg.AbsoluteOnly,
 	}
 }
 
@@ -2189,6 +2307,25 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	entry := selectorLogEntry(ctx)
 	if opts.Metadata == nil {
 		opts.Metadata = make(map[string]any)
+	}
+	if s.absoluteEnabled {
+		if selected, handled, errAbsolute := s.pickAbsolute(ctx, provider, model, opts, auths); handled {
+			return selected, errAbsolute
+		}
+		if provider == "mixed" {
+			defer func() {
+				if errPick == nil && selected != nil {
+					s.bindMixedAbsolute(ctx, model, opts, selected)
+				}
+			}()
+		}
+	}
+	if s.absoluteOnly {
+		available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, auths, provider, model, time.Now())
+		if errAvailable != nil {
+			return nil, errAvailable
+		}
+		return s.pickFallback(ctx, provider, model, opts, available, &reservation)
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
@@ -2404,6 +2541,96 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 		entry.Infof("session-affinity: cache miss, new binding | session=%s auth=%s provider=%s model=%s", truncateSessionID(primaryID), auth.ID, provider, model)
 	}
 	return auth, nil
+}
+
+func (s *SessionAffinitySelector) pickAbsolute(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth) (*Auth, bool, error) {
+	key, fallbackKey := s.absoluteKeys(provider, model, opts)
+	if provider == "mixed" {
+		key, fallbackKey = s.boundMixedAbsoluteKeys(model, opts)
+	}
+	if key == "" {
+		return nil, false, nil
+	}
+	captureAbsoluteAffinity(ctx)
+	targets := make([]*Auth, 0, len(auths))
+	for _, auth := range auths {
+		if isAbsoluteAffinityTarget(auth, s.absoluteTargets) {
+			targets = append(targets, auth)
+		}
+	}
+	if opts.Metadata == nil {
+		opts.Metadata = make(map[string]any)
+	}
+	opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey] = key
+	if authID, boundKey, ok := s.lookupAbsolute(key, fallbackKey); ok {
+		captureAffinityBinding(ctx, s.absoluteCache, boundKey)
+		for _, auth := range targets {
+			if auth.ID != authID {
+				continue
+			}
+			available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, []*Auth{auth}, provider, model, time.Now())
+			if errAvailable == nil && len(available) == 1 {
+				if boundKey != key {
+					// Later turns carry a new identity; alias it to the conversation's binding.
+					s.absoluteCache.SetAliases(auth.ID, key, boundKey)
+				}
+				captureAffinity(ctx, routing.AffinityKept, auth.ID)
+				opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = auth.ID
+				return auth, true, nil
+			}
+			captureAffinity(ctx, routing.AffinityRefused, auth.ID)
+			return nil, true, absoluteAffinityUnavailableError(auth.ID, false, errAvailable)
+		}
+		captureAffinity(ctx, routing.AffinityRefused, authID)
+		return nil, true, absoluteAffinityUnavailableError(authID, true, nil)
+	}
+	captureAffinity(ctx, routing.AffinityNew, "")
+	if len(targets) == 0 {
+		return nil, true, absoluteAffinityNoTargetError(provider)
+	}
+	available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, targets, provider, model, time.Now())
+	if errAvailable != nil {
+		return nil, true, errAvailable
+	}
+	// ASA sits below the routing gate: custom rules do not narrow its pool.
+	selectionCtx := context.WithValue(ctx, routingPoolKey{}, (*routingPool)(nil))
+	strategyAuths := routingStrategyAuths(selectionCtx, available)
+	captureRoutingTier(ctx, strategyAuths)
+	auth, errPick := s.fallback.Pick(selectionCtx, provider, model, opts, strategyAuths)
+	if errPick != nil {
+		return nil, true, errPick
+	}
+	if auth == nil {
+		return nil, true, absoluteAffinityNoTargetError(provider)
+	}
+	s.bindAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
+	return auth, true, nil
+}
+
+// bindAbsolute writes a permanent ASA binding and marks the request as governed by it.
+func (s *SessionAffinitySelector) bindAbsolute(ctx context.Context, provider string, opts cliproxyexecutor.Options, authID, key, fallbackKey string) {
+	keys := []string{key}
+	if fallbackKey != "" {
+		keys = append(keys, fallbackKey)
+	}
+	s.absoluteCache.setAliases(authID, sessionBinding{provider: canonicalSchedulingProvider(provider), boundAt: time.Now(), requestID: coreusage.ProxyRequestIDFromContext(ctx)}, keys...)
+	opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey] = key
+	opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = authID
+}
+
+func absoluteAffinityNoTargetError(provider string) *Error {
+	return &Error{Code: "session_absolute_target_unavailable", Message: fmt.Sprintf("absolute session affinity covers %s, but no eligible target credential is available; refusing fallback", provider), HTTPStatus: http.StatusServiceUnavailable}
+}
+
+func absoluteAffinityUnavailableError(authID string, deleted bool, cause error) *Error {
+	if deleted {
+		return &Error{Code: "session_absolute_credential_deleted", Message: fmt.Sprintf("absolute session affinity is bound to credential %q, but that credential no longer exists; refusing failover", authID), HTTPStatus: http.StatusGone}
+	}
+	message := fmt.Sprintf("absolute session affinity is bound to credential %q, but it is unavailable; refusing failover", authID)
+	if cause != nil {
+		message += ": " + cause.Error()
+	}
+	return &Error{Code: "session_absolute_auth_unavailable", Message: message, HTTPStatus: http.StatusServiceUnavailable}
 }
 
 func (s *SessionAffinitySelector) pickLCP(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, auths []*Auth, entry *log.Entry, reservation **weightedReservation) (*Auth, bool, error) {
@@ -2703,6 +2930,9 @@ func (s *SessionAffinitySelector) Stop() {
 	if s.cache != nil {
 		s.cache.Stop()
 	}
+	if s.absoluteCache != nil {
+		s.absoluteCache.Stop()
+	}
 	if s.matcher != nil {
 		s.matcher.Stop()
 	}
@@ -2849,6 +3079,13 @@ func (s *SessionAffinitySelector) LookupAffinity(provider, model, sessionID stri
 // OnResult handles session affinity binding or release based on execution outcome.
 func (s *SessionAffinitySelector) OnResult(res Result) {
 	if s == nil || res.AuthID == "" {
+		return
+	}
+	if key, _ := res.Options.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey].(string); key != "" {
+		// The binding was written at pick time and never moves; results only refresh persistence.
+		if res.Success && s.absoluteCache != nil {
+			s.absoluteCache.Touch(key, res.AuthID)
+		}
 		return
 	}
 
@@ -3023,6 +3260,14 @@ func (s *SessionAffinitySelector) boundAuthForRequest(providers []string, model 
 		}
 	}
 	return "", false
+}
+
+func (s *SessionAffinitySelector) strictForOptions(opts cliproxyexecutor.Options) bool {
+	if s == nil || s.rebindOnNever {
+		return s != nil && s.rebindOnNever
+	}
+	key, _ := opts.Metadata[cliproxyexecutor.AbsoluteSessionAffinityMetadataKey].(string)
+	return key != ""
 }
 
 // isGuardianRequest deliberately matches the header, not the configurable review model.

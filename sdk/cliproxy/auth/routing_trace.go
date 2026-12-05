@@ -58,7 +58,9 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 	m.mu.RLock()
 	selector := m.selector
 	if affinity, ok := selector.(*SessionAffinitySelector); ok {
-		trace.Affinity.State = routing.AffinityNone
+		if !affinity.absoluteOnly {
+			trace.Affinity.State = routing.AffinityNone
+		}
 		selector = affinity.fallback
 	}
 	weighted := false
@@ -371,6 +373,16 @@ func captureAffinity(ctx context.Context, state, bound string) {
 	if state == routing.AffinityKept && c.trace.DecidedBy != routing.DecidedByPin {
 		c.trace.DecidedBy = routing.DecidedByAffinity
 	}
+}
+
+// captureAbsoluteAffinity marks the trace as governed by absolute session affinity,
+// which replaces regular session affinity and custom rules for the request.
+func captureAbsoluteAffinity(ctx context.Context) {
+	c, _ := ctx.Value(routingCaptureKey{}).(*routingCapture)
+	if c == nil || c.trace.Affinity == nil {
+		return
+	}
+	c.trace.Affinity.Absolute = true
 }
 
 func markRoutingDecidedBy(ctx context.Context, by string) {

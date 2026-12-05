@@ -81,3 +81,37 @@ func TestSessionCacheKVExpiryAndEviction(t *testing.T) {
 		t.Fatalf("restore ignored shorter TTL: %v", expiry)
 	}
 }
+
+func TestSessionCacheKVKeepsPermanentBindings(t *testing.T) {
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "kv.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	const prefix = "routing:absolute-session-affinity:v1:"
+	first := newSessionCacheWithPrefix(time.Hour, 8, true, true, prefix)
+	t.Cleanup(first.Stop)
+	first.SetAliases("account-a", "absolute::antigravity::header:s1::model")
+
+	// A config reload or restart builds a new cache; ASA bindings must survive it and stay permanent.
+	restored := newSessionCacheWithPrefix(time.Hour, 8, true, true, prefix)
+	t.Cleanup(restored.Stop)
+	if authID, ok := restored.Get("absolute::antigravity::header:s1::model"); !ok || authID != "account-a" {
+		t.Fatalf("restored permanent binding = %q, %v", authID, ok)
+	}
+	restored.Touch("absolute::antigravity::header:s1::model", "account-a")
+	restored.mu.RLock()
+	expiresAt := restored.entries["absolute::antigravity::header:s1::model"].expiresAt
+	restored.mu.RUnlock()
+	if !expiresAt.IsZero() {
+		t.Fatalf("restored permanent binding gained expiry %v", expiresAt)
+	}
+	again := newSessionCacheWithPrefix(time.Hour, 8, true, true, prefix)
+	t.Cleanup(again.Stop)
+	if authID, ok := again.Get("absolute::antigravity::header:s1::model"); !ok || authID != "account-a" {
+		t.Fatalf("second restore = %q, %v", authID, ok)
+	}
+}

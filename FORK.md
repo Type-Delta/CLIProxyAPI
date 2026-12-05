@@ -3467,6 +3467,16 @@ preserve close-code handling when the upstream close arrives behind queued outpu
 
 **Last updated:** 2026-11-26
 
+### DL083 — Absolute session affinity (ASA)
+
+Routing supports absolute session affinity (ASA): a session on a target credential type is bound permanently to the first credential it uses and never fails over. `routing.absolute-session-affinity` defaults to true for loaded YAML configurations. `routing.absolute-session-affinity-targets` lists `<kind>-<provider>` credential types (`oauth-antigravity`, `apikey-gemini`, ...) and defaults to `oauth-antigravity`. ASA applies when the request's provider has a target type and the request carries a session identity; it then replaces regular session affinity and custom rules, picks a new binding among target credentials with the configured strategy, and returns a descriptive terminal error when the bound credential is deleted or unavailable. Hash-derived sessions also match their first-turn identity, so a conversation keeps its binding as turns are added. Enabling ASA alone does not enable regular session affinity for other requests. A model served by several providers (mixed routing) keeps an existing ASA binding, held under the target provider so it also applies when the model routes through that provider alone; an unbound mixed session routes normally and is bound only when the strategy picks a target credential, and the dry run projects the same outcome.
+
+ASA bindings persist in the local KV store with the maximum encodable expiry and restore without a TTL, so they survive restarts and routing config reloads. Live and dry-run routing traces mark ASA requests with `affinity.absolute` and record the binding state (`new`, `kept`, or `refused`) with binding provenance.
+
+**Implementation evidence:** `internal/config/config_types.go`, `sdk/cliproxy/service_config.go`, `sdk/cliproxy/auth/selector.go`, `sdk/cliproxy/auth/routing_dry_run.go`, `sdk/cliproxy/auth/routing_trace.go`, `sdk/cliproxy/auth/session_cache.go`, `sdk/cliproxy/auth/session_cache_persistence.go`, `sdk/cliproxy/routing/contract.go`, `sdk/cliproxy/auth/absolute_session_affinity_test.go`, and `sdk/cliproxy/auth/session_cache_persistence_test.go`.
+
+**Recorded validation:** ASA selector, trace, dry-run, hash-session and persistence regression tests pass with the `sdk/cliproxy/auth`, `sdk/cliproxy` and `internal/kvstore` packages. A local CPA with real Antigravity OAuth requests showed `new` then `kept` traces for header and Gemini-native sessions, and kept bindings across a restart and a routing config reload.
+
 ### DL082 — OpenCode Go string-only tool results
 
 OpenCode Go's OpenAI-compatible endpoint rejects multimodal tool-result content with

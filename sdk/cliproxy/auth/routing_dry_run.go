@@ -135,12 +135,53 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 	var heldBinding string
 	var refusedBinding *Error
 	keptPick := -1
+	absoluteKey, absoluteFallbackKey := "", ""
+	if affinityEnabled {
+		absoluteKey, absoluteFallbackKey = affinity.absoluteKeys(provider, selectionArgForSelector(affinity, model), opts)
+		if provider == "mixed" {
+			absoluteKey, absoluteFallbackKey = affinity.boundMixedAbsoluteKeys(selectionArgForSelector(affinity, model), opts)
+		}
+	}
+	if absoluteKey != "" {
+		// ASA replaces custom rules and regular affinity; only target credentials can serve.
+		captureAbsoluteAffinity(ctx)
+		ctx = context.WithValue(ctx, routingPoolKey{}, (*routingPool)(nil))
+		rules = nil
+		targets := make([]*Auth, 0, len(eligible))
+		for _, a := range eligible {
+			if isAbsoluteAffinityTarget(a, affinity.absoluteTargets) {
+				targets = append(targets, a)
+			}
+		}
+		eligible = targets
+		if authID, boundKey, ok := affinity.lookupAbsolute(absoluteKey, absoluteFallbackKey); ok {
+			captureAffinityBinding(ctx, affinity.absoluteCache, boundKey)
+			for _, a := range eligible {
+				if a.ID == authID {
+					captureAffinity(ctx, routing.AffinityKept, a.ID)
+					keptPick = capture.indexes[a.ID]
+				}
+			}
+			if keptPick < 0 {
+				captureAffinity(ctx, routing.AffinityRefused, authID)
+				m.mu.RLock()
+				_, exists := m.auths[authID]
+				m.mu.RUnlock()
+				refusedBinding = absoluteAffinityUnavailableError(authID, !exists, nil)
+			}
+		} else {
+			captureAffinity(ctx, routing.AffinityNew, "")
+			if len(eligible) == 0 {
+				refusedBinding = absoluteAffinityNoTargetError(provider)
+			}
+		}
+	}
 	if affinityEnabled {
 		selector = affinity.fallback
 		preserveCtx := selectorContextForAvailableAuths(ctx, affinity, model)
 		transientIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, affinity, affinityCandidates, model, time.Now(), opts.Headers)
 		preserveCtx = withSessionAffinityTransientAuthIDs(preserveCtx, transientIDs)
-		if primaryID != "" {
+		if primaryID != "" && absoluteKey == "" && !affinity.absoluteOnly {
 			trace.Affinity.State = routing.AffinityNew
 			primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 			fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
@@ -276,6 +317,20 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 		trace.Pick = keptPick
 		trace.PickPredicted = true
 		trace.DecidedBy = routing.DecidedByAffinity
+	} else if affinityEnabled && provider == "mixed" && absoluteKey == "" && trace.Pick >= 0 {
+		// An unbound mixed-provider session gains an ASA binding only when the pick is a target.
+		for _, a := range tier {
+			if a.ID != trace.Candidates[trace.Pick].ID || !isAbsoluteAffinityTarget(a, affinity.absoluteTargets) {
+				continue
+			}
+			_, targetProvider, _ := strings.Cut(absoluteAffinityTargetKey(a), "-")
+			if key, _ := affinity.absoluteKeys(targetProvider, selectionArgForSelector(affinity, model), opts); key != "" {
+				captureAbsoluteAffinity(ctx)
+				if trace.Affinity.State != routing.AffinityKept {
+					captureAffinity(ctx, routing.AffinityNew, "")
+				}
+			}
+		}
 	}
 	return projection, nil
 }

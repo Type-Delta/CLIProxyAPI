@@ -65,6 +65,10 @@ type routingRuntimeState struct {
 	sessionAffinityRebindOn   string
 	sessionAffinityPersistent bool
 	sessionAffinityKVPath     string
+	absoluteSessionAffinity   bool
+	absoluteSessionConfigured bool
+	// absoluteAffinityTargets is a comma-joined list so the state stays comparable.
+	absoluteAffinityTargets string
 }
 
 func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
@@ -73,6 +77,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		sessionAffinityTTL:       time.Hour,
 		sessionAffinitySubagents: true,
 		sessionAffinityRebindOn:  coreauth.SessionAffinityRebindOnAny,
+		absoluteSessionAffinity:  false,
 	}
 	if cfg == nil {
 		return state
@@ -82,7 +87,10 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		state.strategy = strategy
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity
-	state.sessionAffinityPersistent = state.sessionAffinity && !cfg.Home.Enabled && !cfg.KVStore.Disabled
+	state.absoluteSessionConfigured = cfg.Routing.AbsoluteSessionAffinity != nil || len(cfg.Routing.AbsoluteSessionAffinityTargets) > 0 || cfg.SourceHash != ""
+	state.absoluteSessionAffinity = cfg.Routing.AbsoluteSessionAffinity == nil || *cfg.Routing.AbsoluteSessionAffinity
+	state.absoluteAffinityTargets = strings.Join(cfg.Routing.AbsoluteSessionAffinityTargets, ",")
+	state.sessionAffinityPersistent = (state.sessionAffinity || state.absoluteSessionAffinity) && !cfg.Home.Enabled && !cfg.KVStore.Disabled
 	if state.sessionAffinityPersistent {
 		state.sessionAffinityKVPath = cfg.EffectiveKVStorePath()
 	}
@@ -128,14 +136,21 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 	default:
 		selector = &coreauth.RoundRobinSelector{}
 	}
-	if state.sessionAffinity {
+	if state.sessionAffinity || (state.absoluteSessionAffinity && state.absoluteSessionConfigured) {
 		subagents := state.sessionAffinitySubagents
+		var absoluteTargets []string
+		if state.absoluteAffinityTargets != "" {
+			absoluteTargets = strings.Split(state.absoluteAffinityTargets, ",")
+		}
 		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
 			Fallback:         selector,
 			TTL:              state.sessionAffinityTTL,
 			SubagentAffinity: &subagents,
 			RebindOn:         state.sessionAffinityRebindOn,
 			Persistent:       state.sessionAffinityPersistent,
+			Absolute:         state.absoluteSessionAffinity,
+			AbsoluteTargets:  absoluteTargets,
+			AbsoluteOnly:     !state.sessionAffinity,
 		})
 	}
 	return selector

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -46,7 +47,11 @@ func (c *SessionCache) restorePersistenceLocked() {
 		c.evictionOrder.Init()
 		clear(c.evictionElements)
 	}
-	store, entries, errOpen := kvstore.OpenPersistentMap("routing:session-affinity:v1:", c.maxEntries, 64<<20)
+	prefix := c.persistencePrefix
+	if prefix == "" {
+		prefix = "routing:session-affinity:v1:"
+	}
+	store, entries, errOpen := kvstore.OpenPersistentMap(prefix, c.maxEntries, 64<<20)
 	if errOpen != nil {
 		log.WithError(errOpen).Warn("failed to restore session affinity")
 		return
@@ -64,10 +69,12 @@ func (c *SessionCache) restorePersistenceLocked() {
 				entry.aliases = append(entry.aliases, alias.String())
 			}
 		}
-		if entry.authID == "" || len(entry.aliases) == 0 || len(entry.aliases) > maxStableSessionAliases+1 || kvstore.HashKeyPart(entry.aliases[0]) != item.Key || !now.Before(entry.expiresAt) {
+		if entry.authID == "" || len(entry.aliases) == 0 || len(entry.aliases) > maxStableSessionAliases+1 || kvstore.HashKeyPart(entry.aliases[0]) != item.Key || !c.liveAt(now, entry.expiresAt) {
 			continue
 		}
-		if limit := now.Add(c.ttl); entry.expiresAt.After(limit) {
+		if c.noTTL {
+			entry.expiresAt = time.Time{}
+		} else if limit := now.Add(c.ttl); entry.expiresAt.After(limit) {
 			entry.expiresAt = limit
 		}
 		entry.binding = sessionBinding{
@@ -108,5 +115,11 @@ func (c *SessionCache) persistEntryLocked(entry sessionEntry) {
 		log.WithError(errSet).Warn("failed to encode session affinity")
 		return
 	}
-	c.persistence.Set(kvstore.HashKeyPart(entry.aliases[0]), doc.Bytes(), entry.expiresAt)
+	expiresAt := entry.expiresAt
+	if expiresAt.IsZero() {
+		// Permanent (no-TTL) bindings use the latest expiry the store can encode;
+		// a zero expiry would be written as already expired.
+		expiresAt = time.Unix(0, math.MaxInt64)
+	}
+	c.persistence.Set(kvstore.HashKeyPart(entry.aliases[0]), doc.Bytes(), expiresAt)
 }

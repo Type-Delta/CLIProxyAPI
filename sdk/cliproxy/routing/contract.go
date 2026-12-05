@@ -63,6 +63,8 @@ const (
 	AffinityKept   = "kept"   // bound credential passed the gate and was used
 	AffinityBroken = "broken" // bound credential failed the gate; session rebinds to the pick
 	AffinityHeld   = "held"   // transient failover: binding kept, a different credential serves this attempt
+	// AffinityRefused: an absolute (ASA) binding exists but its credential cannot serve; no failover.
+	AffinityRefused = "refused"
 )
 
 // DecidedBy values for Trace.DecidedBy: the layer whose choice produced Trace.Pick.
@@ -231,6 +233,9 @@ type TierStep struct {
 // AffinityStep records the session-affinity outcome.
 type AffinityStep struct {
 	State string `json:"state"`
+	// Absolute reports that absolute session affinity (ASA) governed this request
+	// in place of regular session affinity and custom rules.
+	Absolute bool `json:"absolute,omitempty"`
 	// Bound is the previously bound candidate, or -1.
 	Bound int `json:"bound"`
 	// AgeMs is how long ago the binding was created, when known.

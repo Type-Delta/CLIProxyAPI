@@ -41,12 +41,14 @@ type SessionCache struct {
 	evictionElements   map[string]*list.Element
 	maxEntries         int
 	ttl                time.Duration
+	noTTL              bool
 	stopCh             chan struct{}
 	stopOnce           sync.Once
 	sessionGroups      map[string]map[string]struct{}
 	bindingSequence    uint64
 	persistent         bool
 	persistence        *kvstore.PersistentMap
+	persistencePrefix  string
 	persistenceStopped bool
 	accessSequence     uint64
 }
@@ -63,6 +65,10 @@ func NewSessionCacheWithCapacity(ttl time.Duration, maxEntries int) *SessionCach
 }
 
 func newSessionCache(ttl time.Duration, maxEntries int, persistent bool) *SessionCache {
+	return newSessionCacheWithPrefix(ttl, maxEntries, persistent, false, "routing:session-affinity:v1:")
+}
+
+func newSessionCacheWithPrefix(ttl time.Duration, maxEntries int, persistent, noTTL bool, persistencePrefix string) *SessionCache {
 	if ttl <= 0 {
 		ttl = 30 * time.Minute
 	}
@@ -70,14 +76,16 @@ func newSessionCache(ttl time.Duration, maxEntries int, persistent bool) *Sessio
 		maxEntries = defaultMaxSessionEntries
 	}
 	c := &SessionCache{
-		entries:          make(map[string]sessionEntry),
-		groups:           make(map[string]sessionEntry),
-		evictionOrder:    list.New(),
-		evictionElements: make(map[string]*list.Element),
-		maxEntries:       maxEntries,
-		ttl:              ttl,
-		stopCh:           make(chan struct{}),
-		persistent:       persistent,
+		entries:           make(map[string]sessionEntry),
+		groups:            make(map[string]sessionEntry),
+		evictionOrder:     list.New(),
+		evictionElements:  make(map[string]*list.Element),
+		maxEntries:        maxEntries,
+		ttl:               ttl,
+		noTTL:             noTTL,
+		persistencePrefix: persistencePrefix,
+		stopCh:            make(chan struct{}),
+		persistent:        persistent,
 	}
 	go c.cleanupLoop()
 	return c
@@ -112,7 +120,7 @@ func (c *SessionCache) Get(sessionID string) (string, bool) {
 	c.mu.RLock()
 	now := time.Now()
 	entry, ok := c.entries[sessionID]
-	if ok && now.Before(entry.expiresAt) {
+	if ok && c.liveAt(now, entry.expiresAt) {
 		c.mu.RUnlock()
 		return entry.authID, true
 	}
@@ -129,7 +137,7 @@ func (c *SessionCache) Get(sessionID string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if time.Now().Before(entry.expiresAt) {
+	if c.liveAt(time.Now(), entry.expiresAt) {
 		return entry.authID, true
 	}
 	c.removeAliasGroupLocked(entry)
@@ -151,13 +159,13 @@ func (c *SessionCache) GetAndRefresh(sessionID string) (string, bool) {
 		return "", false
 	}
 	now := time.Now()
-	if !now.Before(entry.expiresAt) {
+	if !c.liveAt(now, entry.expiresAt) {
 		c.removeAliasGroupLocked(entry)
 		return "", false
 	}
 
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(entry.authID, now.Add(c.ttl), aliases, entry.binding, entry)
+	c.replaceAliasGroupsLocked(entry.authID, c.expiry(now), aliases, entry.binding, entry)
 	return entry.authID, true
 }
 
@@ -199,7 +207,7 @@ func (c *SessionCache) setAliases(authID string, binding sessionBinding, session
 		if !ok {
 			continue
 		}
-		if !now.Before(entry.expiresAt) {
+		if !c.liveAt(now, entry.expiresAt) {
 			c.removeAliasGroupLocked(entry)
 			continue
 		}
@@ -237,7 +245,7 @@ func (c *SessionCache) setAliases(authID string, binding sessionBinding, session
 			binding.boundAt = now
 		}
 	}
-	c.replaceAliasGroupsLocked(authID, now.Add(c.ttl), aliases, binding, previousGroups...)
+	c.replaceAliasGroupsLocked(authID, c.expiry(now), aliases, binding, previousGroups...)
 }
 
 func (c *SessionCache) replaceAliasGroupsLocked(authID string, expiresAt time.Time, aliases []string, binding sessionBinding, previousGroups ...sessionEntry) {
@@ -407,7 +415,7 @@ func (c *SessionCache) latestSessionAuth(sessionID string, providers map[string]
 	var latest sessionEntry
 	for key := range c.sessionGroups[sessionID] {
 		entry := c.groups[key]
-		if _, ok := providers[entry.binding.provider]; !ok || !now.Before(entry.expiresAt) {
+		if _, ok := providers[entry.binding.provider]; !ok || !c.liveAt(now, entry.expiresAt) {
 			continue
 		}
 		if entry.binding.sequence > latest.binding.sequence {
@@ -428,11 +436,11 @@ func (c *SessionCache) Touch(sessionID, expectedAuthID string) bool {
 	c.ensureInitializedLocked()
 	now := time.Now()
 	entry, ok := c.entries[sessionID]
-	if !ok || entry.authID != expectedAuthID || !now.Before(entry.expiresAt) {
+	if !ok || entry.authID != expectedAuthID || !c.liveAt(now, entry.expiresAt) {
 		return false
 	}
 	aliases := compactSessionAliases(mergeSessionAliases([]string{sessionID}, entry.aliases...))
-	c.replaceAliasGroupsLocked(expectedAuthID, now.Add(c.ttl), aliases, entry.binding, entry)
+	c.replaceAliasGroupsLocked(expectedAuthID, c.expiry(now), aliases, entry.binding, entry)
 	return true
 }
 
@@ -524,6 +532,10 @@ func (c *SessionCache) Stop() {
 }
 
 func (c *SessionCache) cleanupLoop() {
+	if c.noTTL {
+		<-c.stopCh
+		return
+	}
 	interval := c.ttl / 2
 	if interval < time.Millisecond {
 		interval = time.Millisecond
@@ -558,7 +570,7 @@ func (c *SessionCache) cleanup() {
 	defer func() { c.persistence.Flush() }()
 	c.ensureInitializedLocked()
 	for _, group := range c.groups {
-		if !now.Before(group.expiresAt) {
+		if !c.liveAt(now, group.expiresAt) {
 			c.removeAliasGroupLocked(group)
 		}
 	}
@@ -573,8 +585,19 @@ func (c *SessionCache) LookupBinding(key string) (string, time.Time, string, boo
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	e, ok := c.entries[key]
-	if !ok || !time.Now().Before(e.expiresAt) {
+	if !ok || !c.liveAt(time.Now(), e.expiresAt) {
 		return "", time.Time{}, "", false
 	}
 	return e.authID, e.binding.boundAt, e.binding.requestID, true
+}
+
+func (c *SessionCache) liveAt(now, expiresAt time.Time) bool {
+	return c != nil && (c.noTTL || expiresAt.IsZero() || now.Before(expiresAt))
+}
+
+func (c *SessionCache) expiry(now time.Time) time.Time {
+	if c != nil && c.noTTL {
+		return time.Time{}
+	}
+	return now.Add(c.ttl)
 }

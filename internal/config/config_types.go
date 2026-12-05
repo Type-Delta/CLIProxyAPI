@@ -659,6 +659,13 @@ type RoutingConfig struct {
 	//     keep the binding and return the error (or retry the same credential) instead.
 	// Ignored when SessionAffinity is false.
 	SessionAffinityRebindOn string `yaml:"session-affinity-rebind-on,omitempty" json:"session-affinity-rebind-on,omitempty"`
+
+	// AbsoluteSessionAffinity enables permanent, no-fallback session bindings for
+	// the configured credential types. Unset defaults to true.
+	AbsoluteSessionAffinity *bool `yaml:"absolute-session-affinity,omitempty" json:"absolute-session-affinity,omitempty"`
+	// AbsoluteSessionAffinityTargets lists credential types covered by ASA.
+	// Unset defaults to ["oauth-antigravity"].
+	AbsoluteSessionAffinityTargets []string `yaml:"absolute-session-affinity-targets,omitempty" json:"absolute-session-affinity-targets,omitempty"`
 }
 
 // RoutingRule narrows a request to matching credential IDs.

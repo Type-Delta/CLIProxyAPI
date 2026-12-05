@@ -44,7 +44,7 @@ func (m *Manager) codexStreamRetryDelay(ctx context.Context, opts cliproxyexecut
 		return 0, false
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
-	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.rebindOnNever && pinnedAuthID == "" {
+	if affinity, ok := m.Selector().(*SessionAffinitySelector); ok && affinity != nil && affinity.strictForOptions(opts) && pinnedAuthID == "" {
 		pinnedAuthID, _ = affinity.boundAuthForRequest(providers, model, opts)
 	}
 	// A recovery sweep starts at round zero, so include credentials with
