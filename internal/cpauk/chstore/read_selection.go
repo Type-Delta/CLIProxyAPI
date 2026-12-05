@@ -403,9 +403,7 @@ func buildWhere(query model.Query) (string, []any, error) {
 				return "", nil, fmt.Errorf("decode %s filter: %w", name, err)
 			}
 			for _, value := range parsed {
-				if name != "session_id" || !model.IsDerivedSessionIdentity(value) {
-					values = append(values, value)
-				}
+				values = append(values, value)
 				if name == "session_id" {
 					// Equalities on the indexed column avoid a substring scan. A raw ID
 					// deliberately finds matching conversations across every known source.

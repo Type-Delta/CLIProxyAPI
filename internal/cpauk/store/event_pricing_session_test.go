@@ -184,7 +184,7 @@ func TestRawSessionFilterAcrossSourcesUsesIndex(t *testing.T) {
 	}
 }
 
-func TestDerivedSessionIsNotAClientSessionFilter(t *testing.T) {
+func TestDerivedSessionFilterMatchesExactly(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, Config{Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20})
 	if err != nil {
@@ -204,7 +204,7 @@ func TestDerivedSessionIsNotAClientSessionFilter(t *testing.T) {
 		id    string
 		count int
 	}{
-		{"derived:ctx:v1:digest", 0}, {"ctx:v1:digest", 0}, {"lcp:v1:digest", 0},
+		{"derived:ctx:v1:digest", 1}, {"ctx:v1:digest", 1}, {"lcp:v1:digest", 1},
 		{"actual-client-session", 1}, {"derived:ctx:v1:client-literal", 1},
 	} {
 		encoded, _ := json.Marshal([]string{test.id})

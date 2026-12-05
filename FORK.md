@@ -2201,8 +2201,8 @@ snapshot.
 
 Session IDs are captured from the usage record or the client request metadata, bounded, and
 stored with a source prefix so namespaces cannot collide. Reads return the raw ID and its source
-separately, and identities derived by CPA (`derived`, `ctx`, `lcp`) are reported as not sent by
-the client. The events query accepts an exact Session ID filter on raw client IDs through
+separately, and identities derived by CPA (`derived`, `ctx`, `lcp`) are reported with the `derived` source. The
+events query accepts an exact Session ID filter on raw client IDs and derived identities through
 `events_session_id_idx`. Public viewer responses do not include session or pricing fields.
 
 Intake chooses the returned service tier first, including the detail-level returned tier, then the effective outbound tier, then the client preference for pricing. The opt-in `upstream.codex.assume-requested-service-tier` option makes a nonempty effective outbound tier take precedence for Codex-provider usage, because Codex can return `default` even when the outbound request specifies `priority`. This is a pricing assumption, not confirmation of upstream scheduling. It defaults to false, supports hot reload for subsequent intake, and leaves other providers and records without an outbound tier unchanged. Raw returned tiers remain in the upstream usage evidence, and the client preference remains stored separately. Persisting the selected tier in `service_tier_used` keeps DL056 model cost grouping and recorded pricing snapshots consistent. Existing recorded events are not changed. CPAMC exposes the option as a toggle in the Config Panel's Codex settings.
