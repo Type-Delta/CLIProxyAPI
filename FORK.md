@@ -3520,6 +3520,23 @@ fixture retried a direct 429 rate-limit response for comparison.
 
 **Last updated:** 2026-12-04
 
+### DL085 — Claude Fable credential entitlement filtering
+
+Claude's upstream catalog can list Fable models for every Claude OAuth
+credential even though only Max and Pro Max subscriptions can use them. CPA
+filters Fable models out of non-Max Claude OAuth registrations before they enter
+the per-credential routing registry. Max, Pro Max, and API-key Claude
+credentials retain Fable routes, while ordinary Claude models remain available.
+
+**Implementation evidence:** `sdk/cliproxy/service_models.go` and
+`sdk/cliproxy/service_excluded_models_test.go`.
+
+**Recorded validation:** Registration tests verify that Pro OAuth credentials
+lose Fable routes, Max and Pro Max retain them, and API-key credentials retain
+their catalog behavior.
+
+**Last updated:** 2026-12-08
+
 ### DL084 — Preserve Antigravity stream quota retry hints
 
 Antigravity can return quota exhaustion inside an HTTP 200 SSE stream. CPA

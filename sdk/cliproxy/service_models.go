@@ -152,6 +152,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				excluded = entry.ExcludedModels
 			}
 		}
+		models = filterClaudeFableModelsForCredential(a, models)
 	case "kiro":
 		var err error
 		models, err = s.kiroModelCatalog.ModelsForAuth(ctx, cfg, a)
@@ -358,6 +359,49 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		s.asyncProbeAntigravityCapabilities(ctx, a, key)
 	}
 	return published
+}
+
+// filterClaudeFableModelsForCredential keeps the upstream Claude catalog from
+// advertising Fable to subscriptions that cannot use it. API-key credentials
+// retain their configured model behavior, while OAuth credentials need an
+// explicit Max-tier plan before Fable is published.
+func filterClaudeFableModelsForCredential(a *coreauth.Auth, models []*ModelInfo) []*ModelInfo {
+	if a == nil || a.AuthKind() == coreauth.AuthKindAPIKey || claudeCredentialSupportsFable(a) {
+		return models
+	}
+	filtered := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil || strings.Contains(strings.ToLower(strings.TrimSpace(model.ID)), "fable") {
+			continue
+		}
+		filtered = append(filtered, model)
+	}
+	return filtered
+}
+
+func claudeCredentialSupportsFable(a *coreauth.Auth) bool {
+	if a == nil {
+		return false
+	}
+	plan := ""
+	if a.Attributes != nil {
+		plan = strings.TrimSpace(a.Attributes["plan_type"])
+	}
+	if plan == "" && a.Metadata != nil {
+		if value, ok := a.Metadata["plan_type"].(string); ok {
+			plan = strings.TrimSpace(value)
+		}
+	}
+	if plan == "" {
+		return false
+	}
+	normalized := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(plan, "-", "_"), " ", "_"))
+	switch normalized {
+	case "max", "max5", "max_5x", "default_claude_max_5x", "max20", "max_20x", "default_claude_max_20x", "ultra", "pro_max", "promax":
+		return true
+	default:
+		return false
+	}
 }
 
 // refreshModelRegistrationForAuth re-applies the latest model registration for

@@ -68,6 +68,50 @@ func TestRegisterModelsForAuth_CredentialExcludedModelsOverrideGlobal(t *testing
 	}
 }
 
+func TestRegisterModelsForAuth_ClaudeFableRequiresMaxPlan(t *testing.T) {
+	service := &Service{}
+	registry := GlobalModelRegistry()
+
+	tests := []struct {
+		name      string
+		plan      string
+		wantFable bool
+		authKind  string
+	}{
+		{name: "pro", plan: "pro", wantFable: false, authKind: coreauth.AuthKindOAuth},
+		{name: "max", plan: "max_20x", wantFable: true, authKind: coreauth.AuthKindOAuth},
+		{name: "pro max", plan: "pro max", wantFable: true, authKind: coreauth.AuthKindOAuth},
+		{name: "api key", plan: "", wantFable: true, authKind: coreauth.AuthKindAPIKey},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auth := &coreauth.Auth{
+				ID:       "auth-claude-fable-" + strings.ReplaceAll(tt.name, " ", "-"),
+				Provider: "claude",
+				Status:   coreauth.StatusActive,
+				Attributes: map[string]string{
+					"auth_kind": tt.authKind,
+					"plan_type": tt.plan,
+				},
+			}
+			registry.UnregisterClient(auth.ID)
+			t.Cleanup(func() { registry.UnregisterClient(auth.ID) })
+
+			service.registerModelsForAuth(context.Background(), auth)
+			gotFable := false
+			for _, model := range registry.GetModelsForClient(auth.ID) {
+				if model != nil && strings.Contains(strings.ToLower(model.ID), "fable") {
+					gotFable = true
+					break
+				}
+			}
+			if gotFable != tt.wantFable {
+				t.Fatalf("Fable registration = %t, want %t", gotFable, tt.wantFable)
+			}
+		})
+	}
+}
+
 func TestRegisterModelsForAuth_MetaOAuthAliasAndExcludedModels(t *testing.T) {
 	service := &Service{
 		cfg: &config.Config{
