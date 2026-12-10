@@ -2099,8 +2099,8 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		if model.Type != "" {
 			result["type"] = model.Type
 		}
-		if model.DisplayName != "" {
-			result["display_name"] = model.DisplayName
+		if displayName := strings.TrimSpace(model.DisplayName); displayName != "" {
+			result["display_name"] = displayName
 		}
 		if model.Version != "" {
 			result["version"] = model.Version
@@ -2132,10 +2132,10 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 			result["created_at"] = time.Unix(model.Created, 0).UTC().Format(time.RFC3339)
 		}
 		result["type"] = "model"
-		if model.DisplayName != "" {
-			result["display_name"] = model.DisplayName
+		if displayName := strings.TrimSpace(model.DisplayName); displayName != "" {
+			result["display_name"] = displayName
 		} else {
-			result["display_name"] = model.ID
+			result["display_name"] = GenerateModelDisplayName(model.ID)
 		}
 		maxInput := model.ContextLength
 		if maxInput <= 0 {
@@ -2159,8 +2159,10 @@ func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) 
 		if model.Version != "" {
 			result["version"] = model.Version
 		}
-		if model.DisplayName != "" {
-			result["displayName"] = model.DisplayName
+		if displayName := strings.TrimSpace(model.DisplayName); displayName != "" {
+			result["displayName"] = displayName
+		} else {
+			result["displayName"] = GenerateModelDisplayName(model.ID)
 		}
 		if model.Description != "" {
 			result["description"] = model.Description

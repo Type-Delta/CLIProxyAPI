@@ -526,7 +526,7 @@ func codexSpawnAgentModelsFromTemplates(availableModels []map[string]any, templa
 		profile.description = mapString(availableModel, "description")
 		profile.displayName = mapString(availableModel, "display_name")
 		if profile.displayName == "" {
-			profile.displayName = modelID
+			profile.displayName = registry.GenerateModelDisplayName(modelID)
 		}
 		if lookupModel != nil {
 			if info := lookupModel(modelID); info != nil {

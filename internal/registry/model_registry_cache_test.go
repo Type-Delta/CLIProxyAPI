@@ -60,8 +60,8 @@ func TestGetAvailableModelsClaudeIncludesTokenLimits(t *testing.T) {
 	if got := withDefaults["max_tokens"]; got != DefaultClaudeMaxOutputTokens {
 		t.Fatalf("expected fallback max_tokens %d, got %v", DefaultClaudeMaxOutputTokens, got)
 	}
-	if got := withDefaults["display_name"]; got != "claude-no-limits" {
-		t.Fatalf("expected display_name to fall back to id, got %v", got)
+	if got := withDefaults["display_name"]; got != "Claude No Limits" {
+		t.Fatalf("expected display_name to be generated from id, got %v", got)
 	}
 	if got := withDefaults["type"]; got != "model" {
 		t.Fatalf("expected type to default to model, got %v", got)
@@ -129,6 +129,9 @@ func TestGetAvailableModelsGeminiIncludesTokenLimits(t *testing.T) {
 	}
 	if _, exists := noLimits["outputTokenLimit"]; exists {
 		t.Fatalf("expected outputTokenLimit to be omitted when unknown, got %v", noLimits)
+	}
+	if got := noLimits["displayName"]; got != "Gemini No Limits" {
+		t.Fatalf("expected displayName to be generated from id, got %v", got)
 	}
 }
 

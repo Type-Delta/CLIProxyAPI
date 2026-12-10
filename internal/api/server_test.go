@@ -2861,8 +2861,8 @@ func TestFormatHomeClaudeModelIncludesAnthropicSchemaFields(t *testing.T) {
 	}
 
 	withDefaults := formatHomeClaudeModel(homeModelEntry{id: "claude-no-limits"})
-	if got := withDefaults["display_name"]; got != "claude-no-limits" {
-		t.Fatalf("display_name fallback = %v, want claude-no-limits", got)
+	if got := withDefaults["display_name"]; got != "Claude No Limits" {
+		t.Fatalf("display_name fallback = %v, want Claude No Limits", got)
 	}
 
 	customModel := formatHomeClaudeModel(homeModelEntry{id: "gpt-4o", displayName: "GPT-4o"})

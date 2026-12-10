@@ -4,6 +4,8 @@ package models
 import (
 	"sort"
 	"strings"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 const claudeDDModelPrefix = "claude-fable-5-dd-"
@@ -13,8 +15,13 @@ func BuildResponse(availableModels []map[string]any, disableCloaking bool) map[s
 	models := make([]map[string]any, len(availableModels))
 	for i, model := range availableModels {
 		models[i] = cloneModel(model)
-		if id, ok := models[i]["id"].(string); ok && !disableCloaking {
-			models[i]["id"] = EnsureClaudeModelIDPrefix(id)
+		if id, ok := models[i]["id"].(string); ok {
+			if displayName, _ := models[i]["display_name"].(string); strings.TrimSpace(displayName) == "" {
+				models[i]["display_name"] = registry.GenerateModelDisplayName(id)
+			}
+			if !disableCloaking {
+				models[i]["id"] = EnsureClaudeModelIDPrefix(id)
+			}
 		}
 	}
 

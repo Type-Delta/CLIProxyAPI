@@ -75,6 +75,39 @@ func TestBuildResponseWithCloakingDisabled(t *testing.T) {
 	}
 }
 
+func TestBuildResponseGeneratesMissingDisplayName(t *testing.T) {
+	availableModels := []map[string]any{
+		{"id": "deepseek-v4.1-flash-eco"},
+		{"id": "gpt-5.6-sol", "display_name": "GPT-6.2-Sol"},
+	}
+
+	response := BuildResponse(availableModels, false)
+	models, ok := response["data"].([]map[string]any)
+	if !ok {
+		t.Fatalf("data type = %T, want []map[string]any", response["data"])
+	}
+	if len(models) != 2 {
+		t.Fatalf("len(data) = %d, want 2", len(models))
+	}
+
+	seenGenerated := false
+	seenConfigured := false
+	for _, model := range models {
+		switch model["display_name"] {
+		case "DeepSeek V4.1 Flash Eco":
+			seenGenerated = true
+		case "GPT-6.2-Sol":
+			seenConfigured = true
+		}
+	}
+	if !seenGenerated {
+		t.Fatalf("generated display_name missing from response: %#v", models)
+	}
+	if !seenConfigured {
+		t.Fatalf("configured display_name was not preserved: %#v", models)
+	}
+}
+
 func TestBuildResponseEmpty(t *testing.T) {
 	response := BuildResponse(nil, false)
 	models, ok := response["data"].([]map[string]any)
