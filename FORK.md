@@ -2519,7 +2519,9 @@ release. The trace still explains the decision. A scheduler that CPA cannot
 evaluate locally returns an unknown result. The public model availability guide
 documents the result fields.
 
-Dry runs accept optional `source_format`; `openai-image` selects the native Images API credential track independently of the model name or client User-Agent. Omitted input preserves text-route behavior. Invalid formats return HTTP 400 with `path: "source_format"`. Live selection, trace gates, GSR refresh, and dry-run affinity checks use the same request-aware SIWC eligibility. Native image calls use the outer OAuth token even when the nested SIWC token has a different expiry. `sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming generations and edits, both expiry directions, rules, and affinity; `internal/api/handlers/management/routing_test.go` covers format validation. Embedded routing docs describe the input.
+Dry runs accept optional `api_key`, which resolves either a configured client-key label, a full SHA-256 key ID, or the raw client-key secret to the same key identity before applying API-key rules, quota-reserve bypass, and routing eligibility. This replaces the label-only input and lets an agent use the key material or identity it already has. Omitting the field when that identity is available can falsely report the request unavailable because key-bound rules and reserve exceptions are missing. Unknown or multiply matched values return HTTP 400 with `path: "api_key"`.
+
+Dry runs accept optional `source_format`; `openai-image` selects the native Images API credential track independently of the model name or client User-Agent. Omitted input preserves text-route behavior. Invalid formats return HTTP 400 with `path: "source_format"`. Live selection, trace gates, GSR refresh, and dry-run affinity checks use the same request-aware SIWC eligibility. Native image calls use the outer OAuth token even when the nested SIWC token has a different expiry. `sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming generations and edits, both expiry directions, rules, and affinity; `internal/api/handlers/management/routing_test.go` covers api-key and format validation. Embedded routing docs describe the input.
 
 Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zero-weight gates and retry limits. Existing eligible affinity wins before rule narrowing; rules use ready-pool fall-through, or the recoverable quota pool when none is ready, and mixed-provider targets cannot become invalid Codex candidates.
 
@@ -2528,7 +2530,7 @@ Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zer
 `sdk/cliproxy/auth/{routing_selection.go,routing_trace.go,routing_dry_run.go,conductor_selection.go,selector.go,quota_reserve.go}`,
 `sdk/api/handlers`, `sdk/cliproxy/usage`, `internal/runtime/executor/helps/usage_helpers.go`,
 `internal/cpauk/{collector,model,chstore}`,
-`internal/api/handlers/management/{routing.go,analytics*.go}`, and `config.example.yaml`.
+`internal/api/handlers/management/{routing.go,routing_test.go,analytics*.go}`, `internal/api/server_routing_dry_run_test.go`, `internal/agentdocs/model-availability.md`, and `config.example.yaml`.
 
 **Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_continuity.go` applies request eligibility, reserves/bypass, pins/exclusions, affinity and ready-pool rule fall-through to continuity. Live/dry-run rules, trace persistence/sanitization and mixed-provider parity tests remain; auth/routing/management plus focused races pass.
 
@@ -2552,7 +2554,7 @@ suites and the server compile check. The Windows auth suite reports two existing
 because `kv.db` remains open. Both reproduce with the status fix removed. The auth suite passes
 with only those two tests skipped, including the cooldown/reserve regression cases.
 
-**Last updated:** 2026-11-18
+**Last updated:** 2026-12-10
 
 ### DL062 — Embedded agent documentation and API discovery
 

@@ -13,15 +13,17 @@ Confirming those requires a real inference request.
 ## Run the check
 
 Set `CPA_BASE` to your CPA base URL without a trailing slash,
-`CPA_MANAGEMENT_KEY` to an authorized management key, and `CPA_MODEL` to the
-exact model or alias the client will request, including any thinking suffix.
-Management keys are separate from client inference keys. See
+`CPA_MANAGEMENT_KEY` to an authorized management key, `CPA_MODEL` to the exact
+model or alias the client will request including any thinking suffix, and
+`CPA_API_KEY` to the client inference key when available. Management keys are
+separate from client inference keys. See
 [management access and errors](management.md#access-and-errors).
 
 With `curl` and `jq` installed:
 
 ```sh
-jq -n --arg model "$CPA_MODEL" '{model: $model}' |
+jq -n --arg model "$CPA_MODEL" --arg api_key "$CPA_API_KEY" \
+  '{model: $model} + (if $api_key == "" then {} else {api_key: $api_key} end)' |
   curl --fail-with-body --silent --show-error \
     "$CPA_BASE/v8/management/routing/dry-run" \
     -H "Authorization: Bearer $CPA_MANAGEMENT_KEY" \
@@ -29,9 +31,10 @@ jq -n --arg model "$CPA_MODEL" '{model: $model}' |
     --data-binary @-
 ```
 
-The minimum body is `{"model":"MODEL_FROM_REQUEST"}`. The management endpoint
-returns HTTP 200 for a completed simulation, including when inference would
-fail. Read `result.status` for the projected inference status.
+The minimum body is `{"model":"MODEL_FROM_REQUEST"}`. Include `api_key` whenever
+you know the client key, even if you only know its secret or ID. The management
+endpoint returns HTTP 200 for a completed simulation, including when inference
+would fail. Read `result.status` for the projected inference status.
 
 ## Read the result
 
@@ -91,7 +94,7 @@ session bindings. Supply the relevant request context when those affect routing:
 ```json
 {
   "model": "MODEL_FROM_REQUEST",
-  "api_key_label": "CONFIGURED_CLIENT_KEY_LABEL",
+  "api_key": "CLIENT_KEY_LABEL_KEY_ID_OR_SECRET",
   "client_type": "codex",
   "headers": {"User-Agent": "ACTUAL_CLIENT_USER_AGENT"},
   "session_id": "CANONICAL_SESSION_ID_FROM_REQUEST",
@@ -99,11 +102,19 @@ session bindings. Supply the relevant request context when those affect routing:
 }
 ```
 
-`api_key_label` is the configured client-key label, not the key secret. Unknown
-or ambiguous labels return HTTP 400. Use actual inbound headers for header rules
+`api_key` selects the simulated client identity. It accepts a configured client-key
+label, the full SHA-256 `key_id` returned by `GET /v8/management/api-keys`, or the
+raw client-key secret. Surrounding whitespace is ignored. A value that matches
+more than one configured key returns HTTP 400 with `path: "api_key"`.
+
+Set `api_key` whenever the key, key ID, or label is available. Omitting it loses
+request-key rules and key-bound exceptions such as quota-reserve bypass, so CPA
+can report unavailable even though the real keyed request would be served. This
+is a false positive, not proof that the key is unusable. Never print the raw
+client-key secret in a report or log. Use actual inbound headers for header rules
 and client detection. Session IDs must retain their source prefix and any
-`:agent:` suffix. Omit context fields you do not have rather than inventing them.
-Set `downstream_websocket` to `true` for a downstream WebSocket request.
+`:agent:` suffix. Set `downstream_websocket` to `true` for a downstream WebSocket
+request.
 
 For native Images API requests, add `"source_format":"openai-image"` to select
 the image credential track. Omit it for ordinary text-route checks. Optional
