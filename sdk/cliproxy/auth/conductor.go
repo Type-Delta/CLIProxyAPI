@@ -214,6 +214,7 @@ type resultPolicyHolder struct {
 // Manager orchestrates auth lifecycle, selection, execution, and persistence.
 type Manager struct {
 	inFlightTracker           *inFlightTracker
+	loadLimits                *loadLimitTracker
 	store                     Store
 	cooldownStore             CooldownStateStore
 	cooldownReadStore         CooldownStateStore
@@ -323,6 +324,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager := &Manager{
 		inFlightTracker:       newInFlightTracker(),
+		loadLimits:            newLoadLimitTracker(),
 		store:                 store,
 		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),

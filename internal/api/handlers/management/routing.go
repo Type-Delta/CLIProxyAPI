@@ -20,17 +20,23 @@ import (
 var routingClientTypes = []string{"claude", "codex", "opencode", "pi", "agy", "gemini", "generic"}
 
 type routingCredential struct {
-	ID        string                  `json:"id"`
-	Label     string                  `json:"label"`
-	Name      string                  `json:"name,omitempty"`
-	Provider  string                  `json:"provider"`
-	Kind      string                  `json:"kind"`
-	Priority  int                     `json:"priority"`
-	Weight    int64                   `json:"weight"`
-	Disabled  bool                    `json:"disabled"`
-	Status    string                  `json:"status,omitempty"`
-	Prefix    string                  `json:"prefix"`
-	Cooldowns []coreauth.CooldownView `json:"cooldowns"`
+	ID                 string                  `json:"id"`
+	Label              string                  `json:"label"`
+	Name               string                  `json:"name,omitempty"`
+	Provider           string                  `json:"provider"`
+	Kind               string                  `json:"kind"`
+	Priority           int                     `json:"priority"`
+	Weight             int64                   `json:"weight"`
+	Disabled           bool                    `json:"disabled"`
+	Status             string                  `json:"status,omitempty"`
+	Prefix             string                  `json:"prefix"`
+	Cooldowns          []coreauth.CooldownView `json:"cooldowns"`
+	LoadLimit          map[string]int          `json:"load_limit,omitempty"`
+	LoadPool           string                  `json:"load_pool"`
+	LoadInFlight       int                     `json:"load_in_flight"`
+	LoadInFlightSelf   int                     `json:"load_in_flight_self"`
+	LoadLimitEffective int                     `json:"load_limit_effective"`
+	LoadLimitSource    string                  `json:"load_limit_source"`
 }
 
 type routingCredentialsResponse struct {
@@ -70,18 +76,29 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 		if !homeMode {
 			cooldowns = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 		}
+		load, _ := h.authManager.LoadLimitStatus(auth.ID)
+		var explicitLimit map[string]int
+		if load.Explicit {
+			explicitLimit = map[string]int{"max_concurrent": load.MemberLimit}
+		}
 		credentials = append(credentials, routingCredential{
-			ID:        auth.ID,
-			Label:     routingCredentialLabel(auth),
-			Name:      name,
-			Provider:  auth.Provider,
-			Kind:      kind,
-			Priority:  routingCredentialPriority(auth),
-			Weight:    weight,
-			Disabled:  auth.Disabled || auth.Status == coreauth.StatusDisabled,
-			Status:    string(auth.Status),
-			Prefix:    auth.Prefix,
-			Cooldowns: cooldowns,
+			ID:                 auth.ID,
+			Label:              routingCredentialLabel(auth),
+			Name:               name,
+			Provider:           auth.Provider,
+			Kind:               kind,
+			Priority:           routingCredentialPriority(auth),
+			Weight:             weight,
+			Disabled:           auth.Disabled || auth.Status == coreauth.StatusDisabled,
+			Status:             string(auth.Status),
+			Prefix:             auth.Prefix,
+			Cooldowns:          cooldowns,
+			LoadLimit:          explicitLimit,
+			LoadPool:           load.Pool,
+			LoadInFlight:       load.InFlight,
+			LoadInFlightSelf:   load.InFlightSelf,
+			LoadLimitEffective: load.EffectiveLimit,
+			LoadLimitSource:    load.Source,
 		})
 	}
 	sort.Slice(credentials, func(i, j int) bool {

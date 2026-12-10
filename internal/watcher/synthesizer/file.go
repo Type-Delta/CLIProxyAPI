@@ -303,11 +303,31 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	}
 	coreauth.ApplyCustomHeadersFromMetadata(a)
 	coreauth.ApplyQuotaReserveMetadata(a)
+	coreauth.ApplyLoadLimitMetadata(a)
 	coreauth.SetOAuthModelAliasesAttribute(a, perAccountModelAliases)
 	applyOpenAPIModelsAttribute(a, metadata)
 	applyVertexOpenAPISettingsAttribute(a, metadata)
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, "oauth")
 	applyFingerprintProfileAttribute(a, metadata)
+	// OpenDesign uses separate control and runtime keys: management probes use the control key, while inference uses the runtime key.
+	if provider == "opendesign" {
+		for _, key := range []string{"base_url", "workspace_id", "workspace_name", "tier", "control_key", "runtime_key"} {
+			if value, ok := metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+				a.Attributes[key] = strings.TrimSpace(value)
+			}
+		}
+		if runtime := strings.TrimSpace(a.Attributes["runtime_key"]); runtime != "" {
+			a.Attributes["api_key"] = runtime
+		}
+		if a.Attributes["base_url"] == "" {
+			a.Attributes["base_url"] = "https://amr-link.open-design.ai/v1"
+		}
+		a.Attributes["auth_kind"] = "oauth"
+		// Do not set usage_probe, compat_name or provider_key. The provider name already
+		// selects OpenDesign quota recovery; usage_probe would list this file credential as
+		// runtime-only, and compat_name/provider_key would route model registration to
+		// openai-compatibility config, which has no models for it.
+	}
 	// For Kimi auth files, preserve domain and base_url attributes.
 	if provider == "kimi" || provider == "kimi-ai" || provider == "kimi.ai" || provider == "kimi.com" {
 		if bu, ok := metadata["base_url"].(string); ok && strings.TrimSpace(bu) != "" {

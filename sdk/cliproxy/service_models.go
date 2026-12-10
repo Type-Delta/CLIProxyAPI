@@ -159,6 +159,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if err != nil {
 			log.WithError(err).WithField("auth_id", a.ID).Warn("kiro: model discovery failed; using only previously discovered models")
 		}
+	case "opendesign":
+		var err error
+		models, err = s.opendesignModelsForAuth(ctx, cfg, a)
+		if err != nil {
+			log.WithError(err).WithField("auth_id", a.ID).Warn("opendesign: model discovery failed; using static seed")
+			models = opendesignStaticModels()
+		}
 	case "codex":
 		if authKind == "apikey" {
 			if entry := resolveConfigCodexKeyForConfig(cfg, a); entry != nil {

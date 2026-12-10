@@ -23,7 +23,10 @@ import (
 
 const (
 	quotaResultCacheTTL = 3 * time.Minute
-	quota429FallbackTTL = 3 * time.Minute
+	// Claude quota reads (usage, profile, reset grants) share Anthropic's
+	// tight OAuth rate limit, so their successful results live longer.
+	claudeQuotaResultCacheTTL = 10 * time.Minute
+	quota429FallbackTTL       = 3 * time.Minute
 )
 
 type quotaRequestKind uint8
@@ -42,6 +45,8 @@ type quotaCacheKey struct {
 	baseHash    string
 	authHash    string
 	backoffHash string
+	// resultTTL is how long a successful result stays cached.
+	resultTTL time.Duration
 }
 
 type quotaCallOutcome struct {
@@ -253,7 +258,10 @@ func (q *apiCallQuotaCache) doWithMode(ctx context.Context, key quotaCacheKey, f
 		flight.expiresAt = now.Add(retryTTL)
 	}
 	if !flight.invalidated && !outcome.uncacheable && !outcome.callerCanceled {
-		ttl := quotaResultCacheTTL
+		ttl := key.resultTTL
+		if ttl <= 0 {
+			ttl = quotaResultCacheTTL
+		}
 		if rateLimited {
 			ttl = retryTTL
 		}
@@ -573,7 +581,15 @@ func buildQuotaCacheKey(h *Handler, auth *coreauth.Auth, method string, rawURL *
 		baseHash:    digestQuotaKey(base.String()),
 		authHash:    authHash,
 		backoffHash: quotaBackoffHash(backoffAuthHash, provider, credentialVersion),
+		resultTTL:   quotaResultTTLForProvider(provider),
 	}
+}
+
+func quotaResultTTLForProvider(provider string) time.Duration {
+	if provider == "claude" {
+		return claudeQuotaResultCacheTTL
+	}
+	return quotaResultCacheTTL
 }
 
 func quotaProxyFingerprint(h *Handler, auth *coreauth.Auth, requestProxyURL string) string {
@@ -686,6 +702,10 @@ func classifyQuotaRequest(auth *coreauth.Auth, method string, rawURL *url.URL, b
 					return quotaRequestCacheable
 				}
 			}
+		}
+	case "opendesign":
+		if method == http.MethodGet && exactQuotaURL(rawURL, opendesignQuotaURL(auth)) {
+			return quotaRequestCacheable
 		}
 	case "kimi":
 		if method == http.MethodGet && exactQuotaURL(rawURL, kimiUsageQuotaURL, kimiAIUsageQuotaURL) {

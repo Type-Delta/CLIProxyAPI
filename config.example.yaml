@@ -351,7 +351,8 @@ routing:
     # inherit this global value, and explicit 0 only admits round 0. New CPA nodes
     # send retry_round=0 for the initial round and increment it for additional rounds;
     # legacy dispatch methods omit the field and keep old semantics.
-    # Additional rounds apply to HTTP 403, 408, 429, 500, 502, 503, and 504 failures.
+    # Additional rounds apply to HTTP 403, 408, 429, 500, 502, 503, 504, and Cloudflare
+    # origin failures 520-526 (for example a 524 after a long upstream queue wait).
     # Individual credential/provider overrides take precedence; 0 disables additional
     # rounds, while an omitted or negative override inherits this global setting.
     # Replayable Codex streams recover from overload and early disconnects in separate
@@ -380,7 +381,8 @@ routing:
     save-cooldown-status: false
 
     # Cooldown duration in seconds for transient upstream errors (408/500/502/503/504/520-526).
-    # Set to 0 to keep the legacy 60-second cooldown; set to -1 to disable transient error cooldowns.
+    # Set to 0 to keep the default (60 seconds, or 10 seconds for a Cloudflare 524 origin timeout);
+    # set to -1 to disable transient error cooldowns.
     transient-error-cooldown-seconds: 0
 
 # Shared request/response behavior.
@@ -1155,6 +1157,8 @@ upstream:
 #       # Non-text instruction parts are rejected. Native /responses/compact and image requests are unchanged.
 #       disable-cooling: false # optional provider override: true disables cooling, false enables it; omit to inherit global
 #       request-retry: 3 # optional per-provider override; 0 disables additional rounds; omit or set < 0 to inherit global
+#       load-limit: {max-concurrent: 10} # optional per-provider/key concurrency cap; absent or <= 0 is unlimited
+#       load-pool: "team-budget" # optional shared counter; the smallest positive member limit applies
 #       request-scoped-errors: # optional: custom rules to classify upstream errors by status and body patterns
 #         - status: 400
 #           match:
@@ -1171,6 +1175,7 @@ upstream:
 #         # X-Claude-Code-Session-Id: "$ABC" # copies client's "ABC" header
 #       keys:
 #         - api-key: "sk-or-v1-...b780"
+#           load-limit: {max-concurrent: 10} # optional per-key cap
 #           weight: 5 # optional: weighted-round-robin share / GSR additive weight; default 1; maximum 1,000,000
 #           proxy-url: "socks5://proxy.example.com:1080" # optional: per-key proxy override
 #           # proxy-url: "direct" # optional: explicit direct connect for this credential

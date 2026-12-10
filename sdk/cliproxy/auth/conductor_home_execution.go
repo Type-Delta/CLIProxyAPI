@@ -155,6 +155,8 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 }
 
 func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countTokens bool, maxRetryCredentials int, homeRetryLimit *int, retryRounds ...int) (cliproxyexecutor.Response, error) {
+	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
+	ctx = m.withLoadLimitDeadline(ctx)
 	retryRound := 0
 	if len(retryRounds) > 0 {
 		retryRound = retryRounds[0]
@@ -173,7 +175,17 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+	var loadLease *loadLimitLease
+	defer func() {
+		if loadLease != nil {
+			loadLease.release()
+		}
+	}()
 	for homeAuthCount := 1; ; homeAuthCount++ {
+		if loadLease != nil {
+			loadLease.release()
+			loadLease = nil
+		}
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
 				preferredErr := preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -216,6 +228,16 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 		if auth == nil || selection.Executor == nil {
 			selection.End("missing_execution_target")
 			return cliproxyexecutor.Response{}, &Error{Code: "executor_not_found", Message: "executor not registered"}
+		}
+		loadNotify := m.loadLimitSignal()
+		var okLoad bool
+		loadLease, okLoad = m.acquireExecutionLoad(auth)
+		if !okLoad {
+			selection.End("load_limit")
+			if errWait := m.waitForLoadLimit(ctx, m.loadLimitWaitBudget(ctx).Nanoseconds(), loadNotify); errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
+			continue
 		}
 		m.observeHomeRetryLimit(auth, selection, homeRetryLimit)
 		if _, seen := tried[auth.ID]; seen {

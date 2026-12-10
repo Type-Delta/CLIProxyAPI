@@ -43,6 +43,7 @@ const (
 	GateTried        = "tried"        // already selected in the current retry round
 	GateWeight       = "weight"       // non-positive weight under weighted round-robin
 	GateReserve      = "reserve"      // withheld by its quota reserve until Candidate.UntilMs (0 when unknown)
+	GateLoadLimit    = "load_limit"   // credential or shared pool is at its concurrent load limit
 	GatePolicy       = "policy"       // credential policy, auth kind, or free-plan restriction
 	GatePinned       = "pinned"       // request is pinned to a different credential
 	GateGone         = "gone"         // referenced (e.g. bound) credential no longer exists
@@ -200,6 +201,7 @@ type Candidate struct {
 	AnalyticsID string `json:"analytics_id,omitempty"`
 	// AuthIndex is Auth.EnsureIndex(), used in-process to derive the analytics credential_id. Never serialized.
 	AuthIndex string `json:"-"`
+	LoadPool  string `json:"load_pool,omitempty"`
 }
 
 // RulesStep records custom-rule evaluation.

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -112,6 +113,18 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	}
 	if openAICompatConnectionPoolChanged(oldEntry, newEntry) {
 		details = append(details, "connection-pool updated")
+	}
+	if !reflect.DeepEqual(oldEntry.LoadLimit, newEntry.LoadLimit) || oldEntry.LoadPool != newEntry.LoadPool {
+		details = append(details, "load-limit updated")
+	}
+	if len(oldEntry.APIKeyEntries) == len(newEntry.APIKeyEntries) {
+		for i := range oldEntry.APIKeyEntries {
+			a, b := oldEntry.APIKeyEntries[i], newEntry.APIKeyEntries[i]
+			if !reflect.DeepEqual(a.LoadLimit, b.LoadLimit) || a.LoadPool != b.LoadPool {
+				details = append(details, "key load-limit updated")
+				break
+			}
+		}
 	}
 	if len(details) == 0 {
 		return ""

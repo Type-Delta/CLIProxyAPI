@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "workspaceId": "s7a8vlfqbtfqdwqll0eo7jq4",
+  "workspaceMemberId": "zosy5d7oy60gckte1cpiv749",
+  "modelId": null,
+  "generatedAt": "2026-12-10T03:21:34.843Z",
+  "balanceUsd": "1.2000",
+  "codingPlan": {
+    "workspaceId": "s7a8vlfqbtfqdwqll0eo7jq4",
+    "generatedAt": "2026-12-10T03:21:34.829Z",
+    "eligible": true,
+    "tier": "go",
+    "windows": [
+      {
+        "policyId": "model_limit_policy_ixbr9h9o2rh00ih9cicbtarw",
+        "durationSeconds": 18000,
+        "resetMode": "anchored_recurring",
+        "usedCredits": "2292",
+        "limitCredits": "50000",
+        "remainingCredits": "47708",
+        "windowStart": "2026-12-10T02:57:14.000Z",
+        "resetsAt": "2026-12-10T07:57:14.000Z"
+      },
+      {
+        "policyId": "model_limit_policy_c89t0x4szgim022zd4zywys5",
+        "durationSeconds": 604800,
+        "resetMode": "anchored_recurring",
+        "usedCredits": "19363",
+        "limitCredits": "150000",
+        "remainingCredits": "130637",
+        "windowStart": "2026-12-09T16:57:14.000Z",
+        "resetsAt": "2026-12-16T16:57:14.000Z"
+      }
+    ]
+  },
+  "modelCovered": true,
+  "funding": "coding_plan",
+  "fundingCheck": "available",
+  "billingMode": "shared",
+  "taskCheck": "ready",
+  "fundingSnapshot": {
+    "observedAt": "2026-12-10T03:21:31.781Z",
+    "validUntil": "2026-12-10T03:22:31.781Z"
+  }
+}

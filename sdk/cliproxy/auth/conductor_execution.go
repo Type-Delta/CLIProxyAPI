@@ -1267,6 +1267,8 @@ func unwrapBootstrapSyncError(err error) error {
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
+	ctx = m.withLoadLimitDeadline(ctx)
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -1294,7 +1296,17 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	var loadLease *loadLimitLease
+	defer func() {
+		if loadLease != nil {
+			loadLease.release()
+		}
+	}()
 	for {
+		if loadLease != nil {
+			loadLease.release()
+			loadLease = nil
+		}
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -1324,6 +1336,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
 			return cliproxyexecutor.Response{}, errPick
+		}
+		var okLoad bool
+		loadLease, okLoad = m.acquireExecutionLoad(auth)
+		if !okLoad {
+			continue
 		}
 
 		entry := logEntryWithRequestID(ctx)
@@ -1578,6 +1595,8 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 }
 
 func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
+	ctx = m.withLoadLimitDeadline(ctx)
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -1605,7 +1624,17 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 	lastAttemptedAuthID := ""
 	var lastErr error
 	var upstreamErr error
+	var loadLease *loadLimitLease
+	defer func() {
+		if loadLease != nil {
+			loadLease.release()
+		}
+	}()
 	for {
+		if loadLease != nil {
+			loadLease.release()
+			loadLease = nil
+		}
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials {
 			if lastErr != nil {
 				return cliproxyexecutor.Response{}, preferredExecutionAttemptError(lastErr, upstreamErr)
@@ -1635,6 +1664,11 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				return cliproxyexecutor.Response{}, roundPickFailureError(lastErr, upstreamErr, errPick)
 			}
 			return cliproxyexecutor.Response{}, errPick
+		}
+		var okLoad bool
+		loadLease, okLoad = m.acquireExecutionLoad(auth)
+		if !okLoad {
+			continue
 		}
 
 		entry := logEntryWithRequestID(ctx)
@@ -1892,6 +1926,8 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 }
 
 func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, homeRetryLimit *int, retryRound int, defaultRequestRetry int) (*cliproxyexecutor.StreamResult, error) {
+	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
+	ctx = m.withLoadLimitDeadline(ctx)
 	if len(providers) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
@@ -1930,7 +1966,17 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 	var lastErr error
 	var upstreamErr error
 	var roundTiming homeRetryRoundTiming
+	var loadLease *loadLimitLease
+	defer func() {
+		if loadLease != nil {
+			loadLease.release()
+		}
+	}()
 	for {
+		if loadLease != nil {
+			loadLease.release()
+			loadLease = nil
+		}
 		allowSameAuthRetry := homeMode && homeSameAuthRetryPending && lastHomeAuthID != "" && homeSameAuthRetries[lastHomeAuthID] == 0
 		if maxRetryCredentials > 0 && len(attempted) >= maxRetryCredentials && !allowSameAuthRetry {
 			if lastErr != nil {
@@ -2005,6 +2051,19 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				selection.End("missing_execution_target")
 			}
 			return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
+		}
+		loadNotify := m.loadLimitSignal()
+		var okLoad bool
+		loadLease, okLoad = m.acquireExecutionLoad(auth)
+		if !okLoad {
+			if selection != nil {
+				selection.End("load_limit")
+				_, _, maxWait := m.retrySettings()
+				if errWait := m.waitForLoadLimit(ctx, maxWait.Nanoseconds(), loadNotify); errWait != nil {
+					return nil, errWait
+				}
+			}
+			continue
 		}
 		if homeMode {
 			m.observeHomeRetryLimit(auth, selection, homeRetryLimit)
@@ -2322,12 +2381,16 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			continue
 		}
 		if selection != nil {
+			streamResult = wrapLoadLimitStreamResult(ctx, streamResult, loadLease)
+			loadLease = nil
 			if m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
 				return wrapHomeStream(ctx, streamResult, nil, releaseAttempt), nil
 			}
 			return wrapHomeStream(ctx, streamResult, selection, releaseAttempt), nil
 		}
-		return streamResult, nil
+		result := wrapLoadLimitStreamResult(ctx, streamResult, loadLease)
+		loadLease = nil
+		return result, nil
 	}
 }
 

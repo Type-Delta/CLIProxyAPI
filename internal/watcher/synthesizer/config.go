@@ -439,6 +439,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			}
 			addCredentialSelectorsToAttrs(compat.PricingCatalog, compat.UsageProbe, attrs)
 			addQuotaReserveToAttrs(compat.QuotaReserveConfig, attrs)
+			addQuotaReserveToAttrs(entry.QuotaReserveConfig, attrs)
 			metadata := map[string]any{}
 			if disableCooling != nil {
 				metadata["disable_cooling"] = *disableCooling
@@ -627,6 +628,14 @@ func addQuotaReserveToAttrs(reserves config.QuotaReserveConfig, attrs map[string
 		if raw, err := json.Marshal(reserves.QuotaReserveBypassKeys); err == nil {
 			attrs[coreauth.AttributeQuotaReserveBypassKeys] = string(raw)
 		}
+	}
+	if reserves.LoadLimit.MaxConcurrent != nil {
+		if raw, err := json.Marshal(reserves.LoadLimit); err == nil {
+			attrs[coreauth.AttributeLoadLimit] = string(raw)
+		}
+	}
+	if pool := strings.TrimSpace(reserves.LoadPool); pool != "" {
+		attrs[coreauth.AttributeLoadPool] = pool
 	}
 }
 

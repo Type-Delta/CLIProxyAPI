@@ -231,6 +231,9 @@ func recoverableFailureRetryAfterWithResult(now time.Time, retryAfter *time.Dura
 		if isServerOverloadedResultError(resultErr) {
 			return now.Add(codexOverloadCooldown)
 		}
+		if resultErr != nil && resultErr.HTTPStatus == 524 {
+			return now.Add(originTimeoutCooldown)
+		}
 		return now.Add(transientErrorCooldown)
 	}
 	return now.Add(time.Duration(seconds) * time.Second)
@@ -4834,6 +4837,10 @@ func isModelSupportError(err error) bool {
 		return true
 	}
 	status := statusCodeFromError(err)
+	if status == http.StatusForbidden {
+		lower := strings.ToLower(err.Error())
+		return strings.Contains(lower, "tier_model_not_entitled") || strings.Contains(lower, "tier_request_kind_not_entitled")
+	}
 	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity && status != http.StatusNotFound {
 		return false
 	}
@@ -4896,7 +4903,16 @@ func isCreditBalanceTooLowResultError(err *Error) bool {
 		return true
 	}
 	if err.Message != "" {
-		return clienterror.IsCreditBalanceTooLow(status, errors.New(err.Message))
+		if clienterror.IsCreditBalanceTooLow(status, errors.New(err.Message)) {
+			return true
+		}
+		lower := strings.ToLower(err.Code + " " + err.Message)
+		// OpenDesign has not published a stable out-of-credit code. These
+		// markers are inferred from its console bundle and only apply to
+		// payment/forbidden responses.
+		if (status == http.StatusPaymentRequired || status == http.StatusForbidden) && (strings.Contains(lower, "insufficient") || strings.Contains(lower, "exhausted")) {
+			return true
+		}
 	}
 	return false
 }
@@ -4909,6 +4925,10 @@ func isModelSupportResultError(err *Error) bool {
 		return true
 	}
 	status := statusCodeFromResult(err)
+	if status == http.StatusForbidden {
+		lower := strings.ToLower(err.Code + " " + err.Message)
+		return strings.Contains(lower, "tier_model_not_entitled") || strings.Contains(lower, "tier_request_kind_not_entitled")
+	}
 	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity && status != http.StatusNotFound {
 		return false
 	}
@@ -5486,12 +5506,24 @@ func applyAuthFailureFields(auth *Auth, resultErr *Error, retryAfter *time.Durat
 		} else {
 			auth.NextRetryAfter = now.Add(30 * time.Minute)
 		}
-	} else if isCreditBalanceTooLowResultError(resultErr) {
-		auth.StatusMessage = "payment_required"
-		if disableCooling {
-			auth.NextRetryAfter = time.Time{}
+	} else if isCreditBalanceTooLowResultError(resultErr) && statusCode != http.StatusTooManyRequests {
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
+			auth.StatusMessage = "quota exhausted"
+			auth.Quota.Exceeded = true
+			auth.Quota.Reason = "quota"
+			if disableCooling {
+				auth.NextRetryAfter = time.Time{}
+			} else {
+				auth.NextRetryAfter = now.Add(30 * time.Minute)
+			}
+			auth.Quota.NextRecoverAt = auth.NextRetryAfter
 		} else {
-			auth.NextRetryAfter = now.Add(30 * time.Minute)
+			auth.StatusMessage = "payment_required"
+			if disableCooling {
+				auth.NextRetryAfter = time.Time{}
+			} else {
+				auth.NextRetryAfter = now.Add(30 * time.Minute)
+			}
 		}
 	} else {
 		switch statusCode {

@@ -299,6 +299,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		"devin",
 		"meta",
 		"kiro",
+		"opendesign",
 		"openai-compatibility",
 	}
 	auths := make([]*coreauth.Auth, 0, len(providers))
@@ -420,6 +421,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewMetaExecutor(cfg))
 	case "kiro":
 		s.registerExecutor(executor.NewKiroExecutor(cfg))
+	case "opendesign":
+		s.registerExecutor(executor.NewOpenAICompatExecutor("opendesign", cfg))
 	default:
 		providerKey := strings.ToLower(strings.TrimSpace(a.Provider))
 		if providerKey == "" {

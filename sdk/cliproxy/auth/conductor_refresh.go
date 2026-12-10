@@ -42,6 +42,10 @@ const (
 	minQuotaCooldownFloor     = 10 * time.Second
 	transientErrorCooldown    = time.Minute
 	codexOverloadCooldown     = 15 * time.Second
+	// originTimeoutCooldown is the default cooldown after a Cloudflare 524. The
+	// origin was slow (for example Opendesign eco models queueing past ~125s),
+	// not broken, so the retry round should come back quickly.
+	originTimeoutCooldown = 10 * time.Second
 )
 
 // StartAutoRefresh launches a background loop that evaluates auth freshness

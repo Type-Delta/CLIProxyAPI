@@ -23,7 +23,7 @@ type quotaHistoryService interface {
 
 func validQuotaHistoryProvider(provider string) bool {
 	switch provider {
-	case "antigravity", "claude", "codex", "devin", "kimi", "kiro", "opencode-go", "meta", "plugin", "xai", "zai":
+	case "antigravity", "claude", "codex", "devin", "kimi", "kiro", "opencode-go", "opendesign", "meta", "plugin", "xai", "zai":
 		return true
 	}
 	return false

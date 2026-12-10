@@ -190,6 +190,8 @@ Both live-request endpoints include `session` when known, the first eight hex ch
 | `GET /v8/management/oauth/callback` | Submit OAuth callback without management key | Query `state`, `code` or `error`, optional `provider` |
 | `POST /v8/management/oauth/callback` | Submit OAuth callback without management key | JSON `state`, `code` or `error`, optional `provider`; alternatively `redirect_url` |
 
+Credential rows include `load_limit` when explicitly configured, `load_pool` (empty for an independent credential), `load_in_flight` for the pool, `load_in_flight_self` for the credential, `load_limit_effective` for the current pool limit (0 means unlimited), and `load_limit_source` (`explicit`, `default`, or `unlimited`).
+
 ## Plugins
 
 | Method and path | Purpose | Key parameters |
@@ -294,3 +296,5 @@ Use the user's intended time zone. Read `proxy_requests` for analytics client-re
 ## Muse Code client routes
 
 Authenticated `GET /muse-code/models` and `GET /muse-code/config` are discovery reads and do not consume per-key request quota. `POST /muse-code/search` and `POST /muse-code/browser_open` consume request admission, use the client key identity for credential reserve checks, and do not synthesize token usage. Relay actions are unavailable in Home mode.
+
+OpenDesign OAuth credentials use provider key `opendesign`. Their control-plane preflight quota endpoint is workspace-scoped and exposes `opendesign-five-hour` and `opendesign-weekly` remaining-credit bars.

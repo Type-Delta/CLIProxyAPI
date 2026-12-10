@@ -212,6 +212,7 @@ func (h *Handler) executeAPICall(ctx context.Context, method, urlStr, authIndex 
 	resolveToken := func() *quotaCallOutcome {
 		if !tokenResolved {
 			token, tokenErr = h.resolveTokenForAuth(ctx, auth, requestProxyURL)
+			token = opendesignTokenForTarget(auth, urlStr, token)
 			tokenResolved = true
 		}
 		if token != "" {
@@ -385,6 +386,18 @@ func firstNonEmptyString(values ...*string) string {
 func tokenValueForAuth(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
+		if auth.Metadata != nil {
+			if v, ok := auth.Metadata["control_key"].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		if auth.Attributes != nil {
+			if v := strings.TrimSpace(auth.Attributes["control_key"]); v != "" {
+				return v
+			}
+		}
 	}
 	if v := tokenValueFromMetadata(auth.Metadata); v != "" {
 		return v

@@ -1309,6 +1309,14 @@ type OpenAICompatibility struct {
 type QuotaReserveConfig struct {
 	QuotaReserve           map[string]float64 `yaml:"quota-reserve,omitempty" json:"quota-reserve,omitempty"`
 	QuotaReserveBypassKeys []string           `yaml:"quota-reserve-bypass-keys,omitempty" json:"quota-reserve-bypass-keys,omitempty"`
+	LoadLimit              LoadLimitConfig    `yaml:"load-limit,omitempty" json:"load-limit,omitempty"`
+	LoadPool               string             `yaml:"load-pool,omitempty" json:"load-pool,omitempty"`
+}
+
+// LoadLimitConfig caps concurrent requests for one API-key credential. A
+// non-positive value is unlimited.
+type LoadLimitConfig struct {
+	MaxConcurrent *int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
@@ -1330,6 +1338,8 @@ type OpenAICompatibilityAPIKey struct {
 	// the provider-group default field by field. Pools stay per credential, so
 	// opting in never shares connections with another key.
 	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
+	QuotaReserveConfig `yaml:",inline"`
 }
 
 // OpenAICompatibilityModel represents a model configuration for OpenAI compatibility,

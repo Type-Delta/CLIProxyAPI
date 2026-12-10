@@ -24,6 +24,7 @@ func newAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewDevinAuthenticator(),
 		sdkAuth.NewMetaAuthenticator(),
 		sdkAuth.NewKiroAuthenticator(),
+		sdkAuth.NewOpenDesignAuthenticator(),
 	)
 	return manager
 }

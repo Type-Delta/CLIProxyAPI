@@ -1,0 +1,12 @@
+{
+  "deviceId": "x4b2jqjdaydfbosog7s803vm",
+  "userCode": "LF4SEX",
+  "status": "pending",
+  "cliVersion": "0.0.0",
+  "host": "cpa-probe",
+  "profile": "prod",
+  "expiresAt": "2026-12-10T03:33:35.954Z",
+  "deviceSecret": "REDACTED",
+  "activationUrl": "https://open-design.ai/cloud/cli/activate?deviceId=x4b2jqjdaydfbosog7s803vm&userCode=LF4SEX",
+  "pollIntervalSeconds": 2
+}

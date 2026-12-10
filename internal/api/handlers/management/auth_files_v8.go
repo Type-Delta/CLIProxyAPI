@@ -423,6 +423,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestMetaToken(c)
 	case "kiro", "amazon-q", "amazonq":
 		h.RequestKiroToken(c)
+	case "opendesign":
+		h.RequestOpenDesignToken(c)
 	default:
 		if !h.ServePluginAuthURL(c) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "provider_not_found"})
