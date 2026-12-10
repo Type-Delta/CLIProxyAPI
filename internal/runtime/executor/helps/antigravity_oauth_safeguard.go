@@ -63,7 +63,9 @@ func AntigravityOAuthClientConfigured(userAgent string, identities []string) boo
 }
 
 func AntigravityOAuthEnvelopeMismatch(doc *ojson.Doc, countTokens bool, envelopeUserAgent string) string {
-	if !doc.Get("request.contents").IsArray() {
+	contents := doc.Get("request.contents")
+	continuationToken := strings.TrimSpace(doc.Get("request.continuationToken").String())
+	if !contents.IsArray() && (contents.Exists() || continuationToken == "") {
 		return "request.contents must be an array"
 	}
 	if countTokens {

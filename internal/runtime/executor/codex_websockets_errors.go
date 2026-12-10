@@ -66,7 +66,7 @@ func inferCodexWebsocketErrorStatus(payload []byte) int {
 	if !ok {
 		return 0
 	}
-	if isCodexUsageLimitError(body) || isCodexCapacityError(body) {
+	if isCodexUsageLimitError(body) || isCodexAccountQuotaError(body) || isCodexCapacityError(body) {
 		return http.StatusTooManyRequests
 	}
 	if codexTerminalErrorIsContextLength(body) {
@@ -100,30 +100,39 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	isCapacity := isCodexCapacityError(out)
-	if isCapacity {
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	isCapacity := transientCapacity || (!isUsageLimit && !isAccountQuota && isCodexCapacityError(out))
+	// Preserve the explicit 502 only for the overload code that downstream
+	// clients surface as a gateway error. Model and per-turn capacity failures
+	// keep the retryable 429 contract even when the upstream frame says 502.
+	preserveUpstreamStatus := codexWebsocketErrorStatus(payload) == http.StatusBadGateway && isCodexServerOverloadedError(out)
+	errCode := status
+	if isCapacity && !preserveUpstreamStatus {
 		status = http.StatusTooManyRequests
+		errCode = status
 		out = normalizeCodexCapacityError(out)
 		doc := ojson.NewDoc(out)
 		_ = doc.Set("type", "error")
 		_ = doc.Set("status", status)
 		out = doc.Bytes()
 	}
-	isUsageLimit := isCodexUsageLimitError(out)
+	if isAccountQuota {
+		errCode = http.StatusTooManyRequests
+	}
 	statusError := statusErr{
-		code:               status,
+		code:               errCode,
 		msg:                string(out),
-		credentialScoped:   isUsageLimit && !modelLevelCooling,
-		transientRateLimit: status == http.StatusTooManyRequests && !isUsageLimit && isCapacity,
+		credentialScoped:   credentialScoped,
+		transientRateLimit: isCapacity && errCode == http.StatusTooManyRequests,
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
 	// immediate-retry contract, then the generic Retry-After header.
-	if retryAfter := parseCodexRetryAfter(status, out, time.Now()); retryAfter != nil {
+	if retryAfter := parseCodexRetryAfter(errCode, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if isCodexWebsocketConnectionLimitError(payload) {
 		retryAfter := time.Duration(0)
 		statusError.retryAfter = &retryAfter
-	} else if shouldParseCodexRetryAfterHeader(status) {
+	} else if shouldParseCodexRetryAfterHeader(errCode) {
 		if retryAfter := parseRetryAfterHeader(headers, time.Now()); retryAfter != nil {
 			statusError.retryAfter = retryAfter
 		}
@@ -132,6 +141,36 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		statusErr: statusError,
 		headers:   headers,
 	}, true
+}
+
+// newCodexWebsocketHandshakeStatusErrWithHeadersAndCooling keeps an explicit
+// upstream 502 capacity response intact. The HTTP upgrade path shares the
+// retryable classification with frame errors, but the response itself is what
+// the downstream client must reconcile, so it must not be rewritten to 429.
+func newCodexWebsocketHandshakeStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
+	err := newCodexStatusErrWithHeadersAndCooling(statusCode, headers, body, modelLevelCooling)
+	isUsageLimit, isAccountQuota, _, _ := codexQuotaErrorScope(body, modelLevelCooling)
+	if statusCode != http.StatusBadGateway || isUsageLimit || isAccountQuota || !isCodexServerOverloadedError(body) {
+		return err
+	}
+
+	err.code = statusCode
+	err.msg = string(classifyCodexStatusError(statusCode, body))
+	err.transientRateLimit = true
+	bodyHeaders := parseCodexWebsocketErrorHeaders(body)
+	if err.retryAfter == nil {
+		err.retryAfter = parseRetryAfterHeader(bodyHeaders, time.Now())
+	}
+	if len(headers) > 0 || len(bodyHeaders) > 0 {
+		err.headers = bodyHeaders.Clone()
+		if err.headers == nil {
+			err.headers = make(http.Header)
+		}
+		for name, values := range headers {
+			err.headers[name] = append([]string(nil), values...)
+		}
+	}
+	return err
 }
 
 func clearCodexReasoningReplayOnWebsocketError(ctx context.Context, scope codexReasoningReplayScope, payload []byte) error {

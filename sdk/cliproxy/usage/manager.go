@@ -191,6 +191,7 @@ type Detail struct {
 	ToolUsageDetails         *ToolUsageDetails
 	Iterations               *[]IterationUsage
 	CostDetails              *CostDetails
+	Measurements             *[]Measurement
 	Speed                    string
 	InferenceGeo             string
 	UpstreamServiceTier      string

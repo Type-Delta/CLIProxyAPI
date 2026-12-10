@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +18,44 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestQACodexWebsocketModelCapacityWithExplicit502IsRetryable(t *testing.T) {
+	for _, code := range []string{"model_at_capacity", "turn_rate_limit_exceeded"} {
+		frame := []byte(fmt.Sprintf(`{"type":"error","status":502,"error":{"type":"rate_limit_error","code":%q,"message":"selected model unavailable"}}`, code))
+		err, ok := parseCodexWebsocketErrorWithCooling(frame, false)
+		if !ok {
+			t.Fatalf("did not parse %s", code)
+		}
+		status, ok := err.(interface {
+			StatusCode() int
+			IsTransientRateLimit() bool
+		})
+		if !ok {
+			t.Fatalf("%s returned %T", code, err)
+		}
+		if status.StatusCode() != http.StatusTooManyRequests || !status.IsTransientRateLimit() {
+			t.Errorf("%s: got status=%d transient=%t, want 429 and transient", code, status.StatusCode(), status.IsTransientRateLimit())
+		}
+		handshake := newCodexWebsocketHandshakeStatusErrWithHeadersAndCooling(http.StatusBadGateway, nil, frame, false)
+		if handshake.StatusCode() != http.StatusTooManyRequests || !handshake.IsTransientRateLimit() {
+			t.Errorf("%s handshake: got status=%d transient=%t, want 429 and transient", code, handshake.StatusCode(), handshake.IsTransientRateLimit())
+		}
+	}
+
+	frame := []byte(`{"type":"error","status":502,"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded"}}`)
+	err, ok := parseCodexWebsocketErrorWithCooling(frame, false)
+	if !ok {
+		t.Fatal("did not parse server_is_overloaded")
+	}
+	status := err.(interface{ StatusCode() int })
+	if status.StatusCode() != http.StatusBadGateway {
+		t.Fatalf("server_is_overloaded status=%d, want explicit 502", status.StatusCode())
+	}
+	handshake := newCodexWebsocketHandshakeStatusErrWithHeadersAndCooling(http.StatusBadGateway, nil, frame, false)
+	if handshake.StatusCode() != http.StatusBadGateway {
+		t.Fatalf("server_is_overloaded handshake status=%d, want explicit 502", handshake.StatusCode())
+	}
+}
 
 func TestCodexCapacityErrorsNormalizeToRetryableRateLimit(t *testing.T) {
 	for _, body := range []string{

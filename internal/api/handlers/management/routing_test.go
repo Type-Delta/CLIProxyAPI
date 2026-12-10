@@ -406,6 +406,7 @@ func TestPostRoutingDryRunSourceFormat(t *testing.T) {
 		{`{"model":"routing-image-format"}`, http.StatusOK, false},
 		{`{"model":"routing-image-format","source_format":"openai"}`, http.StatusOK, false},
 		{`{"model":"routing-image-format","source_format":"openai-image"}`, http.StatusOK, true},
+		{`{"model":"routing-image-format","source_format":"openai-decisions"}`, http.StatusOK, false},
 		{`{"model":"routing-image-format","source_format":"invalid"}`, http.StatusBadRequest, false},
 	} {
 		t.Run(tc.body, func(t *testing.T) {

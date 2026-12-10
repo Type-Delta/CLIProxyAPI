@@ -1149,11 +1149,15 @@ renames and stabilization toggles, without inventing software versions.
 Existing metadata device IDs are
 normalized before payload rules; selected account and root session values remain
 intact. Token-count requests retain their metadata-free native shape.
-A confirmed native request establishes the client identity and
-software versions while the configured platform stays pinned. Later observed
-software tuples may upgrade the same client only when every version component
-is nondecreasing; another entrypoint or an older client cannot replace it.
-Request-specific User-Agent fields such as `workload/cron` remain per-request.
+A confirmed native request establishes the client identity and software
+versions while the configured platform stays pinned. While the profile is still
+an unlearned fallback, later native requests keep their own entrypoint and may
+install coherent software upgrades, but cannot downgrade the tuple. Once a
+profile is learned, its entrypoint is part of the stable credential identity and
+a later request cannot replace it. Request-specific User-Agent fields such as
+`workload/cron` remain per-request. The header API keeps its four arguments and
+composes with upstream's case-insensitive header lookup, wire casing and order,
+and observed OS/arch support.
 Profiles have no expiration in local/Home KV; disabling KV limits persistence
 to the process lifetime. Concurrent upgrades use compare-and-swap, and each
 request shares one resolved profile snapshot between billing and headers.
@@ -1215,6 +1219,7 @@ Claude uses native `output_config.format` for structured output and respects nat
 **Implementation evidence:** `internal/runtime/executor/claude_executor_execute.go`. `internal/claudecapture/`,
 `internal/runtime/executor/claude_oauth_safeguard.go`, Claude executor paths,
 `internal/runtime/executor/helps/claude_device_profile.go`,
+`internal/runtime/executor/helps/{claude_device_profile_test.go,claude_code_user_agent_test.go}`,
 `internal/runtime/executor/{claude_executor_stabilized_billing_test.go,claude_stabilization_integration_test.go,claude_native_fidelity_test.go}`,
 `cmd/server/main.go`, config, and the CPAMC toggle.
 
@@ -1235,6 +1240,8 @@ Anthropic transport; no real partner inference was attempted.
 Stabilized-billing regressions verify per-request versions, confirmed native
 entrypoints and Agent SDK suffixes, case-insensitive client prefixes, pinned
 software/platform fields, malformed-billing fallbacks, and unchanged body bytes.
+Entrypoint regressions cover fallback preservation and learned-profile
+non-downgrade through the four-argument header API.
 Loopback HTTP checks exercise execute, streaming, and upstream token counting
 with original, overridden, and filtered billing blocks; Messages checks also
 validate credential identity and CCH. Live Anthropic requests passed the outgoing
@@ -1243,7 +1250,7 @@ one existing credential returned revoked-token 401 and another returned account
 rate-limit 429. Neither credential was refreshed or changed. The full Go suite,
 canonical panel Docker build, and disposable server build pass.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-11
 
 ### DL026 — Hosted images on standard Responses and metadata-only Lite requests
 
@@ -2252,17 +2259,23 @@ Claude Thread streaming and buffered SSE failures preserve observed input/output
 
 Terminal Codex WebSocket HTTP errors remain owned by the active stream rather than racing the disconnect subscriber. Antigravity local body-close errors caused by cancellation normalize to that cancellation, preserving completed success and genuine upstream failure precedence. Partial usage and observed upstream status remain once-only.
 
+Usage records are deep-cloned before they fan out to consumers. The clone covers
+`Detail.Measurements`, including each `Measurement.Value`, so a consumer cannot
+mutate another consumer's view or the caller's original record.
+
 **Implementation evidence:** `internal/runtime/executor/helps/usage_helpers.go`. `internal/cpauk/store/migrations/019_event_outcomes.sql`,
 `internal/cpauk/model/event_outcome.go`, `internal/cpauk/collector/{adapter.go,sanitizer.go}`,
 `sdk/cliproxy/usage/{manager.go,client_context.go}`, `sdk/api/handlers/handlers.go`,
 `internal/runtime/executor/helps/usage_helpers.go`, and the Claude, Codex, and
 OpenAI-compatible stream executors. `internal/runtime/executor/{gemini_vertex_executor.go,aistudio_executor.go,xai_executor_stream.go,stream_partial_usage_test.go}` cover these stream paths. `internal/runtime/executor/{codex_openai_images.go,codex_openai_images_cancellation_test.go}` and `TestCodexDirectImageClientCancellationRetainsObservedUsage` cover interrupted direct image delivery.
+`sdk/cliproxy/usage/detail.go` defines the clone, and
+`sdk/cliproxy/usage/manager_test.go` covers `TestManagerDeepClonesMeasurementsAcrossConsumersAndCaller`.
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/helps/usage_helpers.go` retains once-only failures, original cancellation cause, partial detail and observed upstream status. Native image, Claude Thread, Vertex/AI Studio/xAI partial-usage and collector outcome tests remain; executor/analytics suites and focused races pass.
 
 After delivering a translated Claude SSE error, the conductor retains the corresponding provider failure even when the downstream client closes in response to that frame. AI Studio's HTTP and relay stream fixtures exercise the ordering. Antigravity queues an in-band failure and its buffered usage before the conductor receives the error, including during bootstrap. The test holds downstream acknowledgement until after a usage queue fence.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-11
 
 ### DL059 — Quota window history and hourly collection
 
@@ -2514,7 +2527,24 @@ release. The trace still explains the decision. A scheduler that CPA cannot
 evaluate locally returns an unknown result. The public model availability guide
 documents the result fields.
 
-Dry runs accept optional `source_format`; `openai-image` selects the native Images API credential track independently of the model name or client User-Agent. Omitted input preserves text-route behavior. Invalid formats return HTTP 400 with `path: "source_format"`. Live selection, trace gates, GSR refresh, and dry-run affinity checks use the same request-aware SIWC eligibility. Native image calls use the outer OAuth token even when the nested SIWC token has a different expiry. `sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming generations and edits, both expiry directions, rules, and affinity; `internal/api/handlers/management/routing_test.go` covers format validation. Embedded routing docs describe the input.
+Dry runs accept optional `source_format`. `openai-image` follows the live
+image-generation eligibility rules, including credential and global
+`disable-image-generation` policy, instead of inferring the track from the model
+or User-Agent. `openai-decisions` applies the live protocol eligibility check and
+can select only credentials whose published route supports decisions. Omitted
+input preserves text-route behavior, and an invalid format returns HTTP 400 with
+`path: "source_format"`. Dry-run affinity applies the same per-model rebind policy
+as live selection: Antigravity bindings can follow the session across model names
+but only to eligible providers, and held or refused bindings use the live rules.
+Live selection, trace gates, GSR refresh, and dry-run affinity checks use the same
+request-aware SIWC eligibility. Native image calls use the outer OAuth token even
+when the nested SIWC token has a different expiry. `TestQABDryRunPerModelNever`,
+`TestQABDryRunAntigravityCrossModel`, `TestQABDryRunImageEligibility`, and
+`TestQABDryRunOpenAIDecisionsEligibility` cover these cases.
+`sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming
+generations and edits, both expiry directions, rules, and affinity;
+`internal/api/handlers/management/routing_test.go` covers format validation.
+Embedded routing docs describe the input.
 
 Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zero-weight gates and retry limits. Existing eligible affinity wins before rule narrowing; rules use ready-pool fall-through, or the recoverable quota pool when none is ready, and mixed-provider targets cannot become invalid Codex candidates.
 
@@ -2523,7 +2553,8 @@ Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zer
 `sdk/cliproxy/auth/{routing_selection.go,routing_trace.go,routing_dry_run.go,conductor_selection.go,selector.go,quota_reserve.go}`,
 `sdk/api/handlers`, `sdk/cliproxy/usage`, `internal/runtime/executor/helps/usage_helpers.go`,
 `internal/cpauk/{collector,model,chstore}`,
-`internal/api/handlers/management/{routing.go,analytics*.go}`, and `config.example.yaml`.
+`internal/api/handlers/management/{routing.go,analytics*.go}`,
+`sdk/cliproxy/auth/routing_merge_qa_test.go`, and `config.example.yaml`.
 
 **Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_continuity.go` applies request eligibility, reserves/bypass, pins/exclusions, affinity and ready-pool rule fall-through to continuity. Live/dry-run rules, trace persistence/sanitization and mixed-provider parity tests remain; auth/routing/management plus focused races pass.
 
@@ -2547,7 +2578,7 @@ suites and the server compile check. The Windows auth suite reports two existing
 because `kv.db` remains open. Both reproduce with the status fix removed. The auth suite passes
 with only those two tests skipped, including the cooldown/reserve regression cases.
 
-**Last updated:** 2026-11-18
+**Last updated:** 2026-12-11
 
 ### DL062 — Embedded agent documentation and API discovery
 
@@ -2891,16 +2922,19 @@ recovery base weight, then rounds the result of multiplying it by the tier scale
 and remaining fraction. Both stages have a minimum weight of one.
 
 Dry runs copy live credits and cursors and predict ten selections for RR, WRR, fill-first,
-and GSR. WRR clones the selector's exact or dynamic accounting pool, including pending and
-settled reservations, member epochs and generations, collision-chain identities and active
-subsets, then runs production reservation and settlement on that private copy. It creates no
-live pool and cannot change live credits, cursors, membership or quota observations.
-WRR predictions use the same `mixed` accounting namespace as public Execute/Stream/Count
-execution with or without affinity. The one-provider affinity cache remains provider-scoped,
-independently of accounting. Direct SelectAuth callers retain their separate provider-scoped
-WRR pools and are outside this dry-run prediction contract. Kept affinity traces retain the
-strategy's wanted pick
-separately from the bound credential. Unavailable `never` bindings do not predict replacements.
+and GSR. They also apply the configured per-model rebind policy and the live
+Antigravity cross-model affinity rules over eligible providers, including held
+and refused bindings. WRR clones the selector's exact or dynamic accounting pool,
+including pending and settled reservations, member epochs and generations,
+collision-chain identities and active subsets, then runs production reservation
+and settlement on that private copy. It creates no live pool and cannot change
+live credits, cursors, membership or quota observations. WRR predictions use the
+same `mixed` accounting namespace as public Execute/Stream/Count execution with or
+without affinity. The one-provider affinity cache remains provider-scoped,
+independently of accounting. Direct SelectAuth callers retain their separate
+provider-scoped WRR pools and are outside this dry-run prediction contract. Kept
+affinity traces retain the strategy's wanted pick separately from the bound
+credential. Unavailable `never` bindings do not predict replacements.
 Dry runs use cached quota observations only, report GSR's fallback when observations
 are missing, and show the strategy's wanted credential even when affinity keeps another.
 When missing cached recovery data would need refreshing, `strategy_step.fallback` is
@@ -2944,7 +2978,16 @@ filter. The v8 GET interface uses repeated `proxy_request_id=<id>` query paramet
 matching CPAMC's existing flattened filter encoding; POST queries use
 `filters: {"proxy_request_id": ["<id>"]}`.
 
-Dry runs accept optional `source_format`; `openai-image` selects the native Images API credential track independently of the model name or client User-Agent. Omitted input preserves text-route behavior. Invalid formats return HTTP 400 with `path: "source_format"`. Live selection, trace gates, GSR refresh, and dry-run affinity checks use the same request-aware SIWC eligibility. Native image calls use the outer OAuth token even when the nested SIWC token has a different expiry. `sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming generations and edits, both expiry directions, rules, and affinity; `internal/api/handlers/management/routing_test.go` covers format validation. Embedded routing docs describe the input.
+Dry-run `source_format` handling is described in DL061. It uses the live
+image-generation and OpenAI decisions eligibility rules, and dry-run affinity
+uses the same per-model rebind and Antigravity cross-model rules as selection.
+Live selection, trace gates, GSR refresh, and dry-run affinity checks share the
+request-aware SIWC eligibility. Native image calls use the outer OAuth token even
+when the nested SIWC token has a different expiry.
+`sdk/cliproxy/auth/routing_siwc_merge_test.go` covers buffered/streaming
+generations and edits, both expiry directions, rules, and affinity;
+`internal/api/handlers/management/routing_test.go` covers format validation.
+Embedded routing docs describe the input.
 
 Dry-run simulations retain private selector credits, cursors and affinity provenance. Credential retry deadlines join live eligibility gates, and continuity parity checks preserve routing explanations without advancing selector state.
 
@@ -2961,9 +3004,11 @@ Thread ownership gates and unavailable `never` bindings.
 `sdk/cliproxy/auth/routing_dry_run_parity_test.go` adds GSR fallback cursor/credit and
 probe-observation regressions; `internal/api/handlers/management/usage_probe_gsr_identity_test.go`
 checks shared-key probe caching, persistence, and dry-run/live execution parity.
+`sdk/cliproxy/auth/routing_merge_qa_test.go` covers the current per-model,
+Antigravity cross-model, image, and OpenAI decisions eligibility paths.
 Validation also exposed a quota-refresh cancellation race: the launch loop now stops
 launching on cancellation and joins started refresh workers before reading their
-shared preparation result in `conductor_selection.go`.
+shared preparation result in `sdk/cliproxy/auth/conductor_selection.go`.
 Management telemetry and model sanitizer tests cover response-only analytics IDs and
 the WebSocket JSON input. Regression tests cover shared GSR math
 and sources, captured strategy steps, single/mixed scheduler parity, read-only dry runs
@@ -2976,7 +3021,7 @@ remaining quota factor and compares dry-run predictions with live execution.
 The weighted, GSR, SIWC, explanation, read-only and affinity provenance tests
 also cover the eligibility gates and private selector state.
 
-**Last updated:** 2026-11-19
+**Last updated:** 2026-12-11
 
 ### DL071 — ClickHouse transcript and system-log storage reductions
 
@@ -3119,14 +3164,21 @@ memory-only behavior; Home continues to own its own routing state. SDK callers
 constructing selectors directly can opt in with `SessionAffinityConfig.Persistent`.
 
 Each cache operation commits its changed groups and deletions atomically before
-returning. Recovery retains aliases, original binding provenance, parent/fork and
-compaction metadata, selection order, eviction order, and access generations used
-to reject delayed failures. Expired bindings stay expired, shorter configured TTLs
-cap restored lifetimes, and normal credential eligibility and failover policy still
-apply. Restores are bounded by entry and byte limits. A replacement cache fences
-the previous cache's durable writes, preventing late operations from overwriting
-newer routing state after a reload. Storage errors are logged without session or
-credential values, and routing continues with its in-memory state.
+returning. A persisted group round-trips its cross-account state, caller scope,
+canonical and alias session IDs, affinity-only aliases, and both alias-key and
+primary-key session mappings in addition to aliases, provenance, parent/fork and
+compaction metadata, selection order, eviction order, and the access generations
+used to reject delayed failures. Expired bindings stay expired, shorter configured
+TTLs cap restored lifetimes, and normal credential eligibility and failover policy
+still apply. Restores are bounded by entry and byte limits. A replacement cache
+fences the previous cache's durable writes, preventing late operations from
+overwriting newer routing state after a reload. Storage errors are logged without
+session or credential values, and routing continues with its in-memory state.
+
+Records written before caller scopes existed have no `caller_scope`. The first
+scoped caller to resolve such a record adopts it under the cache lock, rekeys its
+keys and session mappings under that scope, and persists the upgraded record.
+Other scopes cannot reuse the legacy binding.
 
 This implements the restart-continuity goal of upstream
 [PR #6775](https://github.com/router-for-me/CLIProxyAPI/pull/6775) using the existing
@@ -3137,16 +3189,22 @@ reasoning portable across organizations or prevent intentional failover.
 The config-applied hook follows executor registration; standalone KV-backed affinity persistence retains restore bounds, provenance, TTL and writer fencing, and remains disabled in Home mode.
 
 **Implementation evidence:** `sdk/cliproxy/auth/session_cache_persistence.go`. `internal/kvstore/persistent_map.go`,
-`sdk/cliproxy/auth/session_cache_persistence.go`,
+`sdk/cliproxy/auth/{session_cache.go,session_cache_persistence.go,session_cache_persistence_test.go,routing_merge_qa_test.go}`,
 `sdk/cliproxy/session/lcp_persistence.go`, and `sdk/cliproxy/service_config.go`.
 Regressions reopen the KV database without stopping the selector, preserve both
 explicit and history-based bindings, cover routing reload and disabled KV, and
 exercise alias/provenance restoration, expiry, eviction, compaction, generation
 fencing, durable invalidation, transaction rollback, and superseded writers.
+`TestSessionCacheKVPreservesFullBindingState` covers the full binding-state
+round-trip, and `TestQABLegacyBindingUpgrade` covers lock-protected adoption and
+scope isolation for legacy records.
 
-**Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/session_cache_persistence.go` and LCP/KV adapters retain atomic operations, restore bounds, aliases/provenance/TTL and writer fencing. Service config still enables local persistence only outside Home; new config-applied hook follows registration. Restart/reopen/reload/KV tests pass.
+**Recorded validation:** Regression coverage includes full-state KV round trips,
+legacy unscoped binding adoption and rekeying, restart/reopen/reload behavior,
+restore bounds, durable invalidation, and writer fencing. Local persistence remains
+enabled only outside Home, after executor registration.
 
-**Last updated:** 2026-11-18
+**Last updated:** 2026-12-11
 
 ### DL076 — Locally refused credential attempts appear in analytics
 
@@ -3346,18 +3404,29 @@ before sending the token count to Google. The generation endpoints enforce
 the caller's API-key usage limits. Home dispatch has its own model catalog
 and does not expose these native endpoints.
 
+Native non-terminal usage metadata is passed through only when
+`ResponseFormat` is explicitly `antigravity`. SDK callers that leave
+`ResponseFormat` unset follow upstream filtering unless
+`antigravity.preserve-stream-usage-metadata` is enabled. Antigravity media
+validation, request normalization, and Claude/Gemini signature sanitization
+shared by translators live in `internal/translator/common`, so the executor and
+translator paths use the same helpers.
+
 **Implementation evidence:** `sdk/auth/antigravity_models.go`,
 `sdk/cliproxy/antigravity_thinking_models.go`,
 `internal/runtime/executor/helps/antigravity_thinking.go`,
-the Antigravity executor, `internal/runtime/executor/antigravity_thinking_groups_review_test.go`, and the native HTTP handlers.
+`internal/runtime/executor/{antigravity_executor.go,antigravity_executor_stream.go,antigravity_oauth_safeguard_test.go,antigravity_thinking_groups_review_test.go}`,
+`internal/translator/common/{antigravity_media.go,antigravity_request_format.go,antigravity_signature_sanitize.go}`,
+and the native HTTP handlers.
 
 **Recorded validation:** account-scoped effort selection, native thinking
 field aliases, native SSE framing, and quota admission have regression
-coverage. Live consumer catalogs advertised combined wire IDs. Split and
+coverage. `TestQAAntigravityExplicitNativeResponsePreservesUsage` covers
+explicit-native non-terminal usage passthrough. Live consumer catalogs advertised combined wire IDs. Split and
 combined client requests completed against Claude Sonnet 5.5 and Gemini 3.8
 Flash on that catalog, and native Gemini token counting returned a count.
 
-**Last updated:** 2026-12-01
+**Last updated:** 2026-12-11
 
 ### DL080 — Antigravity OAuth request safeguard
 
@@ -3383,6 +3452,9 @@ routes. CPAMC exposes the list under Config → Advanced → Antigravity.
 Local refusals use `antigravity_oauth_safeguard_rejected` and report which
 check failed.
 
+A native compact-continuation second leg with `request.continuationToken` and
+no `request.contents` is accepted. All other envelope checks remain strict.
+
 CPA installs Google's Antigravity CLI in a private reference directory
 using the official release manifest and SHA-512 checksum. A probe runs the
 verified binary with a clean environment and a short-lived access token
@@ -3407,12 +3479,15 @@ the incoming client executable.
 **Implementation evidence:**
 `internal/runtime/executor/helps/antigravity_oauth_safeguard.go`,
 `internal/antigravitycapture/`, `sdk/cliproxy/service_antigravity_reference.go`,
-the Antigravity executor, `config.example.yaml`, and
+the Antigravity executor,
+`internal/runtime/executor/antigravity_oauth_safeguard_test.go`,
+`config.example.yaml`, and
 `internal/cpauk/model/event_outcome.go`.
 
-**Recorded validation:** the executor tests cover native acceptance, rejection
-before transport, rejection after payload filters, and outbound header
-override rejection. The official Antigravity CLI completed a Sonnet turn
+**Recorded validation:** `TestQAAntigravitySafeguardAllowsNativeContinuation`
+checks the compact-continuation second leg. The executor tests cover native
+acceptance, rejection before transport, rejection after payload filters, and
+outbound header override rejection. The official Antigravity CLI completed a Sonnet turn
 through the guarded server. The server returned 403 for a foreign User-Agent.
 The private CLI 1.5.16 captured a live Cloud Code model turn using the
 disposable CPA auth store on Windows. A Linux Docker server created its
@@ -3437,7 +3512,7 @@ Neon image request and an explicitly allowed Gemini token count passed.
 An unlisted Gemini client received 403. Both clients completed a scripted
 game file write and sent the resulting tool response back through CPA.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-11
 
 ### DL081 — Codex stream outage recovery
 
@@ -3473,9 +3548,18 @@ Routing supports absolute session affinity (ASA): a session on a target credenti
 
 ASA bindings persist in the local KV store with the maximum encodable expiry and restore without a TTL, so they survive restarts and routing config reloads. Live and dry-run routing traces mark ASA requests with `affinity.absolute` and record the binding state (`new`, `kept`, or `refused`) with binding provenance.
 
-**Implementation evidence:** `internal/config/config_types.go`, `sdk/cliproxy/service_config.go`, `sdk/cliproxy/auth/selector.go`, `sdk/cliproxy/auth/routing_dry_run.go`, `sdk/cliproxy/auth/routing_trace.go`, `sdk/cliproxy/auth/session_cache.go`, `sdk/cliproxy/auth/session_cache_persistence.go`, `sdk/cliproxy/routing/contract.go`, `sdk/cliproxy/auth/absolute_session_affinity_test.go`, and `sdk/cliproxy/auth/session_cache_persistence_test.go`.
+The explicit v8 management release
+`DELETE /v8/management/routing/session-affinity` accepts a `session_id` or a
+credential (`auth_index` or `name`). It clears the matching ASA bindings and their
+persisted KV entries before the next selection. Failure-driven invalidation keeps
+the regular affinity release tombstones and does not release ASA; only the
+management release takes the absolute path.
 
-**Recorded validation:** ASA selector, trace, dry-run, hash-session, accepted-request and persistence regression tests pass with the `sdk/cliproxy/auth`, `sdk/cliproxy` and `internal/kvstore` packages. A local CPA with real Antigravity OAuth requests showed `new` then `kept` traces for header and Gemini-native sessions, and kept bindings across a restart and a routing config reload.
+**Implementation evidence:** `internal/config/config_types.go`, `sdk/cliproxy/service_config.go`, `sdk/cliproxy/auth/selector.go`, `sdk/cliproxy/auth/routing_dry_run.go`, `sdk/cliproxy/auth/routing_trace.go`, `sdk/cliproxy/auth/session_cache.go`, `sdk/cliproxy/auth/session_cache_persistence.go`, `sdk/cliproxy/auth/conductor_selection.go`, `internal/api/handlers/managementv8/session_affinity.go`, `internal/api/server_management_v8.go`, `sdk/cliproxy/routing/contract.go`, `sdk/cliproxy/auth/absolute_session_affinity_test.go`, `sdk/cliproxy/auth/session_cache_persistence_test.go`, `sdk/cliproxy/auth/routing_merge_qa_test.go`, and `internal/api/session_affinity_merge_qa_test.go`.
+
+**Recorded validation:** ASA selector, trace, dry-run, hash-session, accepted-request and persistence regression tests remain. `TestQABAbsoluteRelease` covers session and credential release across a persistent-cache reload, and `TestQABManagementV8AbsoluteRelease` covers both v8 query forms. A local CPA with real Antigravity OAuth requests showed `new` then `kept` traces for header and Gemini-native sessions, and kept bindings across a restart and a routing config reload.
+
+**Last updated:** 2026-12-11
 
 ### DL082 — OpenCode Go string-only tool results
 
@@ -3500,25 +3584,32 @@ with OpenCode Go model metadata that omits input modalities.
 
 **Last updated:** 2026-12-01
 
-### DL083 — Normalize Codex capacity failures for client retry
+### DL086 — Normalize Codex capacity failures for client retry
 
 Codex can report temporary capacity through `server_is_overloaded`,
-`model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normalizes these
-transient failures to HTTP 429 with `rate_limit_error` and
-`rate_limit_exceeded`, including terminal SSE and WebSocket paths. This matches
-Codex's retryable rate-limit classification while preserving upstream retry
-hints and human-readable messages.
+`model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normally normalizes
+these transient failures to HTTP 429 with `rate_limit_error` and
+`rate_limit_exceeded`, including terminal SSE and WebSocket paths. When the
+upstream error explicitly carries 502, only `server_is_overloaded` keeps 502;
+`model_at_capacity` and `turn_rate_limit_exceeded` still become retryable 429
+for both error frames and WebSocket handshake failures. Account and billing
+quota classification is checked first, so the subscription-sharing usage limit
+remains a credential-scoped account-quota 429. Upstream retry hints and
+human-readable messages are preserved.
 
 **Implementation evidence:** `internal/runtime/executor/codex_executor_terminal.go`,
-`internal/runtime/executor/codex_websockets_errors.go`, and the Codex overload and
-bootstrap buffering tests.
+`internal/runtime/executor/codex_websockets_errors.go`,
+`internal/runtime/executor/codex_overload_retry_after_issue7600_test.go`, and the
+Codex bootstrap buffering tests.
 
-**Recorded validation:** Focused executor tests pass. A real Codex CLI 0.174.0
-request through a local CPA instance retried after CPA returned the normalized
-429 response and completed on the second upstream attempt. The same client
-fixture retried a direct 429 rate-limit response for comparison.
+**Recorded validation:** `TestQACodexWebsocketModelCapacityWithExplicit502IsRetryable`
+covers the two normalized capacity codes and the retained overload status for
+frames and handshakes. Existing HTTP and WebSocket capacity tests cover the
+normalized error contract and retry hints. A real Codex CLI 0.174.0 request
+through a local CPA instance retried the normalized response and completed on the
+second upstream attempt.
 
-**Last updated:** 2026-12-04
+**Last updated:** 2026-12-11
 
 ### DL085 — Claude Fable credential entitlement filtering
 
@@ -3573,6 +3664,31 @@ Project-specific checks every upstream sync runs, in addition to the full test s
 ## Merge History
 
 This is an append-only decision record, newest first, with one entry per upstream sync. It explains past integrations but does not by itself establish a current divergence; use the Divergence Log for that. Sync with upstream only when the user explicitly asks. Do not edit past entries.
+
+### 2026-12-11 - Merge upstream `main` at `8aaf875c8`
+
+Target: `upstream/main` at `8aaf875c8dddf577d47f57b01206bdffa255ddbb`.
+Parents: fork `ba16e0b45026c39266c4fc0df7a638d5ab2fbd49` and upstream `8aaf875c8dddf577d47f57b01206bdffa255ddbb`. Merged 332 upstream commits since the previous `base`, without rebasing or squashing. The panel pin advances from CPAMC `9efd7bbe962da4e06fc13b4c98135f1401842f3e` to `0af101761a3221f09374db427e5f1cb6067c5605`, its two-parent sync through upstream `34951f816c2f55b736616b24c2e8e5e14c7af3d4`, 66 incoming commits.
+
+User decisions: none were needed; no divergence was retired.
+
+Other decisions: adopt upstream Google AI Ultra OAuth, KV sync modes and TTL refresh, per-model session-affinity rebind policy, per-credential `disable-image-generation`, Claude header order and caller cache TTL, Gemini in-band SSE errors, plugin upstream-metered usage and compaction takeover, and the Antigravity request, failover and catalog fixes, each composed with the fork paths that DL entries own. An explicit v8 session-affinity release also clears ASA bindings, because it is an operator recovery action rather than automatic failover (DL083). Native Antigravity non-terminal usage passes through only when the response format is explicitly native; SDK callers that leave it unset follow upstream's filtering and `antigravity.preserve-stream-usage-metadata` (DL079). DL025 entrypoint preservation now applies only to unlearned fallback profiles, so a learned identity cannot be downgraded; two upstream fixture expectations follow that rule. The duplicate DL083 heading for Codex capacity failures is renumbered DL086.
+
+Integration repairs: Antigravity media and signature helpers that two translators shared moved to `internal/translator/common`. The routing dry run follows the changed eligibility and affinity signatures and now mirrors live per-model rebind policy, Antigravity cross-model affinity, image eligibility and `openai-decisions` (DL061, DL070). Session-affinity persistence round-trips upstream's cross-account, caller-scope and alias state; records saved before caller scopes are adopted once by the first scoped caller (DL075). Codex WebSocket `model_at_capacity` and `turn_rate_limit_exceeded` stay retryable 429 even with an explicit 502; only `server_is_overloaded` keeps 502 (DL086). The Antigravity safeguard accepts upstream's native continuation-token second leg without `request.contents` (DL080). Usage measurements deep-clone their details. Gemini Interactions keeps a ready final frame when read-ahead sees cancellation.
+
+Validation:
+
+- Four area resolvers, an integration pass and two independent reviews (request paths; control plane) covered the 76 conflict paths and the DL entries in their areas. The ten merge-introduced findings are fixed with regressions, and a re-check confirmed each fix.
+- `go test -p 2 ./... -count=1` passes 134 packages. The six failures (`TestReferenceUpdateAndRollback`, `TestExampleAPIKeySafeModeShowsWarningAndKeepsManagement`, `TestResolveUsesOnlyValidatedMutableArtifact` without a bundle, `TestMissingAntigravityProjectIDError_PreservesCauseTOSViolationAndMetadata`, `TestR2GzipRotationDoesNotDuplicateCheckpointedRecord`, `TestResponsesLateInterruptDoesNotPoisonNextCreate`) fail identically on `ba16e0b45`. With the rebuilt bundle `TestBundledArtifactIsValid` passes. `go vet ./...` and the server build pass.
+- Paid live checks on a plain-mode merged binary pass Chat Completions and Claude Messages, buffered and streaming, through Claude OAuth (`claude-haiku-4-5`), Codex OAuth (`gpt-6.1-sol`) and the Z.ai OpenAI-compatible provider, plus Codex Responses. Plain mode writes file request logs and serves no telemetry routes. The DL026 metadata-only Lite request receives the injected image tool and returns a PNG; the explicit header-Lite control sends no image tool; a credential with `disable-image-generation` gets no tool against a capture upstream.
+- A ClickHouse-mode server against a disposable ClickHouse applies its 11 migration rows, restarts as a no-op, and records live inferences in requests, attempts and analytics through agent SQL. No CPAUK or ClickHouse migration arrived.
+- The runtime and web images build, and the disposable web Compose stack serves the panel at the pinned commit, the proxy, the server ID route and a live inference. Kiro tests pass; Kiro pins its own system-item default, and only the shared Claude max-token default changed. Browser QA of the panel is recorded in the CPAMC Merge History.
+- Temporary servers, containers, images, worktrees and credential copies were removed after verification.
+
+Limits:
+
+- Upstream extended the Home wire protocol (AICode token exchange, local plugin dispatch, `home-decisions`, entry protocol, session aliases); no CLIProxyAPIHome checkout or instance was available, so the matching Home-side update was not checked. Antigravity was covered by fixtures only, without live requests. Firefox, WebKit and native macOS/Windows were not checked.
+- One live Codex Chat stream waited on keep-alives through an upstream 429 cooldown longer than the client timeout before succeeding; only one Codex credential was loaded, and this was not compared against the pre-merge build.
 
 ### 2026-11-26 - Merge upstream `main` at `38fe92950`
 

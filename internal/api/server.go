@@ -20,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -103,7 +104,8 @@ type Server struct {
 	wsAuthEnabled atomic.Bool
 
 	// management handler
-	mgmt *managementHandlers.Handler
+	mgmt   *managementHandlers.Handler
+	mgmtV8 *managementv8.Handler
 
 	// bundleMissingWarn limits the missing-panel warning to one log line.
 	bundleMissingWarn sync.Once
@@ -372,6 +374,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 			s.mgmt.SetAnalyticsViewerAvailable(true)
 		}
 	}
+	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
 	if optionState.localPassword != "" {

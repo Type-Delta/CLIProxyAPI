@@ -18,6 +18,7 @@ func init() {
 	registerRefreshLead("devin", func() Authenticator { return NewDevinAuthenticator() })
 	registerRefreshLead("meta", func() Authenticator { return NewMetaAuthenticator() })
 	registerRefreshLead("kiro", func() Authenticator { return NewKiroAuthenticator() })
+	registerRefreshLead("google-ultra", func() Authenticator { return NewGoogleUltraAuthenticator() })
 }
 
 func registerRefreshLead(provider string, factory func() Authenticator) {

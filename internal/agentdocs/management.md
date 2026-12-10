@@ -144,6 +144,7 @@ ascending.
 | Method and path | Purpose | Key parameters |
 | --- | --- | --- |
 | `POST /v8/management/routing/cooldown/reset` | Clear one credential cooldown/quota routing state | JSON `auth_index`; does not reset provider billing quota |
+| `DELETE /v8/management/routing/session-affinity` | Release session-affinity bindings for one session or credential | Query `session_id`, or `auth_index` / `name` |
 | `GET /v8/management/routing/model-definitions/:channel` | Read static provider model definitions | Path `channel`: `claude`, `kiro`, `gemini`, `gemini-interactions`, `vertex`, `aistudio`, `codex`, `kimi`, `kimi-ai`, `kimi.ai`, `kimi.com`, `antigravity`, `xai`, `x-ai`, `grok`, `devin`, `meta`, `muse`; case-insensitive. No static channel exists for `openai-compatibility` or arbitrary config API-key provider names; these built-in channels are not per-key catalogs. |
 | `POST /v8/management/routing/model-definitions/refresh` | Refresh model catalogs immediately | No body; returns catalog status, sources and `changed_providers`; invalid sources return 400, refresh failures return 502 |
 | `POST /v8/management/models/refresh` | Refresh model catalogs immediately | Alias of `/routing/model-definitions/refresh` |

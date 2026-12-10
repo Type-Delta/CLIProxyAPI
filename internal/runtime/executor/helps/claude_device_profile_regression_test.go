@@ -8,6 +8,7 @@ import (
 func TestClaudeProfileAlternatingBillingCannotDowngrade(t *testing.T) {
 	profile := defaultClaudeDeviceProfile(nil)
 	profile.UserAgent = "claude-cli/2.1.322 (external, sdk-ts, agent-sdk/0.3.220)"
+	profile.fallback = false
 	profile.PackageVersion = "0.128.0"
 	profile.RuntimeVersion = "v26.12.1"
 	for _, version := range []string{"2.1.322", "2.1.318"} {

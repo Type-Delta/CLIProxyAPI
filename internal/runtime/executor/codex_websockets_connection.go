@@ -229,6 +229,20 @@ func frameCodexWebsocketRequestBody(body []byte) []byte {
 	return body
 }
 
+// extendCodexWebsocketReadDeadline updates the underlying net.Conn read deadline directly.
+// Using net.Conn.SetReadDeadline (which is documented safe for concurrent calls with active reads)
+// avoids invoking gorilla/websocket.Conn reader methods concurrently across goroutines.
+func extendCodexWebsocketReadDeadline(conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	underlying := conn.UnderlyingConn()
+	if underlying == nil {
+		return
+	}
+	_ = underlying.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+}
+
 // startCodexWebsocketReadAhead observes frames before downstream forwarding can stall.
 // The request-owned closer stops both a blocked socket read and a blocked queue send.
 func startCodexWebsocketReadAhead(conn *websocket.Conn, closer *websocketConnectionCloser) chan codexWebsocketRead {
@@ -243,7 +257,7 @@ func startWebsocketReadAhead(conn *websocket.Conn, closer *websocketConnectionCl
 		budget := newCodexWebsocketReadBudget()
 		for {
 			if codexLiveness {
-				_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
+				extendCodexWebsocketReadDeadline(conn)
 			}
 			kind, payload, err := conn.ReadMessage()
 			event := codexWebsocketRead{conn: conn, msgType: kind, payload: payload, err: err, observedAt: time.Now(), timingUnreliable: unreliable}
@@ -259,6 +273,16 @@ func startWebsocketReadAhead(conn *websocket.Conn, closer *websocketConnectionCl
 }
 
 func readCodexWebsocketMessage(ctx context.Context, sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead, reporter *helps.UsageReporter) (int, []byte, error) {
+	// Raw liveness checks read the socket directly; request paths consume the
+	// read-ahead queue so source timestamps and backpressure provenance survive.
+	if sess == nil && readCh == nil {
+		if conn == nil {
+			return 0, nil, fmt.Errorf("codex websockets executor: websocket conn is nil")
+		}
+		extendCodexWebsocketReadDeadline(conn)
+		msgType, payload, errRead := conn.ReadMessage()
+		return msgType, payload, errRead
+	}
 	return readWebsocketMessage(ctx, conn, readCh, reporter, "codex")
 }
 
@@ -266,7 +290,9 @@ func readWebsocketMessage(ctx context.Context, conn *websocket.Conn, readCh chan
 	if conn == nil || readCh == nil {
 		return 0, nil, fmt.Errorf("%s websockets executor: missing connection or read channel", provider)
 	}
-	reporter.SetOutputTimingSource("responses", "websocket_reader", "visible_deltas")
+	if reporter != nil {
+		reporter.SetOutputTimingSource("responses", "websocket_reader", "visible_deltas")
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -281,13 +307,13 @@ func readWebsocketMessage(ctx context.Context, conn *websocket.Conn, readCh chan
 			if ev.conn != conn {
 				continue
 			}
-			if ev.timingUnreliable {
+			if ev.timingUnreliable && reporter != nil {
 				reporter.InvalidateGenerationTiming()
 			}
 			if ev.err != nil {
 				return 0, nil, ev.err
 			}
-			if ev.msgType == websocket.TextMessage && len(ev.payload) > 0 {
+			if ev.msgType == websocket.TextMessage && len(ev.payload) > 0 && reporter != nil {
 				reporter.ObserveUpstreamResponseAt(ev.observedAt)
 				helps.ObserveResponsesTokenEventAt(reporter, ev.payload, ev.observedAt)
 			}

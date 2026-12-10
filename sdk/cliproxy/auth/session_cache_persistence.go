@@ -12,14 +12,76 @@ import (
 )
 
 type persistentSessionEntry struct {
-	AuthID    string   `json:"auth_id"`
-	Aliases   []string `json:"aliases"`
-	SessionID string   `json:"session_id"`
-	Provider  string   `json:"provider"`
-	Sequence  uint64   `json:"sequence"`
-	BoundAt   int64    `json:"bound_at"`
-	RequestID string   `json:"request_id"`
-	Recency   uint64   `json:"recency"`
+	AuthID               string            `json:"auth_id"`
+	Aliases              []string          `json:"aliases"`
+	SessionID            string            `json:"session_id"`
+	CallerScope          string            `json:"caller_scope"`
+	AliasSessionIDs      []string          `json:"alias_session_ids,omitempty"`
+	AffinityOnlyAliases  []string          `json:"affinity_only_aliases,omitempty"`
+	AliasKeySessionIDs   map[string]string `json:"alias_key_session_ids,omitempty"`
+	PrimaryKeySessionIDs map[string]string `json:"primary_key_session_ids,omitempty"`
+	Provider             string            `json:"provider"`
+	Sequence             uint64            `json:"sequence"`
+	BoundAt              int64             `json:"bound_at"`
+	RequestID            string            `json:"request_id"`
+	CrossAccount         bool              `json:"cross_account,omitempty"`
+	Recency              uint64            `json:"recency"`
+}
+
+func persistentStringSlice(value ojson.Result) []string {
+	items := value.Array()
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item.Type == ojson.String && strings.TrimSpace(item.String()) != "" {
+			out = append(out, item.String())
+		}
+	}
+	return out
+}
+
+func persistentStringSet(value ojson.Result) map[string]struct{} {
+	items := persistentStringSlice(value)
+	if len(items) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		out[item] = struct{}{}
+	}
+	return out
+}
+
+func persistentStringMap(value ojson.Result) map[string]string {
+	items := value.Map()
+	if len(items) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(items))
+	for key, item := range items {
+		if item.Type != ojson.String || strings.TrimSpace(item.String()) == "" {
+			continue
+		}
+		out[key] = item.String()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func persistentStringKeys(values map[string]struct{}) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(values))
+	for value := range values {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (c *SessionCache) preparePersistence() {
@@ -77,10 +139,20 @@ func (c *SessionCache) restorePersistenceLocked() {
 		} else if limit := now.Add(c.ttl); entry.expiresAt.After(limit) {
 			entry.expiresAt = limit
 		}
+		callerScopeNode := root.Get("caller_scope")
 		entry.binding = sessionBinding{
-			sessionID: root.Get("session_id").String(), provider: root.Get("provider").String(),
-			sequence: root.Get("sequence").Uint(), requestID: root.Get("request_id").String(),
+			callerScope:          callerScopeNode.String(),
+			legacyMissingScope:   !callerScopeNode.Exists(),
+			sessionID:            root.Get("session_id").String(),
+			aliasSessionIDs:      persistentStringSlice(root.Get("alias_session_ids")),
+			affinityOnlyAliases:  persistentStringSet(root.Get("affinity_only_aliases")),
+			aliasKeySessionIDs:   persistentStringMap(root.Get("alias_key_session_ids")),
+			primaryKeySessionIDs: persistentStringMap(root.Get("primary_key_session_ids")),
+			provider:             root.Get("provider").String(),
+			sequence:             root.Get("sequence").Uint(),
+			requestID:            root.Get("request_id").String(),
 		}
+		entry.crossAccount = root.Get("cross_account").Bool()
 		if boundAt := root.Get("bound_at").Int(); boundAt != 0 {
 			entry.binding.boundAt = time.Unix(0, boundAt)
 		}
@@ -92,7 +164,7 @@ func (c *SessionCache) restorePersistenceLocked() {
 	sort.Slice(restored, func(i, j int) bool { return restored[i].recency < restored[j].recency })
 	c.persistence = store
 	for _, entry := range restored {
-		c.replaceAliasGroupsLocked(entry.authID, entry.expiresAt, entry.aliases, entry.binding)
+		c.replaceAliasGroupsWithStateLocked(entry.authID, entry.expiresAt, entry.aliases, entry.binding, entry.crossAccount)
 		if entry.binding.sequence > c.bindingSequence {
 			c.bindingSequence = entry.binding.sequence
 		}
@@ -105,7 +177,11 @@ func (c *SessionCache) persistEntryLocked(entry sessionEntry) {
 	}
 	value := persistentSessionEntry{
 		AuthID: entry.authID, Aliases: entry.aliases, SessionID: entry.binding.sessionID,
-		Provider: entry.binding.provider, Sequence: entry.binding.sequence, RequestID: entry.binding.requestID, Recency: entry.recency,
+		CallerScope: entry.binding.callerScope, AliasSessionIDs: entry.binding.aliasSessionIDs,
+		AffinityOnlyAliases: persistentStringKeys(entry.binding.affinityOnlyAliases),
+		AliasKeySessionIDs:  entry.binding.aliasKeySessionIDs, PrimaryKeySessionIDs: entry.binding.primaryKeySessionIDs,
+		Provider: entry.binding.provider, Sequence: entry.binding.sequence, RequestID: entry.binding.requestID,
+		CrossAccount: entry.crossAccount, Recency: entry.recency,
 	}
 	if !entry.binding.boundAt.IsZero() {
 		value.BoundAt = entry.binding.boundAt.UnixNano()

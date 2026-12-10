@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -21,6 +22,12 @@ func (m *Manager) codexStreamRetryDelay(ctx context.Context, opts cliproxyexecut
 	if m.HomeEnabled() || !cliproxyexecutor.CodexStreamRetryEnabled(ctx) || ctx.Err() != nil ||
 		isRequestInvalidError(err) || isTerminalRequestStopError(err) || isCredentialTerminatedError(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) ||
 		isSessionAffinityRetryError(err) || hasRoundEndedBySchedulerReject(err) {
+		return 0, false
+	}
+	// An explicit 502 overload frame is surfaced as-is after credential failover.
+	// A recovery sweep would otherwise hold that terminal frame behind the
+	// credential's cooldown when no alternative target exists.
+	if statusCodeFromError(err) == http.StatusBadGateway && isServerOverloadedResultError(resultErrorFromError(err)) {
 		return 0, false
 	}
 	if !hasUpstreamExecutionAttempt(err) {

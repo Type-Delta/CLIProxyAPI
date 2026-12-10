@@ -106,7 +106,7 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			c.Gate = routing.GateDisabled
 		case pin != "" && a.ID != pin:
 			c.Gate = routing.GatePinned
-		case !withoutReserve.allows(a):
+		case !withoutReserve.allows(a, model):
 			c.Gate = routing.GatePolicy
 		case strings.TrimSpace(model) != "" && !m.authSupportsRouteModel(reg, a, model):
 			c.Gate = routing.GateUnsupported
@@ -122,8 +122,8 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			}
 		case blocked:
 			c.Gate = routing.GatePolicy
-		case !eligibility.allows(a):
-			eligibility.setRejectedGate(&c, a)
+		case !eligibility.allows(a, model):
+			eligibility.setRejectedGate(&c, a, model)
 		case weighted && authWeight(a) <= 0:
 			c.Gate = routing.GateWeight
 		case trace.RetryRound > 0 && effectiveRequestRetryLimit(a, defaultRetry) < trace.RetryRound:
@@ -223,7 +223,7 @@ func captureRoutingDecision(ctx context.Context, decision routing.Decision, auth
 }
 
 // captureRevalidatedGate updates a candidate after a quota refresh; m.mu must be held.
-func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model string, m *Manager, allow func(*Auth) bool) {
+func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model string, m *Manager, allow func(*Auth, string) bool) {
 	c, _ := ctx.Value(routingCaptureKey{}).(*routingCapture)
 	if c == nil {
 		return
@@ -251,7 +251,7 @@ func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model st
 		candidate.Gate = routing.GateDisabled
 	case strings.TrimSpace(model) != "" && !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, model):
 		candidate.Gate = routing.GateUnsupported
-	case !allow(auth) && !withoutReserve.allows(auth):
+	case !allow(auth, model) && !withoutReserve.allows(auth, model):
 		candidate.Gate = routing.GatePolicy
 	case hasUnauthorizedAuthFailure(auth) || expired:
 		candidate.Gate = routing.GateUnauthorized
@@ -265,18 +265,18 @@ func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model st
 		}
 	case blocked:
 		candidate.Gate = routing.GatePolicy
-	case !allow(auth):
-		c.eligibility.setRejectedGate(candidate, auth)
+	case !allow(auth, model):
+		c.eligibility.setRejectedGate(candidate, auth, model)
 	}
 }
 
 // setRejectedGate records why eligibility rejects a candidate. The quota reserve is
 // named only when it is the sole reason, because a policy outlasts the reserve's reset.
-func (e authSelectionEligibility) setRejectedGate(candidate *routing.Candidate, auth *Auth) {
+func (e authSelectionEligibility) setRejectedGate(candidate *routing.Candidate, auth *Auth, model string) {
 	candidate.Gate = routing.GatePolicy
 	withoutReserve := e
 	withoutReserve.quotaReserve = nil
-	if e.quotaReserve == nil || !withoutReserve.allows(auth) {
+	if e.quotaReserve == nil || !withoutReserve.allows(auth, model) {
 		return
 	}
 	if until, held := e.quotaReserve.quotaReserveHeldUntil(auth, e.clientKeyID, e.requestModel); held {
@@ -293,7 +293,7 @@ func captureRevalidatedUniverse(ctx context.Context, m *Manager, model string) {
 		return
 	}
 	for _, candidate := range c.trace.Candidates {
-		captureRevalidatedGate(ctx, candidate.ID, m.auths[candidate.ID], model, m, func(*Auth) bool { return true })
+		captureRevalidatedGate(ctx, candidate.ID, m.auths[candidate.ID], model, m, func(*Auth, string) bool { return true })
 	}
 }
 

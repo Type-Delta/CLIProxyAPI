@@ -658,6 +658,8 @@ func NormalizeOAuthProvider(provider string) (string, error) {
 		return "meta", nil
 	case "kiro", "amazon-q", "amazonq", "aws-q", "q-developer":
 		return "kiro", nil
+	case "google-ultra", "google_ultra", "google-ai-ultra":
+		return "google-ultra", nil
 	default:
 		return "", errUnsupportedOAuthFlow
 	}

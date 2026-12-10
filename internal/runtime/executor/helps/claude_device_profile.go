@@ -88,6 +88,17 @@ type ClaudeDeviceProfile struct {
 	fallback       bool
 }
 
+// Version returns the semantic version string (e.g. "2.1.321") from the profile's User-Agent.
+func (p ClaudeDeviceProfile) Version() string {
+	if p.hasVersion {
+		return strconv.Itoa(p.version.major) + "." + strconv.Itoa(p.version.minor) + "." + strconv.Itoa(p.version.patch)
+	}
+	if version, ok := parseClaudeCLIVersion(p.UserAgent); ok {
+		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
+	}
+	return ""
+}
+
 type claudeDeviceProfileCacheEntry struct {
 	profile ClaudeDeviceProfile
 }
@@ -305,14 +316,33 @@ func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (Claude
 	if !ok || !isNativeClaudeEntrypoint(parsed.entrypoint, cfg) {
 		return ClaudeDeviceProfile{}, false
 	}
-	packageVersion := headerValue(headers, "X-Stainless-Package-Version")
-	runtimeVersion := headerValue(headers, "X-Stainless-Runtime-Version")
+	packageVersion := strings.TrimSpace(HeaderValueCaseInsensitive(headers, "X-Stainless-Package-Version"))
+	runtimeVersion := strings.TrimSpace(HeaderValueCaseInsensitive(headers, "X-Stainless-Runtime-Version"))
 	// A partial observation cannot establish a coherent software tuple.
 	if !claudePackageVersionPattern.MatchString(packageVersion) || !claudeRuntimeVersionPattern.MatchString(runtimeVersion) {
 		return ClaudeDeviceProfile{}, false
 	}
 	baseline := defaultClaudeDeviceProfile(cfg)
-	return ClaudeDeviceProfile{UserAgent: parsed.profileUserAgent, PackageVersion: packageVersion, RuntimeVersion: runtimeVersion, OS: baseline.OS, Arch: baseline.Arch, version: parsed.version, hasVersion: true}, true
+	profile := ClaudeDeviceProfile{
+		UserAgent:      parsed.profileUserAgent,
+		PackageVersion: packageVersion,
+		RuntimeVersion: runtimeVersion,
+		OS:             baseline.OS,
+		Arch:           baseline.Arch,
+		version:        parsed.version,
+		hasVersion:     true,
+	}
+	return profile, true
+}
+
+func firstNonEmptyHeader(headers http.Header, name, fallback string) string {
+	if headers == nil {
+		return fallback
+	}
+	if value := strings.TrimSpace(HeaderValueCaseInsensitive(headers, name)); value != "" {
+		return value
+	}
+	return fallback
 }
 
 func claudeDeviceProfileScopeKey(auth *cliproxyauth.Auth, apiKey string) string {
@@ -592,12 +622,19 @@ func (value claudeDeviceProfileKVValue) ToProfile() ClaudeDeviceProfile {
 
 // ApplyClaudeDeviceProfileHeaders emits the resolved software tuple. Body billing
 // cannot select software versions; the confirmed caller supplies request fields only.
-func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfile, body []byte, callerUserAgent string) {
+func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfile, _ []byte, callerUserAgent string) {
 	if r == nil {
 		return
 	}
-	profile.UserAgent = ClaudeDeviceProfileUserAgent(profile, callerUserAgent)
-
+	userAgent := ClaudeDeviceProfileUserAgent(profile, callerUserAgent)
+	stable, validStable := parseClaudeCodeUserAgent(profile.UserAgent)
+	current, validCurrent := parseClaudeCodeUserAgent(callerUserAgent)
+	// Upstream fallback profiles retain the caller's native entrypoint. Once a
+	// tuple is learned, its entrypoint is part of the stable credential identity
+	// and cannot be replaced by a later request (DL025).
+	if profile.fallback && validStable && validCurrent && current.entrypoint != "" && current.entrypoint != stable.entrypoint {
+		userAgent = ClaudeUserAgentWithEntrypoint(userAgent, current.entrypoint)
+	}
 	for _, headerName := range []string{
 		"User-Agent",
 		"X-Stainless-Package-Version",
@@ -607,7 +644,7 @@ func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfil
 	} {
 		r.Header.Del(headerName)
 	}
-	r.Header.Set("User-Agent", profile.UserAgent)
+	r.Header.Set("User-Agent", userAgent)
 	r.Header.Set("X-Stainless-Package-Version", profile.PackageVersion)
 	r.Header.Set("X-Stainless-Runtime-Version", profile.RuntimeVersion)
 	r.Header.Set("X-Stainless-Os", profile.OS)

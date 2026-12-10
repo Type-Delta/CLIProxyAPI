@@ -2,6 +2,7 @@ package auth
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -113,5 +114,61 @@ func TestSessionCacheKVKeepsPermanentBindings(t *testing.T) {
 	t.Cleanup(again.Stop)
 	if authID, ok := again.Get("absolute::antigravity::header:s1::model"); !ok || authID != "account-a" {
 		t.Fatalf("second restore = %q, %v", authID, ok)
+	}
+}
+
+func TestSessionCacheKVPreservesFullBindingState(t *testing.T) {
+	t.Cleanup(func() {
+		if errShutdown := kvstore.ShutdownLocal(); errShutdown != nil {
+			t.Error(errShutdown)
+		}
+	})
+	if errConfigure := kvstore.ConfigureLocal(true, filepath.Join(t.TempDir(), "kv.db")); errConfigure != nil {
+		t.Fatal(errConfigure)
+	}
+	const prefix = "routing:session-affinity:dl075-full-state:"
+	first := newSessionCacheWithPrefix(time.Hour, 8, true, false, prefix)
+	t.Cleanup(first.Stop)
+
+	const (
+		canonicalKey = "codex::header:canonical::model"
+		aliasKey     = "codex::header:alias::model"
+		affinityKey  = "codex::header:affinity-only::model"
+		fallbackKey  = "codex::session:fallback::model"
+	)
+	boundAt := time.Now().Add(-time.Minute).Truncate(time.Millisecond)
+	binding := sessionBinding{
+		callerScope:          "caller-a",
+		sessionID:            "header:canonical",
+		aliasSessionIDs:      []string{"header:alias", "header:affinity-only"},
+		affinityOnlyAliases:  map[string]struct{}{"header:affinity-only": {}},
+		aliasKeySessionIDs:   map[string]string{aliasKey: "header:alias", affinityKey: "header:affinity-only"},
+		primaryKeySessionIDs: map[string]string{canonicalKey: "header:canonical", fallbackKey: "session:fallback"},
+		provider:             "codex",
+		boundAt:              boundAt,
+		requestID:            "original-request",
+	}
+	first.setAliasesWithState("account-a", binding, true, canonicalKey, aliasKey, affinityKey, fallbackKey)
+
+	restored := newSessionCacheWithPrefix(time.Hour, 8, true, false, prefix)
+	t.Cleanup(restored.Stop)
+	canonical, aliases, authID, crossAccount, ok := restored.GetWithBinding(canonicalKey)
+	if !ok || authID != "account-a" || canonical != "header:canonical" || !crossAccount || !reflect.DeepEqual(aliases, binding.aliasSessionIDs) {
+		t.Fatalf("restored lookup = canonical %q aliases %v auth %q cross-account %v ok %v", canonical, aliases, authID, crossAccount, ok)
+	}
+	restored.mu.RLock()
+	got := restored.entries[canonicalKey]
+	restored.mu.RUnlock()
+	if got.binding.callerScope != binding.callerScope || got.binding.sessionID != binding.sessionID || got.binding.provider != binding.provider || got.binding.sequence == 0 || !got.binding.boundAt.Equal(boundAt) || got.binding.requestID != binding.requestID || !got.crossAccount {
+		t.Fatalf("restored binding provenance = %+v cross-account %v", got.binding, got.crossAccount)
+	}
+	if !reflect.DeepEqual(got.binding.affinityOnlyAliases, binding.affinityOnlyAliases) || !reflect.DeepEqual(got.binding.aliasKeySessionIDs, binding.aliasKeySessionIDs) || !reflect.DeepEqual(got.binding.primaryKeySessionIDs, binding.primaryKeySessionIDs) {
+		t.Fatalf("restored binding maps = affinity-only %v alias-key %v primary-key %v", got.binding.affinityOnlyAliases, got.binding.aliasKeySessionIDs, got.binding.primaryKeySessionIDs)
+	}
+	if !isBindingAffinityOnlyAlias(&got.binding, "header:affinity-only") || !sessionBindingOwnsIdentity(&got.binding, "header:alias") {
+		t.Fatalf("restored alias ownership = %+v", got.binding)
+	}
+	if authID, gotBoundAt, requestID, found := restored.LookupBinding(canonicalKey); !found || authID != "account-a" || !gotBoundAt.Equal(binding.boundAt) || requestID != binding.requestID {
+		t.Fatalf("restored provenance lookup = %q %v %q %v", authID, gotBoundAt, requestID, found)
 	}
 }

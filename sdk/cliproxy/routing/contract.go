@@ -288,7 +288,7 @@ type DryRunRequest struct {
 // ValidateSourceFormat rejects unknown simulated protocols instead of silently using text routing.
 func (r DryRunRequest) ValidateSourceFormat() error {
 	switch strings.ToLower(strings.TrimSpace(r.SourceFormat)) {
-	case "", "openai", "openai-response", "claude", "gemini", "codex", "antigravity", "interactions", "openai-image":
+	case "", "openai", "openai-response", "claude", "gemini", "codex", "antigravity", "interactions", "openai-image", "openai-decisions":
 		return nil
 	default:
 		return fmt.Errorf("unknown source_format %q", r.SourceFormat)

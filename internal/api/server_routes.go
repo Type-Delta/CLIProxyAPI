@@ -78,6 +78,7 @@ func (s *Server) setupRoutes() {
 			c.Set(handlers.ModelDetailIDContextKey, strings.TrimPrefix(c.Param("model"), "/"))
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
+		v1.POST("/decisions", openaiHandlers.Decisions)
 		v1.POST("/chat/completions", openaiHandlers.ChatCompletions)
 		v1.POST("/completions", openaiHandlers.Completions)
 		v1.POST("/images/generations", openaiHandlers.ImagesGenerations)
@@ -231,6 +232,31 @@ func (s *Server) setupRoutes() {
 			if cfg := s.getConfig(); cfg != nil {
 				_, _ = managementHandlers.WriteOAuthCallbackFileForPendingSession(cfg.AuthDir, "antigravity", state, code, errStr)
 			}
+		}
+		c.Header("Content-Type", "text/html; charset=utf-8")
+		c.String(http.StatusOK, oauthCallbackSuccessHTML)
+	})
+
+	s.engine.GET("/google-ultra/callback", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		code := strings.TrimSpace(c.Query("code"))
+		state := strings.TrimSpace(c.Query("state"))
+		errStr := strings.TrimSpace(c.Query("error"))
+		if errStr == "" {
+			errStr = strings.TrimSpace(c.Query("error_description"))
+		}
+		if code == "" && errStr == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "code or error is required"})
+			return
+		}
+		cfg := s.getConfig()
+		authDir := ""
+		if cfg != nil {
+			authDir = cfg.AuthDir
+		}
+		if _, errWrite := managementHandlers.WriteOAuthCallbackFileForPendingSession(authDir, "google-ultra", state, code, errStr); errWrite != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or expired OAuth callback"})
+			return
 		}
 		c.Header("Content-Type", "text/html; charset=utf-8")
 		c.String(http.StatusOK, oauthCallbackSuccessHTML)
@@ -762,8 +788,12 @@ func (s *Server) handleHomeCodexClientModels(c *gin.Context, clientVersion strin
 
 	cfg := s.getConfig()
 	models := make([]map[string]any, 0, len(entries))
+	decisions := make(map[string]bool)
 	for _, entry := range entries {
 		models = append(models, formatHomeCodexModelWithSettings(entry, cfg))
+		if entry.supportsDecisions {
+			decisions[entry.id] = true
+		}
 	}
 
 	var webSearchCapabilityForModel codexmodels.WebSearchCapabilityForModelFunc
@@ -786,6 +816,9 @@ func (s *Server) handleHomeCodexClientModels(c *gin.Context, clientVersion strin
 		// upstream.claude.tool-search off keeps the catalog that predates
 		// tool_search, which never consulted Home routes for search support.
 		payload = codexmodels.BuildResponseForClientWithToolCapabilities(models, nil, webSearchCapabilityForModel, applyPatchCapabilityForModel, nil, optimizeMultiAgentV2, clientVersion)
+	}
+	if len(decisions) != 0 && home.Current().SupportsDecisions() {
+		s.handlers.ApplyDecisionsModelCapabilities(c, payload, decisions)
 	}
 	body, errMarshal := codexmodels.MarshalCompact(payload)
 	if errMarshal != nil {
@@ -1085,6 +1118,7 @@ type homeModelRoute struct {
 
 type homeModelEntry struct {
 	id                        string
+	supportsDecisions         bool
 	modelName                 string
 	metadataModelID           string
 	created                   int64
@@ -1409,6 +1443,7 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 			if id == "" {
 				continue
 			}
+			supportsDecisions, _ := model["supports_decisions"].(bool)
 			metadataModelID := ""
 			if trimmedName != "" && trimmedName != id {
 				metadataModelID = trimmedName
@@ -1458,6 +1493,7 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 			}
 
 			if index, ok := indexByID[id]; ok {
+				out[index].supportsDecisions = out[index].supportsDecisions || supportsDecisions
 				out[index].providers = appendUniqueHomeProvider(out[index].providers, provider)
 				out[index].nativeCapabilityRoutes = append(out[index].nativeCapabilityRoutes, route)
 				out[index].routes = append(out[index].routes, modelRoute)
@@ -1506,6 +1542,7 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 			indexByID[id] = len(out)
 			out = append(out, homeModelEntry{
 				id:                        id,
+				supportsDecisions:         supportsDecisions,
 				modelName:                 rawName,
 				metadataModelID:           metadataModelID,
 				created:                   created,

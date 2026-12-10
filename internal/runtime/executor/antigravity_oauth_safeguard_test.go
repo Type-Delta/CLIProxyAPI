@@ -19,6 +19,65 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestQAAntigravitySafeguardAllowsNativeContinuation(t *testing.T) {
+	const ua = "antigravity/cli/1.5.15 (aidev_client; os_type=windows; arch=amd64; cl=1027820220; auth_method=consumer)"
+	cfg := &config.Config{}
+	cfg.Antigravity.OAuthSafeguard = true
+	exec := NewAntigravityExecutor(cfg)
+	exec.referenceLoader = func() (*antigravitycapture.Profile, error) {
+		return &antigravitycapture.Profile{Version: "1.5.15", UserAgent: ua, ContentType: "application/json", EnvelopeUserAgent: "antigravity"}, nil
+	}
+	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{
+		"access_token": "fixture-token", "project_id": "fixture-project", "expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}}
+	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"done\"}]},\"finishReason\":\"STOP\"}]}}\n\n"))}, nil
+	}))
+	req := cliproxyexecutor.Request{Model: "gemini-test", Payload: []byte(`{"model":"gemini-test","project":"fixture-project","userAgent":"antigravity","requestType":"agent","requestId":"agent-2","request":{"sessionId":"continuation-session","continuationToken":"fixture-continuation"}}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, Stream: true,
+		Headers: http.Header{"User-Agent": {ua}, "Content-Type": {"application/json"}}}
+	result, err := exec.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+	}
+}
+
+func TestQAAntigravityExplicitNativeResponsePreservesUsage(t *testing.T) {
+	const initial = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"part"}]}}],"usageMetadata":{"promptTokenCount":4}}}`
+	const final = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2}}}`
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{
+		"access_token": "fixture-token", "project_id": "fixture-project", "expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}}
+	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + initial + "\n\ndata: " + final + "\n\n"))}, nil
+	}))
+	req := cliproxyexecutor.Request{Model: "gemini-test", Payload: []byte(`{"model":"gemini-test","request":{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)}
+	for _, format := range []sdktranslator.Format{sdktranslator.FormatAntigravity} {
+		result, err := exec.ExecuteStream(ctx, auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: format, Stream: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var first string
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+			if first == "" && len(chunk.Payload) > 0 {
+				first = string(chunk.Payload)
+			}
+		}
+		if !strings.Contains(first, `"usageMetadata"`) {
+			t.Errorf("ResponseFormat=%q: first native frame lost usageMetadata: %s", format, first)
+		}
+	}
+}
+
 func TestAntigravityOAuthSafeguardGeminiStreamUsesCapturedEnvelope(t *testing.T) {
 	const ua = "antigravity/cli/1.5.15 (aidev_client; os_type=windows; arch=amd64; cl=1027820220; auth_method=consumer)"
 	const body = `{"contents":[{"role":"user","parts":[{"text":"Describe the image"},{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]}],"tools":[{"functionDeclarations":[{"name":"write_file","parameters":{"type":"object","properties":{"content":{"type":"string"}}}}]}]}`

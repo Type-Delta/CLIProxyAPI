@@ -80,6 +80,9 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 		primaryID, fallbackID = extractExplicitSessionIDs(headers, nil, metadata)
 	}
 	sourceFormat := sdktranslator.FromString(strings.ToLower(strings.TrimSpace(req.SourceFormat)))
+	if strings.EqualFold(sourceFormat.String(), "openai-image") {
+		metadata[cliproxyexecutor.RequireImageGenerationMetadataKey] = true
+	}
 	opts := cliproxyexecutor.Options{Headers: headers, Metadata: metadata, SourceFormat: sourceFormat}
 	ctx = WithCodexClientRequest(ctx, isOpenAIImageExecutionOptions(opts) || IsCodexClientRequest(ctx, opts.Headers))
 	ctx, _ = routing.WithTraceHolder(ctx)
@@ -106,7 +109,7 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 				trace.Candidates[capture.indexes[a.ID]].Gate = routing.GatePolicy
 			}
 		}
-		if affinityEnabled && (affinity.rebindOnQuotaOnly || affinity.rebindOnNever) && !a.Disabled && eligibility.allows(a) &&
+		if affinityEnabled && (affinity.rebindOnQuotaOnly || affinity.rebindNeverForModel(model)) && !a.Disabled && eligibility.allows(a, model) &&
 			(strings.TrimSpace(model) == "" || m.authSupportsRouteModel(registry.GetGlobalRegistry(), a, model)) {
 			if _, ok := m.executorLocked(executorKeyFromAuth(a)); ok {
 				affinityCandidates = append(affinityCandidates, a.Clone())
@@ -118,6 +121,7 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 	if len(providers) == 1 {
 		provider = providers[0]
 	}
+	agProviders, _ := antigravityAffinityProviders(provider, eligible)
 	rules := req.Rules
 	if rules == nil {
 		rules = m.compiledRoutingRules()
@@ -179,12 +183,13 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 	if affinityEnabled {
 		selector = affinity.fallback
 		preserveCtx := selectorContextForAvailableAuths(ctx, affinity, model)
-		transientIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, affinity, affinityCandidates, model, time.Now(), opts.Headers)
+		transientIDs := m.transientlyUnavailableSessionAffinityAuthIDs(ctx, affinity, affinityCandidates, model, opts, time.Now())
 		preserveCtx = withSessionAffinityTransientAuthIDs(preserveCtx, transientIDs)
 		if primaryID != "" && absoluteKey == "" && !affinity.absoluteOnly {
 			trace.Affinity.State = routing.AffinityNew
 			primaryID = cliproxysession.BoundSessionIdentity(primaryID)
 			fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
+			callerScope := sessionMetadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey)
 			identities := []string{primaryID}
 			if fallbackID != "" && fallbackID != primaryID {
 				identities = append(identities, fallbackID)
@@ -195,17 +200,15 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 				if identity != primaryID && isSubagent && !affinity.subagentAffinity {
 					continue
 				}
-				key := provider + "::" + identity + "::" + canonicalModelKey(selectionArgForSelector(affinity, model))
-				affinity.cache.mu.RLock()
-				entry, found := affinity.cache.entries[key]
-				affinity.cache.mu.RUnlock()
-				if !found || !time.Now().Before(entry.expiresAt) {
+				key := sessionAffinityCacheKey(provider, identity, canonicalModelKey(selectionArgForSelector(affinity, model)), callerScope)
+				_, _, entryAuthID, _, entryCrossAccount, found := affinity.explicitAffinityBinding(identity, key, callerScope, agProviders, false, affinity.hasPerModelRebindNever())
+				if !found {
 					continue
 				}
 				captureAffinityBinding(ctx, affinity.cache, key)
-				captureAffinity(ctx, routing.AffinityBroken, entry.authID)
+				captureAffinity(ctx, routing.AffinityBroken, entryAuthID)
 				for _, a := range eligible {
-					if a.ID == entry.authID {
+					if a.ID == entryAuthID {
 						captureAffinity(ctx, routing.AffinityKept, a.ID)
 						captureAffinityRules(ctx, eligible)
 						keptPick = capture.indexes[a.ID]
@@ -214,13 +217,16 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 				if keptPick >= 0 {
 					break
 				}
-				if affinity.rebindOnNever && (identity == primaryID || (!isSubagent && !isFork)) {
-					refusedBinding = affinity.unavailableBoundAuthError(preserveCtx, affinityCandidates, model, entry.authID, time.Now())
+				if affinity.rebindNeverForModel(model) && (identity == primaryID || (!isSubagent && !isFork)) {
+					refusedBinding = affinity.unavailableBoundAuthError(preserveCtx, affinityCandidates, model, opts, entryAuthID, time.Now())
 					break
 				}
-				if (identity == primaryID || (!isSubagent && !isFork)) && affinity.shouldPreserveBindingWhenUnavailable(preserveCtx, affinityCandidates, model, entry.authID, time.Now()) {
-					heldBinding = entry.authID
+				if (identity == primaryID || (!isSubagent && !isFork)) && affinity.shouldPreserveBindingWhenUnavailable(preserveCtx, affinityCandidates, model, opts, entryAuthID, time.Now()) {
+					heldBinding = entryAuthID
 					break
+				}
+				if entryCrossAccount {
+					metadata[cliproxyexecutor.CrossAccountFailoverMetadataKey] = true
 				}
 				// Real selection reselects immediately when the primary binding is blocked.
 				if identity == primaryID {
@@ -352,7 +358,7 @@ func (m *Manager) dryRunSelectionError(ctx context.Context, trace *routing.Trace
 	}
 	for _, candidate := range trace.Candidates {
 		a := m.auths[candidate.ID]
-		if a == nil || a.Disabled || !eligibility.allows(a) {
+		if a == nil || a.Disabled || !eligibility.allows(a, model) {
 			continue
 		}
 		if _, ok := m.executorLocked(executorKeyFromAuth(a)); !ok {
@@ -432,7 +438,7 @@ func (m *Manager) dryRunStrategy(ctx context.Context, c *routingCapture, selecto
 			cp := cloneSmoothState(v)
 			local.mixedWeightedStates[k] = &cp
 		}
-		predicate := scheduledAuthPredicate(authSelectionEligibility{}, nil, "", local.strategy == schedulerStrategyWeightedRoundRobin)
+		predicate := scheduledAuthPredicate(authSelectionEligibility{}, model, nil, "", local.strategy == schedulerStrategyWeightedRoundRobin)
 		return local.scheduledStrategySimulation(c, shards, preferWS, authPriority(tier[0]), predicate, local.strategy, normalized, model)
 	}
 	last := ""
