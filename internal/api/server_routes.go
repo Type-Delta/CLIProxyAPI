@@ -1147,9 +1147,9 @@ func formatHomeClaudeModels(entries []homeModelEntry) []map[string]any {
 }
 
 func formatHomeClaudeModel(entry homeModelEntry) map[string]any {
-	displayName := entry.displayName
+	displayName := strings.TrimSpace(entry.displayName)
 	if displayName == "" {
-		displayName = entry.id
+		displayName = registry.GenerateModelDisplayName(entry.id)
 	}
 	maxInput := entry.contextLength
 	if maxInput <= 0 {
@@ -1271,9 +1271,9 @@ func formatHomeGeminiModel(entry homeModelEntry) map[string]any {
 	if !strings.HasPrefix(name, "models/") {
 		name = "models/" + name
 	}
-	displayName := entry.displayName
+	displayName := strings.TrimSpace(entry.displayName)
 	if displayName == "" {
-		displayName = entry.id
+		displayName = registry.GenerateModelDisplayName(entry.id)
 	}
 	model := map[string]any{
 		"name":                       name,

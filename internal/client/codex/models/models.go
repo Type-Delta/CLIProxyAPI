@@ -136,6 +136,9 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
+			if stringModelValue(entry, "display_name") == "" {
+				entry["display_name"] = registry.GenerateModelDisplayName(id)
+			}
 			applyCodexClientDescription(entry, model)
 			applyCodexClientBaseInstructions(entry, model)
 			applyCodexClientMaxContextLengthOverride(entry, model)
@@ -299,7 +302,7 @@ func applyCodexClientDevinDisplayName(entry map[string]any, id string, model map
 	}
 	displayName := stringModelValue(entry, "display_name")
 	if displayName == "" {
-		displayName = id
+		displayName = registry.GenerateModelDisplayName(id)
 	}
 	trimmed := strings.TrimSpace(displayName)
 	if strings.HasSuffix(trimmed, " (Devin)") {
@@ -708,7 +711,7 @@ func applyCodexClientModelMetadata(entry map[string]any, id string, model map[st
 	}
 
 	if displayName == "" {
-		displayName = id
+		displayName = registry.GenerateModelDisplayName(id)
 	}
 	if description == "" {
 		description = id

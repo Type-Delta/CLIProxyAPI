@@ -3891,3 +3891,13 @@ if the required variant cannot be selected.
 Analytics records the canonical client setting as
 `requested_reasoning_effort` alongside the existing effective attempt
 `reasoning_effort`. The new field is optional on historical rows.
+
+### DL086 — Generated display names for models without catalog labels
+
+Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
+
+**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
+
+**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
+
+**Last updated:** 2026-12-10

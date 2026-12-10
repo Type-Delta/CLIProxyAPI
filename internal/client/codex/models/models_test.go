@@ -151,7 +151,8 @@ func TestCodexClientModelsResponse_DisplayName(t *testing.T) {
 		{"copilot fable", "claude-fable-5.2", "Claude Fable 5.2 (Copilot)", "Claude Fable 5.2 (Copilot)"},
 		{"copilot mai", "mai-code-2", "MAI Code 2 (Copilot)", "MAI Code 2 (Copilot)"},
 		{"catalog fallback", "mai-code-2", "", "MAI Code 2"},
-		{"id fallback", "unknown-display-name-test", "", "unknown-display-name-test"},
+		{"generated fallback", "deepseek-v4.1-flash-eco", "", "DeepSeek V4.1 Flash Eco"},
+		{"generated unknown fallback", "unknown-display-name-test", "", "Unknown Display Name Test"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := BuildResponseForClient([]map[string]any{{"id": tc.id, "display_name": tc.displayName}}, nil, false, "pi")
