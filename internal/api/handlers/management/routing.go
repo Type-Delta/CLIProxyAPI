@@ -102,7 +102,8 @@ type routingDryRunInput struct {
 	SourceFormat        string            `json:"source_format"`
 	DownstreamWebsocket bool              `json:"downstream_websocket"`
 	Model               string            `json:"model"`
-	APIKey              string            `json:"api_key_label"`
+	APIKey              string            `json:"api_key"`
+	LegacyAPIKeyLabel   json.RawMessage   `json:"api_key_label"`
 	ClientType          string            `json:"client_type"`
 	Headers             map[string]string `json:"headers"`
 	SessionID           string            `json:"session_id"`
@@ -125,6 +126,10 @@ func (h *Handler) PostRoutingDryRun(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
+	if input.LegacyAPIKeyLabel != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key_label was renamed to api_key", "path": "api_key"})
+		return
+	}
 
 	if strings.TrimSpace(input.Model) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "model is required", "path": "model"})
@@ -138,11 +143,11 @@ func (h *Handler) PostRoutingDryRun(c *gin.Context) {
 	cfg := h.routingConfigSnapshot()
 	keyID, found, ambiguous := routingAPIKeyID(cfg, input.APIKey)
 	if ambiguous {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key_label is ambiguous", "path": "api_key_label"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key matches more than one configured key", "path": "api_key"})
 		return
 	}
 	if !found {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown api_key_label", "path": "api_key_label"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown api_key; expected a configured label, key ID, or key secret", "path": "api_key"})
 		return
 	}
 
@@ -232,18 +237,21 @@ func (h *Handler) routingConfigSnapshot() *config.Config {
 	return h.cfg.CloneForRuntime()
 }
 
-func routingAPIKeyID(cfg *config.Config, label string) (id string, found, ambiguous bool) {
-	if label == "" {
+// routingAPIKeyID resolves a configured label, full key ID, or raw key to its stable identity.
+func routingAPIKeyID(cfg *config.Config, apiKey string) (id string, found, ambiguous bool) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
 		return "", true, false
 	}
 	if cfg == nil {
 		return "", false, false
 	}
+	apiKeyID := config.APIKeyID(apiKey)
 	for _, entry := range cfg.APIKeys {
-		if !strings.EqualFold(entry.Label, label) {
+		candidate := config.APIKeyID(entry.Key)
+		if !strings.EqualFold(entry.Label, apiKey) && !strings.EqualFold(candidate, apiKey) && candidate != apiKeyID {
 			continue
 		}
-		candidate := config.APIKeyID(entry.Key)
 		if found && candidate != id {
 			return "", true, true
 		}
