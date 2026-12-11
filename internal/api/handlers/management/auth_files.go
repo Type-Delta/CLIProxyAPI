@@ -733,6 +733,16 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		entry["quota_reserve_bypass_keys"] = keys
 	}
 	if h.authManager != nil {
+		if load, ok := h.authManager.LoadLimitStatus(auth.ID); quota.v8 && ok {
+			entry["load_in_flight"] = load.InFlight
+			entry["load_in_flight_self"] = load.InFlightSelf
+			if load.Explicit {
+				entry["load_limit"] = gin.H{"max_concurrent": load.MemberLimit}
+			}
+			entry["load_limit_effective"] = load.EffectiveLimit
+			entry["load_limit_source"] = load.Source
+			entry["load_pool"] = load.Pool
+		}
 		if state, held := h.authManager.QuotaReserveState(auth.ID); held {
 			entry["quota_reserve_state"] = state
 			if quota.v8 {
@@ -776,6 +786,21 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	}
 	if projectID := authProjectID(auth); projectID != "" {
 		entry["project_id"] = projectID
+	}
+	// OpenDesign's quota probe needs the workspace ID, and the panel shows the plan
+	// tier. Both are identifiers; the control and runtime keys stay server-side.
+	if strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
+		for _, key := range []string{"workspace_id", "workspace_name", "tier"} {
+			value := strings.TrimSpace(authAttribute(auth, key))
+			if value == "" && auth.Metadata != nil {
+				if raw, ok := auth.Metadata[key].(string); ok {
+					value = strings.TrimSpace(raw)
+				}
+			}
+			if value != "" {
+				entry[key] = value
+			}
+		}
 	}
 	// Kiro's usage endpoint accepts an optional profile ARN. It is safe to
 	// expose this identifier, while access and refresh tokens remain server-side.

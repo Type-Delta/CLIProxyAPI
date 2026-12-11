@@ -208,8 +208,8 @@ func validateFetchedCatalog(rules []aggregate.PricingRule, digest string) error 
 	}
 	for index := range rules {
 		rule := rules[index]
-		if !rule.Catalog || rule.Source != ModelsDevSource || rule.Provider == "" {
-			return fmt.Errorf("invalid models.dev rule %q", rule.ID)
+		if !rule.Catalog || (rule.Source != ModelsDevSource && rule.Source != "opendesign-public") || rule.Provider == "" {
+			return fmt.Errorf("invalid pricing catalog rule %q", rule.ID)
 		}
 	}
 	return validatePricingRules(rules)
@@ -416,6 +416,35 @@ func (f modelsDevFetcher) Fetch(ctx context.Context) (PricingCatalog, error) {
 		return PricingCatalog{}, err
 	}
 	rules := make([]aggregate.PricingRule, 0)
+	// OpenDesign publishes prices outside models.dev. Fetch it only when a
+	// binding or provider credential requests this catalog; failures are soft.
+	includeOpenDesign := false
+	for _, binding := range append(append([]CatalogBinding(nil), f.bindings...), func() []CatalogBinding {
+		if f.store != nil {
+			f.store.mu.RLock()
+			defer f.store.mu.RUnlock()
+			return f.store.config.CatalogBindings
+		}
+		return nil
+	}()...) {
+		if strings.EqualFold(strings.TrimSpace(binding.Provider), "opendesign") {
+			includeOpenDesign = true
+			break
+		}
+	}
+	if includeOpenDesign {
+		if request, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, "https://amr-api.open-design.ai/api/v1/public/model-prices", nil); reqErr == nil {
+			if response, fetchErr := f.client.Do(request); fetchErr == nil {
+				raw, readErr := io.ReadAll(io.LimitReader(response.Body, maxModelsDevBodyBytes))
+				_ = response.Body.Close()
+				if readErr == nil && response.StatusCode >= 200 && response.StatusCode < 300 {
+					if extra, parseErr := openDesignPricingRules(raw); parseErr == nil {
+						rules = append(rules, extra...)
+					}
+				}
+			}
+		}
+	}
 	providersList := make([]CatalogProvider, 0, len(providers))
 	for providerID, provider := range providers {
 		name := strings.TrimSpace(provider.Name)
@@ -836,4 +865,73 @@ func cacheMultiplier(raw json.RawMessage, input model.NanoUSD, inputOK bool) str
 	}
 	ratio := new(big.Rat).SetFrac(big.NewInt(int64(cache)), big.NewInt(int64(input)))
 	return strings.TrimRight(strings.TrimRight(ratio.FloatString(18), "0"), ".")
+}
+
+// openDesignPricingRules converts OpenDesign's public 1m-token price list into
+// the CPAUK catalog representation. A public price list is optional: a failure
+// to fetch it must not make the models.dev catalog unavailable.
+func openDesignPricingRules(body []byte) ([]aggregate.PricingRule, error) {
+	var payload struct {
+		Data []struct {
+			Model   string `json:"model"`
+			Pricing struct {
+				Input      json.RawMessage `json:"input"`
+				Output     json.RawMessage `json:"output"`
+				CacheRead  json.RawMessage `json:"cacheRead"`
+				CacheWrite json.RawMessage `json:"cacheWrite"`
+			} `json:"pricing"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("decode OpenDesign prices: %w", err)
+	}
+	rules := make([]aggregate.PricingRule, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		if strings.TrimSpace(item.Model) == "" {
+			continue
+		}
+		input, okInput, err := openDesignPrice(item.Pricing.Input)
+		if err != nil {
+			return nil, err
+		}
+		output, okOutput, err := openDesignPrice(item.Pricing.Output)
+		if err != nil {
+			return nil, err
+		}
+		if !okInput || !okOutput {
+			continue
+		}
+		rule := aggregate.PricingRule{Provider: "opendesign", ID: "public.opendesign:" + item.Model, Model: item.Model, InputPerMillion: &input, OutputPerMillion: &output, Source: "opendesign-public", Catalog: true}
+		if cacheRead, ok, err := openDesignPrice(item.Pricing.CacheRead); err != nil {
+			return nil, err
+		} else if ok && input > 0 {
+			rule.CacheReadMultiplier = fmt.Sprintf("%.12f", float64(cacheRead)/float64(input))
+		}
+		if cacheWrite, ok, err := openDesignPrice(item.Pricing.CacheWrite); err != nil {
+			return nil, err
+		} else if ok && input > 0 {
+			rule.CacheCreationMultiplier = fmt.Sprintf("%.12f", float64(cacheWrite)/float64(input))
+		}
+		rules = append(rules, rule)
+	}
+	return rules, nil
+}
+func openDesignPrice(raw json.RawMessage) (model.NanoUSD, bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, false, nil
+	}
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0, false, err
+	}
+	rat, ok := new(big.Rat).SetString(string(number))
+	if !ok || rat.Sign() < 0 {
+		return 0, false, fmt.Errorf("invalid OpenDesign price %q", string(raw))
+	}
+	rat.Mul(rat, big.NewRat(1_000_000_000, 1))
+	value := new(big.Int).Quo(rat.Num(), rat.Denom())
+	if !value.IsInt64() {
+		return 0, false, fmt.Errorf("OpenDesign price out of range")
+	}
+	return model.NanoUSD(value.Int64()), true, nil
 }

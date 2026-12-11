@@ -499,6 +499,17 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 			if errReserve := setAuthFileQuotaReserveField(targetAuth.Metadata, fieldPath, value); errReserve != nil {
 				return &authFileFieldPatchError{message: errReserve.Error()}
 			}
+		} else if fieldPath == coreauth.AttributeLoadLimit {
+			if errLimit := coreauth.ValidateLoadLimit(value); errLimit != nil {
+				return &authFileFieldPatchError{message: errLimit.Error()}
+			}
+			if value == nil {
+				delete(targetAuth.Metadata, coreauth.AttributeLoadLimit)
+			} else {
+				targetAuth.Metadata[coreauth.AttributeLoadLimit] = value
+			}
+		} else if root := rootAuthFileField(fieldPath); root == coreauth.AttributeLoadLimit {
+			return &authFileFieldPatchError{message: coreauth.AttributeLoadLimit + " does not support nested fields"}
 		} else if root := rootAuthFileField(fieldPath); root == coreauth.AttributeQuotaReserve || root == coreauth.AttributeQuotaReserveBypassKeys {
 			return &authFileFieldPatchError{message: root + " does not support nested fields"}
 		} else if rootAuthFileField(fieldPath) == manualResetArmedKey {
@@ -830,6 +841,12 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 	_, bypassTouched := touchedRoots[coreauth.AttributeQuotaReserveBypassKeys]
 	if capsTouched || bypassTouched {
 		coreauth.ApplyQuotaReserveMetadata(auth)
+	}
+	if _, touched := touchedRoots[coreauth.AttributeLoadLimit]; touched {
+		coreauth.ApplyLoadLimitMetadata(auth)
+	}
+	if _, touched := touchedRoots[coreauth.AttributeLoadPool]; touched {
+		coreauth.ApplyLoadLimitMetadata(auth)
 	}
 	if _, ok := touchedRoots["label"]; ok {
 		syncAuthFileLabelAttribute(auth)

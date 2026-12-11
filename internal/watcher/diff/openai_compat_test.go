@@ -43,6 +43,13 @@ func TestDiffOpenAICompatibility(t *testing.T) {
 	expectContains(t, changes, "provider updated: provider-a (api-keys 1 -> 2, models 1 -> 2, headers updated)")
 }
 
+func TestDiffOpenAICompatibilityLoadLimit(t *testing.T) {
+	one, two := 1, 2
+	old := []config.OpenAICompatibility{{Name: "provider", QuotaReserveConfig: config.QuotaReserveConfig{LoadLimit: config.LoadLimitConfig{MaxConcurrent: &one}}}}
+	updated := []config.OpenAICompatibility{{Name: "provider", QuotaReserveConfig: config.QuotaReserveConfig{LoadLimit: config.LoadLimitConfig{MaxConcurrent: &two}}}}
+	expectContains(t, DiffOpenAICompatibility(old, updated), "provider updated: provider (load-limit updated)")
+}
+
 func TestDiffOpenAICompatibilityPromptCacheKey(t *testing.T) {
 	oldList := []config.OpenAICompatibility{{Name: "provider-a", SupportPromptCacheKey: false}}
 	newList := []config.OpenAICompatibility{{Name: "provider-a", SupportPromptCacheKey: true}}

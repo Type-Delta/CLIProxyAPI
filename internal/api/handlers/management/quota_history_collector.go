@@ -100,6 +100,8 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 		endpoint, name = zaiUsageQuotaURL, "Z.ai"
 	case "kiro":
 		endpoint, name = kiroUsageLimitsURL(auth), "Kiro"
+	case "opendesign":
+		endpoint, name = opendesignQuotaURL(auth), "OpenDesign"
 	default:
 		return nil, fmt.Errorf("unsupported quota provider")
 	}
@@ -208,6 +210,17 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 				if trial.Exists() {
 					add("trial", trial)
 				}
+			}
+		case "opendesign":
+			windows, parseErr := opendesignQuotaBarsToWindows(body)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			for _, window := range windows {
+				if window.Percent == nil {
+					continue
+				}
+				appendWindow(window.Label, 100-*window.Percent, window.ResetsAt, nil, nil)
 			}
 		default:
 			if provider == "zai" {

@@ -151,6 +151,19 @@ func parseGSRProviderPlan(provider, raw string) (GSRAllowanceTier, bool) {
 		case "max", "ultra":
 			return GSRAllowanceMax, true
 		}
+	case "opendesign":
+		switch normalized {
+		case "go":
+			return GSRAllowanceStandard, true
+		case "plus":
+			return GSRAllowancePro, true
+		case "pro":
+			return GSRAllowancePremium, true
+		case "max":
+			return GSRAllowanceMax, true
+		case "free", "unknown":
+			return GSRAllowanceUnknown, true
+		}
 	case "kiro":
 		normalized = strings.TrimSpace(strings.TrimPrefix(normalized, "kiro"))
 		switch normalized {

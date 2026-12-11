@@ -149,7 +149,7 @@ ascending.
 | `POST /v8/management/routing/model-definitions/refresh` | Refresh model catalogs immediately | No body; returns catalog status, sources and `changed_providers`; invalid sources return 400, refresh failures return 502 |
 | `POST /v8/management/models/refresh` | Refresh model catalogs immediately | Alias of `/routing/model-definitions/refresh` |
 | `GET /v8/management/routing/credentials` | List secret-free routable credentials | Returns `credentials` with `cooldowns`, `observed_at`, `client_types`; covers config API keys and OAuth; IDs are Auth.ID, not analytics HMAC IDs |
-| `POST /v8/management/routing/dry-run` | Simulate routing without changing runtime state | JSON required nonblank `model`, otherwise 400 with `path:"model"`; optional `api_key_label`, `client_type`, `headers`, `session_id`, `source_format` (`"openai-image"` simulates the native Images API; invalid values return 400 with `path:"source_format"`), draft `rules`; returns `result`, `trace`, `warnings` |
+| `POST /v8/management/routing/dry-run` | Simulate routing without changing runtime state | JSON required nonblank `model`, otherwise 400 with `path:"model"`; optional `api_key` (configured label, full key ID, or raw key secret), `client_type`, `headers`, `session_id`, `source_format` (`"openai-image"` simulates the native Images API; invalid values return 400 with `path:"source_format"`), draft `rules`; returns `result`, `trace`, `warnings` |
 
 ## Observability
 
@@ -190,6 +190,8 @@ Both live-request endpoints include `session` when known, the first eight hex ch
 | `DELETE /v8/management/oauth/session` | Cancel pending OAuth session | Query `state` |
 | `GET /v8/management/oauth/callback` | Submit OAuth callback without management key | Query `state`, `code` or `error`, optional `provider` |
 | `POST /v8/management/oauth/callback` | Submit OAuth callback without management key | JSON `state`, `code` or `error`, optional `provider`; alternatively `redirect_url` |
+
+Credential rows include `load_limit` when explicitly configured, `load_pool` (empty for an independent credential), `load_in_flight` for the pool, `load_in_flight_self` for the credential, `load_limit_effective` for the current pool limit (0 means unlimited), and `load_limit_source` (`explicit`, `default`, or `unlimited`).
 
 ## Plugins
 
@@ -252,7 +254,7 @@ curl -sS -X POST "$CPA_BASE/v8/management/routing/dry-run" \
   --data '{"model":"MODEL_FROM_REQUEST","session_id":"codex:SESSION_ID_FROM_REQUEST","client_type":"codex"}'
 ```
 
-Use the exact canonical session ID, including its source prefix and any `:agent:` suffix; resolve a bare user ID with the [SQL session recipe](sql.md#session-xb12345-intermittently-received-403). Optional `api_key_label` must match a configured client-key label. Add actual request `headers` to reproduce header rules. Draft `rules` replace saved rules for this simulation only. Read `result` for the projected inference status, body, credential, error class, and retry delay. Use `trace.candidates`, rules, affinity, pick and decider to explain that result. See [model availability](model-availability.md#read-the-result) for the response fields. Routing gates and eligible session bindings take precedence. An applied custom rule supplies the strategy pool across priority tiers with equal configured weights.
+Use the exact canonical session ID, including its source prefix and any `:agent:` suffix; resolve a bare user ID with the [SQL session recipe](sql.md#session-xb12345-intermittently-received-403). Set `api_key` whenever the client key, its full key ID, or its label is available. It accepts any of the three and prevents false unavailable results from key-bound routing rules or quota-reserve bypass. Add actual request `headers` to reproduce header rules. Draft `rules` replace saved rules for this simulation only. Read `result` for the projected inference status, body, credential, error class, and retry delay. Use `trace.candidates`, rules, affinity, pick and decider to explain that result. See [model availability](model-availability.md#read-the-result) for the response fields. Routing gates and eligible session bindings take precedence. An applied custom rule supplies the strategy pool across priority tiers with equal configured weights.
 
 ### Why was request X routed to credential Y?
 
@@ -295,3 +297,5 @@ Use the user's intended time zone. Read `proxy_requests` for analytics client-re
 ## Muse Code client routes
 
 Authenticated `GET /muse-code/models` and `GET /muse-code/config` are discovery reads and do not consume per-key request quota. `POST /muse-code/search` and `POST /muse-code/browser_open` consume request admission, use the client key identity for credential reserve checks, and do not synthesize token usage. Relay actions are unavailable in Home mode.
+
+OpenDesign OAuth credentials use provider key `opendesign`. Their control-plane preflight quota endpoint is workspace-scoped and exposes `opendesign-five-hour` and `opendesign-weekly` remaining-credit bars.

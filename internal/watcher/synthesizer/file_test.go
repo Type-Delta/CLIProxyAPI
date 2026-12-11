@@ -1280,3 +1280,34 @@ func TestFileSynthesizerRecordsIncompleteFiles(t *testing.T) {
 		}
 	})
 }
+
+// OpenDesign is a native provider. compat_name or provider_key would make model
+// registration treat it as an openai-compatibility entry and register no models.
+func TestFileSynthesizer_OpenDesignIsNotOpenAICompatibility(t *testing.T) {
+	tempDir := t.TempDir()
+	data, _ := json.Marshal(map[string]any{
+		"type": "opendesign", "runtime_key": "sk-amr-x", "control_key": "vela_ctrl_x",
+		"workspace_id": "ws-1", "tier": "go",
+	})
+	if err := os.WriteFile(filepath.Join(tempDir, "opendesign-a.json"), data, 0o600); err != nil {
+		t.Fatalf("write auth file: %v", err)
+	}
+	auths, err := NewFileSynthesizer().Synthesize(&SynthesisContext{
+		Config:      &config.Config{},
+		AuthDir:     tempDir,
+		Now:         time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC),
+		IDGenerator: NewStableIDGenerator(),
+	})
+	if err != nil || len(auths) != 1 {
+		t.Fatalf("Synthesize() = %d auths, err %v", len(auths), err)
+	}
+	attrs := auths[0].Attributes
+	for _, key := range []string{"compat_name", "provider_key", "usage_probe"} {
+		if value, ok := attrs[key]; ok {
+			t.Fatalf("attribute %s = %q, want unset", key, value)
+		}
+	}
+	if attrs["api_key"] != "sk-amr-x" || attrs["base_url"] != "https://amr-link.open-design.ai/v1" {
+		t.Fatalf("runtime attributes = api_key %q base_url %q", attrs["api_key"], attrs["base_url"])
+	}
+}

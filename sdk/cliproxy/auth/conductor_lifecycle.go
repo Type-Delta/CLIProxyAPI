@@ -322,6 +322,7 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	m.notifyLoadLimitChange()
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -954,6 +955,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
 	m.auths[auth.ID] = authClone
+	m.notifyLoadLimitChange()
 	m.notifyAuthChangeLocked(auth.ID)
 	// Snapshot before unlocking: MarkResult mutates the published auth in place.
 	var schedulerSnapshot *Auth
@@ -1167,6 +1169,7 @@ func (m *Manager) RemoveIf(ctx context.Context, id string, predicate func(*Auth)
 	provider := strings.TrimSpace(existing.Provider)
 	removedEpoch := existing.RegistrationEpoch
 	delete(m.auths, id)
+	m.notifyLoadLimitChange()
 	m.cooldownUnregistered = slices.DeleteFunc(m.cooldownUnregistered, func(record CooldownStateRecord) bool {
 		return strings.TrimSpace(record.AuthID) == id
 	})
@@ -1354,6 +1357,8 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		m.auths[auth.ID] = auth.Clone()
 	}
+	// Wake load-limit waiters once, including when the reload removed every credential.
+	m.notifyLoadLimitChange()
 
 	type removalTombstone struct {
 		id    string

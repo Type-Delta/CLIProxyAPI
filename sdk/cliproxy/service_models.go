@@ -166,6 +166,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		if err != nil {
 			log.WithError(err).WithField("auth_id", a.ID).Warn("kiro: model discovery failed; using only previously discovered models")
 		}
+	case "opendesign":
+		var err error
+		models, err = s.opendesignModelsForAuth(ctx, cfg, a)
+		if err != nil {
+			log.WithError(err).WithField("auth_id", a.ID).Warn("opendesign: model discovery failed; using static seed")
+			models = opendesignStaticModels()
+		}
 	case "codex":
 		if authKind == "apikey" {
 			if entry := resolveConfigCodexKeyForConfig(cfg, a); entry != nil {
@@ -829,7 +836,7 @@ func applyModelNamespace(model *ModelInfo, provider, nativeID, routeID string) {
 func setCopilotModelDisplayName(model *ModelInfo, nativeID string) {
 	displayName := strings.TrimSpace(model.DisplayName)
 	if displayName == "" {
-		displayName = nativeID
+		displayName = registry.GenerateModelDisplayName(nativeID)
 	}
 	const suffix = " (Copilot)"
 	model.DisplayName = strings.TrimSuffix(displayName, suffix) + suffix
@@ -999,7 +1006,7 @@ type modelCompatEntry interface {
 	GetIsCompat() bool
 }
 
-func buildConfiguredModelInfo(model modelEntry, ownedBy, modelType string, created int64, fallbackDisplayName string, userDefined bool) *ModelInfo {
+func buildConfiguredModelInfo(model modelEntry, ownedBy, modelType string, created int64, userDefined bool) *ModelInfo {
 	name := strings.TrimSpace(model.GetName())
 	alias := strings.TrimSpace(model.GetAlias())
 	if alias == "" {
@@ -1010,10 +1017,7 @@ func buildConfiguredModelInfo(model modelEntry, ownedBy, modelType string, creat
 	}
 	displayName := strings.TrimSpace(model.GetDisplayName())
 	if displayName == "" {
-		displayName = fallbackDisplayName
-	}
-	if displayName == "" {
-		displayName = alias
+		displayName = registry.GenerateModelDisplayName(alias)
 	}
 	metadataModelID := name
 	if metadataModelID == "" {
@@ -1053,7 +1057,7 @@ func buildOpenAICompatibilityConfigModels(compat *config.OpenAICompatibility) []
 		if model.Image {
 			modelType = registry.OpenAIImageModelType
 		}
-		info := buildConfiguredModelInfo(model, compat.Name, modelType, now, strings.TrimSpace(model.Alias), false)
+		info := buildConfiguredModelInfo(model, compat.Name, modelType, now, false)
 		if info == nil {
 			continue
 		}
@@ -1108,7 +1112,7 @@ func buildConfigModels[T modelEntry](models []T, ownedBy, modelType, metadataCha
 	for i := range models {
 		model := models[i]
 		name := strings.TrimSpace(model.GetName())
-		info := buildConfiguredModelInfo(model, ownedBy, modelType, now, name, true)
+		info := buildConfiguredModelInfo(model, ownedBy, modelType, now, true)
 		if info == nil {
 			continue
 		}
@@ -1254,7 +1258,7 @@ func appendVertexServiceAccountModels(cfg *config.Config, a *coreauth.Auth, base
 			Created:         now,
 			OwnedBy:         ownedBy,
 			Type:            "vertex",
-			DisplayName:     name,
+			DisplayName:     registry.GenerateModelDisplayName(name),
 			UserDefined:     true,
 			Thinking:        &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}},
 		}

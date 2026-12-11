@@ -69,12 +69,14 @@ func TestRoutingDryRunResultMatchesInference(t *testing.T) {
 	manager.ApplyQuotaReserveBars(stored, []auth.QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: now.Add(time.Hour)}})
 
 	for _, test := range []struct {
-		name, model, key, label, errorClass string
-		status                              int
+		name, model, key, apiKey, errorClass string
+		status                               int
 	}{
-		{name: "reserve releases before quota", model: dryRunTestModel, key: "test-key", label: "regular", status: 429, errorClass: "model_cooldown"},
-		{name: "reserve bypass", model: dryRunTestModel, key: "bypass-key", label: "bypass", status: 200},
-		{name: "unknown model", model: "unknown-dry-run-result-model", key: "test-key", label: "regular", status: 400, errorClass: "model_not_found"},
+		{name: "reserve releases before quota", model: dryRunTestModel, key: "test-key", apiKey: "regular", status: 429, errorClass: "model_cooldown"},
+		{name: "reserve bypass by label", model: dryRunTestModel, key: "bypass-key", apiKey: "bypass", status: 200},
+		{name: "reserve bypass by key ID", model: dryRunTestModel, key: "bypass-key", apiKey: config.APIKeyID("bypass-key"), status: 200},
+		{name: "reserve bypass by key secret", model: dryRunTestModel, key: "bypass-key", apiKey: "bypass-key", status: 200},
+		{name: "unknown model", model: "unknown-dry-run-result-model", key: "test-key", apiKey: "regular", status: 400, errorClass: "model_not_found"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := func(path, token, body string) *httptest.ResponseRecorder {
@@ -87,7 +89,7 @@ func TestRoutingDryRunResultMatchesInference(t *testing.T) {
 			}
 			before := len(exec.calls)
 			dry := request("/v8/management/routing/dry-run", "test-management-key",
-				`{"model":"`+test.model+`","api_key_label":"`+test.label+`"}`)
+				`{"model":"`+test.model+`","api_key":"`+test.apiKey+`"}`)
 			var payload struct {
 				Result handlers.RoutingDryRunResult `json:"result"`
 			}
@@ -139,5 +141,61 @@ func TestRoutingDryRunResultMatchesInference(t *testing.T) {
 				t.Fatalf("dry run and live error differ: dry %s, live %s", dry.Body, live.Body)
 			}
 		})
+	}
+}
+
+func TestRoutingDryRunWithoutAPIKeyMissesReserveBypass(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+	cfg := &config.Config{SDKConfig: config.SDKConfig{
+		APIKeys: []config.APIKeyEntry{{Key: "reserve-secret", Label: "reserve"}},
+	}}
+	server := newTestServerWithConfig(t, cfg)
+	manager := server.handlers.AuthManager
+	manager.RegisterExecutor(&dryRunTestExecutor{})
+	manager.SetRetryConfig(0, 0, 0)
+
+	const authID = "reserve-only"
+	credential := &auth.Auth{
+		ID: authID, Provider: "claude", Label: "Reserve fixture", Status: auth.StatusActive,
+		Attributes: map[string]string{
+			auth.AttributeQuotaReserve:           `{"weekly":30}`,
+			auth.AttributeQuotaReserveBypassKeys: `["` + config.APIKeyID("reserve-secret") + `"]`,
+		},
+	}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(authID, credential.Provider, []*registry.ModelInfo{{ID: dryRunTestModel}})
+	t.Cleanup(func() { reg.UnregisterClient(authID) })
+	if _, err := manager.Register(t.Context(), credential); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := manager.GetByID(authID)
+	manager.ApplyQuotaReserveBars(stored, []auth.QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: time.Now().Add(time.Hour)}})
+
+	dryRun := func(body string) *handlers.RoutingDryRunResult {
+		req := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-management-key")
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		server.engine.ServeHTTP(response, req)
+		if response.Code != http.StatusOK {
+			t.Fatalf("dry run HTTP %d: %s", response.Code, response.Body)
+		}
+		var payload struct {
+			Result handlers.RoutingDryRunResult `json:"result"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return &payload.Result
+	}
+
+	withoutKey := dryRun(`{"model":"` + dryRunTestModel + `"}`)
+	withSecret := dryRun(`{"model":"` + dryRunTestModel + `","api_key":"reserve-secret"}`)
+	if withoutKey.Status == nil || *withoutKey.Status == http.StatusOK || withoutKey.Success == nil || *withoutKey.Success || withoutKey.ErrorClass == nil {
+		t.Fatalf("dry run without key should miss reserve bypass: %+v", withoutKey)
+	}
+	if withSecret.Status == nil || *withSecret.Status != http.StatusOK || withSecret.Success == nil || !*withSecret.Success ||
+		withSecret.Credential == nil || withSecret.Credential.ID != authID {
+		t.Fatalf("dry run with secret should bypass reserve: %+v", withSecret)
 	}
 }

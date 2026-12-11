@@ -55,8 +55,8 @@ func TestBuildOpenAICompatibilityConfigModels_InputModalities(t *testing.T) {
 	if imageModel == nil {
 		t.Fatal("expected image model")
 	}
-	if imageModel.DisplayName != "compat-image" {
-		t.Fatalf("image DisplayName = %q, want compat-image", imageModel.DisplayName)
+	if imageModel.DisplayName != "Compat Image" {
+		t.Fatalf("image DisplayName = %q, want Compat Image", imageModel.DisplayName)
 	}
 	if imageModel.Type != registry.OpenAIImageModelType {
 		t.Fatalf("image model type = %q, want %q", imageModel.Type, registry.OpenAIImageModelType)

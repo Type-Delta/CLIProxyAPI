@@ -69,7 +69,7 @@ func (h *GeminiAPIHandler) GeminiModels(c *gin.Context) {
 				normalizedModel["name"] = "models/" + name
 			}
 			if displayName, _ := normalizedModel["displayName"].(string); displayName == "" {
-				normalizedModel["displayName"] = name
+				normalizedModel["displayName"] = registry.GenerateModelDisplayName(strings.TrimPrefix(name, "models/"))
 			}
 			if description, _ := normalizedModel["description"].(string); description == "" {
 				normalizedModel["description"] = name

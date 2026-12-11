@@ -799,15 +799,15 @@ func TestAPICallQuotaRefreshResponseCooldownIsThreeMinutes(t *testing.T) {
 	now := time.Unix(1000, 0)
 	h := quotaHandler(proxy)
 	h.quotaCache = newAPICallQuotaCache(func() time.Time { return now })
-	target := "https://api.anthropic.com/api/oauth/usage"
-	quotaCall(t, h, proxy, "credential-a-claude", http.MethodGet, target, "same", "")
+	target := codexUsageQuotaURL
+	quotaCall(t, h, proxy, "credential-a-codex", http.MethodGet, target, "same", "")
 	now = now.Add(3*time.Minute - time.Second)
-	quotaCall(t, h, proxy, "credential-a-claude", http.MethodGet, target, "same", "")
+	quotaCall(t, h, proxy, "credential-a-codex", http.MethodGet, target, "same", "")
 	if got := proxy.count.Load(); got != 1 {
 		t.Fatalf("provider call count at 2m59s = %d, want one cached result", got)
 	}
 	now = now.Add(time.Second)
-	quotaCall(t, h, proxy, "credential-a-claude", http.MethodGet, target, "same", "")
+	quotaCall(t, h, proxy, "credential-a-codex", http.MethodGet, target, "same", "")
 	if got := proxy.count.Load(); got != 2 {
 		t.Fatalf("provider call count at exactly three minutes = %d, want two", got)
 	}
@@ -1145,5 +1145,35 @@ func TestCoreResetPreservesQuotaReadBackoff(t *testing.T) {
 	}
 	if got := proxy.count.Load(); got != 1 {
 		t.Fatalf("provider calls = %d, want 1", got)
+	}
+}
+
+// Claude quota reads (usage, profile, reset grants) are cached for ten minutes,
+// longer than other providers, to keep the panel from tripping Anthropic's
+// rate limit on its OAuth endpoints.
+func TestAPICallClaudeQuotaCacheLastsTenMinutes(t *testing.T) {
+	proxy := newQuotaProxy(t)
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{ID: "claude-cache-ttl", Index: "claude-cache-ttl", Provider: "claude", Status: coreauth.StatusActive}
+	if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+		t.Fatalf("register auth: %v", errRegister)
+	}
+	now := time.Now()
+	h := &Handler{
+		cfg:         &config.Config{SDKConfig: sdkconfig.SDKConfig{ProxyURL: ""}},
+		authManager: manager,
+		quotaCache:  newAPICallQuotaCache(func() time.Time { return now }),
+	}
+	proxy.setResponse(http.StatusOK, nil, `{"five_hour":{"utilization":10}}`)
+	quotaCall(t, h, proxy, auth.Index, http.MethodGet, claudeUsageQuotaURL, "same", "")
+	now = now.Add(10*time.Minute - time.Second)
+	quotaCall(t, h, proxy, auth.Index, http.MethodGet, claudeUsageQuotaURL, "same", "")
+	if got := proxy.count.Load(); got != 1 {
+		t.Fatalf("provider calls within ten minutes = %d, want 1", got)
+	}
+	now = now.Add(2 * time.Second)
+	quotaCall(t, h, proxy, auth.Index, http.MethodGet, claudeUsageQuotaURL, "same", "")
+	if got := proxy.count.Load(); got != 2 {
+		t.Fatalf("provider calls after ten minutes = %d, want 2", got)
 	}
 }

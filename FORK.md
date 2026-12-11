@@ -470,7 +470,8 @@ The watcher parser carries labels through its expanded return contract; structur
 CPA protects the known CPAMC quota and account-information requests forwarded
 through `POST /v0/management/api-call`. Concurrent identical requests for a
 credential share one upstream call, and completed results are reused for three
-minutes across management clients. This protection runs before OAuth token
+minutes across management clients, or ten minutes for Claude quota, profile and
+reset-grant reads, which share Anthropic's tight OAuth rate limit. This protection runs before OAuth token
 resolution so repeated refreshes also share credential acquisition work.
 
 An upstream HTTP 429 blocks further quota requests for the same credential and
@@ -479,7 +480,7 @@ supported; missing, invalid, zero, or elapsed values use a three-minute backoff.
 The backoff covers sibling quota endpoints and provider fallback hosts, including 429s
 received during token refresh or before an interrupted response body. Other
 credentials remain independent. A 429 uses its retry deadline instead of the ordinary
-three-minute result lifetime.
+result lifetime.
 
 Cached provider Date headers advance by cache residence time so CPAMC retains
 the provider clock offset used by quota countdowns.
@@ -523,7 +524,11 @@ The Codex refresh regression exercises `force_refresh` against a local provider
 response and confirms the cached three-minute result is bypassed without removing
 active 429 backoff.
 
-**Last updated:** 2026-11-18
+On 2026-12-10, `TestAPICallClaudeQuotaCacheLastsTenMinutes` failed with the
+three-minute lifetime and passes with ten minutes; the three-minute regression now
+uses a Codex credential.
+
+**Last updated:** 2026-12-10
 
 Local timing follow-up validation: the full Go suite and required server build pass, including
 real HTTP executor and reused-WebSocket regressions. Independent QA generated an OpenAI-compatible
@@ -1035,7 +1040,7 @@ serves the panel and authenticated APIs with a matching packaged panel digest.
 
 ### DL023 — Retry rounds cover transport and status-less failures
 
-Both the request retry gate and recorded credential cooldown gate accept status-less failures, including `http2: response body closed` and unclassified disconnects. Additional rounds obey the configured `request-retry`, `max-retry-credentials`, and `max-retry-interval` limits, alongside retries for HTTP statuses 403/408/429/500/502/503/504. Caller cancellation, request-scoped and invalid-request faults, permanent certificate/TLS verification errors, and standard TLS or uTLS record-header failures remain excluded at both gates.
+Both the request retry gate and recorded credential cooldown gate accept status-less failures, including `http2: response body closed` and unclassified disconnects. Additional rounds obey the configured `request-retry`, `max-retry-credentials`, and `max-retry-interval` limits, alongside retries for HTTP statuses 403/408/429/500/502/503/504 and Cloudflare origin failures 520-526. Cloudflare cuts an origin that has not answered within about 125 seconds with a 524; OpenDesign eco models hit this while their requests wait in the upstream queue, and production showed every such 524 reaching the client after a single attempt even with `request-retry` set. A 524 cools that credential's model for 10 seconds by default instead of the 60-second transient cooldown, because the origin was slow rather than broken; the next round waits for it within `max-retry-interval` or moves to another credential. A non-zero `transient-error-cooldown-seconds` still overrides it. Caller cancellation, request-scoped and invalid-request faults, permanent certificate/TLS verification errors, and standard TLS or uTLS record-header failures remain excluded at both gates.
 
 Typed transport errors, including `*url.Error`, `net.Error`, and the EOF family, are classified as connection-lifecycle failures so a network blip does not cool the credential. Classification uses `errors.Is`/`errors.As`; message matching applies only to legacy results without typed error information. The untyped `http2: response body closed` message also skips credential and model cooldown.
 
@@ -1043,11 +1048,11 @@ Transport and status-less failures keep their retry-round eligibility beside cre
 
 Upstream’s typed transient transport failures participate in these rounds. Explicit request stops, credential termination, cancellation, and TLS verification or record-header failures exit the round classifier.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_selection.go`. `sdk/cliproxy/auth/conductor_selection.go` (`isRequestRetryRoundError`, `credentialRetryRoundStateEligible`), `sdk/cliproxy/auth/conductor_cooldown.go`, and `sdk/cliproxy/auth/conductor_transport_retry_test.go`, including `TestTLSRecordHeaderErrorsDoNotRetry` and `TestManagerOversizedUTLSRecordDoesNotRetry`.
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_selection.go`. `sdk/cliproxy/auth/conductor_selection.go` (`isRequestRetryRoundError`, `credentialRetryRoundStateEligible`), `sdk/cliproxy/auth/conductor_cooldown.go`, and `sdk/cliproxy/auth/conductor_transport_retry_test.go`, including `TestTLSRecordHeaderErrorsDoNotRetry` and `TestManagerOversizedUTLSRecordDoesNotRetry`. `sdk/cliproxy/auth/conductor_cloudflare_timeout_retry_test.go` covers 520-526 round eligibility, the waited round after a 524 cooldown, and stream and non-stream 524 recovery before the client sees an error.
 
-**Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_selection.go` retains transport/status-less retry eligibility and permanent TLS/cancellation exclusions beside continuity. Existing retry-round, no-cooldown transport and real malformed-uTLS-handshake regressions pass.
+**Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_selection.go` retains transport/status-less retry eligibility and permanent TLS/cancellation exclusions beside continuity. Existing retry-round, no-cooldown transport and real malformed-uTLS-handshake regressions pass. On 2026-12-10, the three Cloudflare timeout tests failed before the status change (single attempt, 524 returned) and pass after it; `go test ./sdk/cliproxy/auth/` passes on HEAD plus the change. The 10-second 524 cooldown test failed first with a 60-second wait and passes after the change.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-10
 
 
 ### DL024 — Plaintext collaboration metadata for optimized Codex calls
@@ -1328,7 +1333,7 @@ grants that clear `seven_day` can shorten the effective recovery deadline to
 their earliest future expiry. For example, a credit expiring in two days gives
 an account with a six-day weekly reset the same recovery weight as a two-day
 weekly reset. The provider's reported weekly reset remains unchanged.
-Manual reset observations refresh on demand every three minutes even when a
+Manual reset observations refresh on demand when their cached read expires (three minutes, ten for Claude) even when a
 weekly reset is already cached, and survive ordinary response-header snapshots
 and cooldown transitions. Spent, expired, paused, ineligible, or not-yet-started
 credits do not contribute an expiry. Failed optional reads preserve the last
@@ -2527,6 +2532,8 @@ release. The trace still explains the decision. A scheduler that CPA cannot
 evaluate locally returns an unknown result. The public model availability guide
 documents the result fields.
 
+Dry runs accept optional `api_key`, which resolves either a configured client-key label, a full SHA-256 key ID, or the raw client-key secret to the same key identity before applying API-key rules, quota-reserve bypass, and routing eligibility. This replaces the label-only input and lets an agent use the key material or identity it already has. Omitting the field when that identity is available can falsely report the request unavailable because key-bound rules and reserve exceptions are missing. Unknown or multiply matched values return HTTP 400 with `path: "api_key"`.
+
 Dry runs accept optional `source_format`. `openai-image` follows the live
 image-generation eligibility rules, including credential and global
 `disable-image-generation` policy, instead of inferring the track from the model
@@ -2553,7 +2560,7 @@ Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zer
 `sdk/cliproxy/auth/{routing_selection.go,routing_trace.go,routing_dry_run.go,conductor_selection.go,selector.go,quota_reserve.go}`,
 `sdk/api/handlers`, `sdk/cliproxy/usage`, `internal/runtime/executor/helps/usage_helpers.go`,
 `internal/cpauk/{collector,model,chstore}`,
-`internal/api/handlers/management/{routing.go,analytics*.go}`,
+`internal/api/handlers/management/{routing.go,routing_test.go,analytics*.go}`, `internal/api/server_routing_dry_run_test.go`, `internal/agentdocs/model-availability.md`,
 `sdk/cliproxy/auth/routing_merge_qa_test.go`, and `config.example.yaml`.
 
 **Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_continuity.go` applies request eligibility, reserves/bypass, pins/exclusions, affinity and ready-pool rule fall-through to continuity. Live/dry-run rules, trace persistence/sanitization and mixed-provider parity tests remain; auth/routing/management plus focused races pass.
@@ -3647,6 +3654,45 @@ executor and Gemini handler suites pass.
 
 **Last updated:** 2026-12-04
 
+### DL086 — OpenDesign Go OAuth provider
+
+Added the `opendesign` OAuth credential provider: custom device authorization and workspace/tier resolution, separate control/runtime key handling, OpenAI-compatible inference, live model discovery, preflight quota bars and recovery probes, GSR tier mapping, quota history, and v8 management login support. OpenDesign public pricing remains an external catalog integration point for CPAUK; inferred out-of-credit codes are documented by the implementation as status-based (429/402 and 403 codes containing `insufficient` or `exhausted`), while observed `tier_model_not_entitled` and `tier_request_kind_not_entitled` remain per-model unsupported errors.
+
+OpenDesign is a native provider, not an openai-compatibility entry. Its auths carry the runtime key as `api_key` and the runtime `base_url` for the OpenAI-compatible executor, but never `compat_name`, `provider_key` or `usage_probe`. The first two would make model registration look up openai-compatibility config and register no models, and `usage_probe` would list the file credential as runtime-only. The provider name alone selects OpenDesign quota recovery. The v8 credential list exposes `workspace_id`, `workspace_name` and `tier`, never either key. Management API calls substitute `$TOKEN$` with the control key, except calls to the runtime host, which get the runtime key. Preflight credits are parsed as non-negative decimals.
+
+OpenDesign eco models can wait in the upstream queue past Cloudflare's 125-second origin timeout and return 524; DL023 makes those failures eligible for credential retry rounds. Workspace concurrency is enforced by DL087.
+
+**Implementation evidence:** `internal/auth/opendesign/`, `sdk/auth/opendesign.go`, `internal/cmd/opendesign_login.go`, `internal/api/handlers/management/{auth_files_opendesign_oauth.go,opendesign_quota.go,api_tools_quota_cache.go,quota_reserve_probe.go}`, `sdk/cliproxy/opendesign_models.go`, `sdk/cliproxy/auth/{gsr_tier.go,quota_recovery_provider.go,conductor_cooldown.go}`, `internal/watcher/synthesizer/file.go`, `internal/auth/opendesign/opendesign_test.go`, `internal/api/handlers/management/opendesign_token_test.go`, and `TestFileSynthesizer_OpenDesignIsNotOpenAICompatibility`.
+
+**Recorded validation:** On 2026-12-10, focused OpenDesign tests and `go test ./sdk/cliproxy/auth/` passed; the server build passed. A live local CPA with a device-issued credential registered 19 models, served non-stream and stream chat completions, read Go-tier preflight quota through the control key, rendered the quota and auth-file pages with live data, and returned an activation URL for a new device login.
+
+**Last updated:** 2026-12-10
+
+### DL087 — Credential load limits and shared pools
+
+Credentials can set `load_limit.max_concurrent` in auth files or
+`load-limit.max-concurrent` in API-key configuration. Non-positive values
+disable that credential's cap. The routing gate accounts for in-flight
+attempts and reports `load_limit` in traces. A trace is captured before any wait, so the credential a request finally gets after waiting is not reported as load-limited. Saturated requests wait for a
+release notification. Each retry round has one wait budget equal to the maximum retry interval, carried in the request context, so a request that loses a slot race after selection reselects without restarting the wait. A reload wakes waiters once, including when it removes every credential. Streams release the slot when the upstream stream ends, errors or the request is cancelled; chunks the consumer has not read yet are queued, so a stalled consumer cannot hold the slot.
+
+Credentials with the same load pool share a counter. The pool limit is the
+smallest positive effective limit among enabled members, while each member's
+own limit also applies. OpenDesign credentials use their workspace ID as the
+pool key and default to 10, 20, 30, or 50 for Go, Plus, Pro, or Max plans.
+In Home mode CPA can use only the dispatched credential and pool members known
+locally to determine the limit. The v8 credential list exposes the counters,
+effective limit and source.
+
+**Implementation evidence:** `sdk/cliproxy/auth/load_limit.go`,
+`sdk/cliproxy/auth/conductor_execution.go`, `sdk/cliproxy/auth/conductor_selection.go`,
+`internal/watcher/synthesizer/config.go`, and
+`internal/api/handlers/management/auth_files.go`.
+
+**Recorded validation:** On 2026-12-10, `go test -race ./sdk/cliproxy/auth -run '^TestLoadLimit'` passed on branch `feat/credential-load-limit`; `sdk/cliproxy/auth/load_limit_test.go` covers failover at the limit, notified waits, cancellation, timeout 429, single release across success, error, stream and disconnect paths, workspace pools, hot reload and dry-run non-acquisition. Later tests cover release when upstream ends while the consumer has stopped reading, a fixed per-round wait budget, and waking waiters on an empty reload; each failed before its fix. Live against OpenDesign Go, 12 concurrent requests held in-flight at 10 with the two extras waiting and succeeding, an explicit limit of 3 applied without restart, and mid-stream client disconnects returned the count to 0. `TestLoadLimitWaitedPickIsNotGated` failed before the trace fix (picked candidate gated `load_limit`) and passes after it. Against a local CPA with ClickHouse and a 25-second fake upstream, two limit-1 credentials and three requests: the dry run showed each busy credential gated `load_limit`, the second request's event showed the first credential blocked, and the third request waited 21 seconds and its event showed only the other credential blocked.
+
+**Last updated:** 2026-12-10
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.
@@ -3963,3 +4009,13 @@ if the required variant cannot be selected.
 Analytics records the canonical client setting as
 `requested_reasoning_effort` alongside the existing effective attempt
 `reasoning_effort`. The new field is optional on historical rows.
+
+### DL086 — Generated display names for models without catalog labels
+
+Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
+
+**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
+
+**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
+
+**Last updated:** 2026-12-10

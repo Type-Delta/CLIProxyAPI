@@ -20,17 +20,23 @@ import (
 var routingClientTypes = []string{"claude", "codex", "opencode", "pi", "agy", "gemini", "generic"}
 
 type routingCredential struct {
-	ID        string                  `json:"id"`
-	Label     string                  `json:"label"`
-	Name      string                  `json:"name,omitempty"`
-	Provider  string                  `json:"provider"`
-	Kind      string                  `json:"kind"`
-	Priority  int                     `json:"priority"`
-	Weight    int64                   `json:"weight"`
-	Disabled  bool                    `json:"disabled"`
-	Status    string                  `json:"status,omitempty"`
-	Prefix    string                  `json:"prefix"`
-	Cooldowns []coreauth.CooldownView `json:"cooldowns"`
+	ID                 string                  `json:"id"`
+	Label              string                  `json:"label"`
+	Name               string                  `json:"name,omitempty"`
+	Provider           string                  `json:"provider"`
+	Kind               string                  `json:"kind"`
+	Priority           int                     `json:"priority"`
+	Weight             int64                   `json:"weight"`
+	Disabled           bool                    `json:"disabled"`
+	Status             string                  `json:"status,omitempty"`
+	Prefix             string                  `json:"prefix"`
+	Cooldowns          []coreauth.CooldownView `json:"cooldowns"`
+	LoadLimit          map[string]int          `json:"load_limit,omitempty"`
+	LoadPool           string                  `json:"load_pool"`
+	LoadInFlight       int                     `json:"load_in_flight"`
+	LoadInFlightSelf   int                     `json:"load_in_flight_self"`
+	LoadLimitEffective int                     `json:"load_limit_effective"`
+	LoadLimitSource    string                  `json:"load_limit_source"`
 }
 
 type routingCredentialsResponse struct {
@@ -70,18 +76,29 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 		if !homeMode {
 			cooldowns = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 		}
+		load, _ := h.authManager.LoadLimitStatus(auth.ID)
+		var explicitLimit map[string]int
+		if load.Explicit {
+			explicitLimit = map[string]int{"max_concurrent": load.MemberLimit}
+		}
 		credentials = append(credentials, routingCredential{
-			ID:        auth.ID,
-			Label:     routingCredentialLabel(auth),
-			Name:      name,
-			Provider:  auth.Provider,
-			Kind:      kind,
-			Priority:  routingCredentialPriority(auth),
-			Weight:    weight,
-			Disabled:  auth.Disabled || auth.Status == coreauth.StatusDisabled,
-			Status:    string(auth.Status),
-			Prefix:    auth.Prefix,
-			Cooldowns: cooldowns,
+			ID:                 auth.ID,
+			Label:              routingCredentialLabel(auth),
+			Name:               name,
+			Provider:           auth.Provider,
+			Kind:               kind,
+			Priority:           routingCredentialPriority(auth),
+			Weight:             weight,
+			Disabled:           auth.Disabled || auth.Status == coreauth.StatusDisabled,
+			Status:             string(auth.Status),
+			Prefix:             auth.Prefix,
+			Cooldowns:          cooldowns,
+			LoadLimit:          explicitLimit,
+			LoadPool:           load.Pool,
+			LoadInFlight:       load.InFlight,
+			LoadInFlightSelf:   load.InFlightSelf,
+			LoadLimitEffective: load.EffectiveLimit,
+			LoadLimitSource:    load.Source,
 		})
 	}
 	sort.Slice(credentials, func(i, j int) bool {
@@ -102,7 +119,8 @@ type routingDryRunInput struct {
 	SourceFormat        string            `json:"source_format"`
 	DownstreamWebsocket bool              `json:"downstream_websocket"`
 	Model               string            `json:"model"`
-	APIKey              string            `json:"api_key_label"`
+	APIKey              string            `json:"api_key"`
+	LegacyAPIKeyLabel   json.RawMessage   `json:"api_key_label"`
 	ClientType          string            `json:"client_type"`
 	Headers             map[string]string `json:"headers"`
 	SessionID           string            `json:"session_id"`
@@ -125,6 +143,10 @@ func (h *Handler) PostRoutingDryRun(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
+	if input.LegacyAPIKeyLabel != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key_label was renamed to api_key", "path": "api_key"})
+		return
+	}
 
 	if strings.TrimSpace(input.Model) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "model is required", "path": "model"})
@@ -138,11 +160,11 @@ func (h *Handler) PostRoutingDryRun(c *gin.Context) {
 	cfg := h.routingConfigSnapshot()
 	keyID, found, ambiguous := routingAPIKeyID(cfg, input.APIKey)
 	if ambiguous {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key_label is ambiguous", "path": "api_key_label"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "api_key matches more than one configured key", "path": "api_key"})
 		return
 	}
 	if !found {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown api_key_label", "path": "api_key_label"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown api_key; expected a configured label, key ID, or key secret", "path": "api_key"})
 		return
 	}
 
@@ -232,18 +254,21 @@ func (h *Handler) routingConfigSnapshot() *config.Config {
 	return h.cfg.CloneForRuntime()
 }
 
-func routingAPIKeyID(cfg *config.Config, label string) (id string, found, ambiguous bool) {
-	if label == "" {
+// routingAPIKeyID resolves a configured label, full key ID, or raw key to its stable identity.
+func routingAPIKeyID(cfg *config.Config, apiKey string) (id string, found, ambiguous bool) {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
 		return "", true, false
 	}
 	if cfg == nil {
 		return "", false, false
 	}
+	apiKeyID := config.APIKeyID(apiKey)
 	for _, entry := range cfg.APIKeys {
-		if !strings.EqualFold(entry.Label, label) {
+		candidate := config.APIKeyID(entry.Key)
+		if !strings.EqualFold(entry.Label, apiKey) && !strings.EqualFold(candidate, apiKey) && candidate != apiKeyID {
 			continue
 		}
-		candidate := config.APIKeyID(entry.Key)
 		if found && candidate != id {
 			return "", true, true
 		}

@@ -246,7 +246,7 @@ func TestAPICallClaudeUnknownResetScopePreservesIndependentPools(t *testing.T) {
 			case "missing":
 				f.handler.getQuotaCache().invalidateAuth(quotaAuthIdentityHash(f.auth))
 			case "expired":
-				future := time.Now().Add(quotaResultCacheTTL + time.Second)
+				future := time.Now().Add(claudeQuotaResultCacheTTL + time.Second)
 				f.handler.quotaCache.now = func() time.Time { return future }
 			case "prior_epoch":
 				if _, err := f.handler.authManager.ApplyProviderQuotaReset(context.Background(), f.auth.ID, []string{}, []string{}); err != nil {

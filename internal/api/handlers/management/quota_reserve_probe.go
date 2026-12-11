@@ -96,6 +96,12 @@ func (h *Handler) QuotaReserveBars(ctx context.Context, auth *coreauth.Auth) ([]
 			return nil, err
 		}
 		return kiroQuotaReserveBars(body)
+	case "opendesign":
+		body, err := h.quotaReserveRequest(ctx, auth, http.MethodGet, opendesignQuotaURL(auth), opendesignQuotaHeaders(auth), "")
+		if err != nil {
+			return nil, err
+		}
+		return opendesignQuotaReserveBars(body)
 	}
 	return nil, fmt.Errorf("provider %q has no quota reserve probe", auth.Provider)
 }
@@ -169,6 +175,11 @@ func (h *Handler) applyQuotaReserveFromQuotaRead(ctx context.Context, auth *core
 			return
 		}
 		bars, err = kiroQuotaReserveBars(body)
+	case "opendesign":
+		if !exactQuotaURL(parsedURL, opendesignQuotaURL(auth)) {
+			return
+		}
+		bars, err = opendesignQuotaReserveBars(body)
 	default:
 		return
 	}

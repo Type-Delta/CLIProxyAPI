@@ -26,6 +26,10 @@ func CanonicalCredentialMetadataKey(key string) string {
 		return "request_retry"
 	case "request-scoped-errors":
 		return "request_scoped_errors"
+	case "load-limit":
+		return "load_limit"
+	case "load-pool":
+		return "load_pool"
 	case "tool-prefix-disabled":
 		return "tool_prefix_disabled"
 	default:

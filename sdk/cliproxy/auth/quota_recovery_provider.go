@@ -13,6 +13,7 @@ const (
 	quotaRecoveryProviderCodex      = "codex"
 	quotaRecoveryProviderClaude     = "claude"
 	quotaRecoveryProviderKiro       = "kiro"
+	quotaRecoveryProviderOpenDesign = "opendesign"
 )
 
 // QuotaRecoveryProviderForAuth resolves the provider identity that owns a
@@ -21,8 +22,7 @@ const (
 //
 // A non-empty usage_probe attribute is authoritative and overrides the
 // credential's adapter, so an OpenCode credential served through the Codex
-// adapter still probes OpenCode. Only the supported probe values ("zai" and
-// "opencode-go") are honored: any other explicit value resolves to the empty
+// adapter still probes OpenCode. Only the supported probe values ("zai", "opencode-go", and "opendesign") are honored: any other explicit value resolves to the empty
 // identity instead of falling back to the adapter, so an unrecognized probe can
 // never send the credential to whichever upstream the adapter names.
 //
@@ -34,7 +34,7 @@ func QuotaRecoveryProviderForAuth(auth *Auth) string {
 		return ""
 	}
 	if probe := strings.ToLower(strings.TrimSpace(auth.Attributes["usage_probe"])); probe != "" {
-		if probe == quotaRecoveryProviderZai || probe == quotaRecoveryProviderOpenCodeGo {
+		if probe == quotaRecoveryProviderZai || probe == quotaRecoveryProviderOpenCodeGo || probe == quotaRecoveryProviderOpenDesign {
 			return probe
 		}
 		return ""
@@ -61,6 +61,8 @@ func quotaRecoveryIdentityForProviderName(name string) string {
 		return quotaRecoveryProviderClaude
 	case compact == quotaRecoveryProviderKiro:
 		return quotaRecoveryProviderKiro
+	case compact == quotaRecoveryProviderOpenDesign:
+		return quotaRecoveryProviderOpenDesign
 	case strings.Contains(compact, "opencode") && strings.Contains(compact, "go"):
 		return quotaRecoveryProviderOpenCodeGo
 	case strings.Contains(compact, "zai"):

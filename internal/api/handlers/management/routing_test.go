@@ -182,7 +182,43 @@ api-keys:
 	}
 }
 
-func TestPostRoutingDryRunRejectsUnknownAPIKeyLabel(t *testing.T) {
+func TestRoutingAPIKeyIDAcceptsLabelIDAndSecret(t *testing.T) {
+	cfg := &config.Config{SDKConfig: config.SDKConfig{APIKeys: []config.APIKeyEntry{
+		{Key: "client-secret-a", Label: "research"},
+		{Key: "client-secret-b", Label: "production"},
+	}}}
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "label", value: "research", want: config.APIKeyID("client-secret-a")},
+		{name: "label is case-insensitive", value: "RESEARCH", want: config.APIKeyID("client-secret-a")},
+		{name: "key ID", value: config.APIKeyID("client-secret-b"), want: config.APIKeyID("client-secret-b")},
+		{name: "key secret", value: "client-secret-a", want: config.APIKeyID("client-secret-a")},
+		{name: "trimmed key secret", value: "  client-secret-b  ", want: config.APIKeyID("client-secret-b")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, found, ambiguous := routingAPIKeyID(cfg, tc.value)
+			if !found || ambiguous || got != tc.want {
+				t.Fatalf("routingAPIKeyID(%q) = %q, found=%v ambiguous=%v, want %q", tc.value, got, found, ambiguous, tc.want)
+			}
+		})
+	}
+}
+
+func TestRoutingAPIKeyIDRejectsAmbiguousValue(t *testing.T) {
+	cfg := &config.Config{SDKConfig: config.SDKConfig{APIKeys: []config.APIKeyEntry{
+		{Key: "shared", Label: "alpha"},
+		{Key: "another-secret", Label: "shared"},
+	}}}
+	got, found, ambiguous := routingAPIKeyID(cfg, "shared")
+	if got != "" || !found || !ambiguous {
+		t.Fatalf("routingAPIKeyID = %q, found=%v ambiguous=%v", got, found, ambiguous)
+	}
+}
+
+func TestPostRoutingDryRunRejectsUnknownAPIKey(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	manager := coreauth.NewManager(nil, nil, nil)
 	handler := &Handler{
@@ -191,13 +227,41 @@ func TestPostRoutingDryRunRejectsUnknownAPIKeyLabel(t *testing.T) {
 			APIKeys: []config.APIKeyEntry{{Key: "client-secret", Label: "known"}},
 		}},
 	}
-	request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(`{"model":"gpt-5","api_key_label":"unknown"}`))
+	request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(`{"model":"gpt-5","api_key":"unknown"}`))
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
 	ctx.Request = request
 	handler.PostRoutingDryRun(ctx)
-	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"path":"api_key_label"`) {
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"path":"api_key"`) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestPostRoutingDryRunRejectsLegacyAPIKeyLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "string", body: `{"model":"gpt-5","api_key_label":"known"}`},
+		{name: "null", body: `{"model":"gpt-5","api_key_label":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			handler := &Handler{
+				authManager: coreauth.NewManager(nil, nil, nil),
+				cfg: &config.Config{SDKConfig: config.SDKConfig{
+					APIKeys: []config.APIKeyEntry{{Key: "client-secret", Label: "known"}},
+				}},
+			}
+			request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(tc.body))
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			ctx.Request = request
+			handler.PostRoutingDryRun(ctx)
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), `"path":"api_key"`) || !strings.Contains(response.Body.String(), `renamed to api_key`) {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+		})
 	}
 }
 
@@ -210,7 +274,7 @@ func TestPostRoutingDryRunValidatesDraftRulePaths(t *testing.T) {
 			APIKeys: []config.APIKeyEntry{{Key: "client-secret", Label: "known"}},
 		}},
 	}
-	body := `{"model":"gpt-5","api_key_label":"known","rules":[{"when":{"all":[{"model":{"regex":"["}}]},"route-to":["auth-a"]}]}`
+	body := `{"model":"gpt-5","api_key":"known","rules":[{"when":{"all":[{"model":{"regex":"["}}]},"route-to":["auth-a"]}]}`
 	request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(body))
 	response := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(response)
@@ -284,27 +348,38 @@ func TestPostRoutingDryRunReturnsTraceAndCandidateLabels(t *testing.T) {
 			APIKeys: []config.APIKeyEntry{{Key: "client-secret", Label: "research"}},
 		}},
 	}
-	body := `{"model":"routing-handler-model","api_key_label":"RESEARCH","client_type":"codex","headers":{"X-Team":"infra"},"session_id":"dry-run-session","rules":[{"name":"draft","when":{"all":[{"model":{"is":"routing-handler-model"}},{"api-key":{"is":"research"}},{"header":{"name":"x-team","is":"infra"}},{"client":{"is":"codex"}}]},"route-to":["routing-handler-auth"]},{"name":"unknown-label","when":{"api-key":{"is":"missing"}},"route-to":["routing-handler-auth"]}]}`
-	request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(body))
-	response := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(response)
-	ctx.Request = request
-	handler.PostRoutingDryRun(ctx)
-	if response.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
-	}
-	var result struct {
-		Trace    routing.Trace `json:"trace"`
-		Warnings []string      `json:"warnings"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Trace.Candidates) != 1 || result.Trace.Candidates[0].ID != authID || result.Trace.Candidates[0].Label != "Primary account" {
-		t.Fatalf("trace candidates = %+v", result.Trace.Candidates)
-	}
-	if result.Trace.Rules == nil || result.Trace.Rules.Applied != 0 || result.Trace.Pick < 0 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], `unknown API-key label "missing"`) {
-		t.Fatalf("trace=%+v warnings=%v", result.Trace, result.Warnings)
+	for _, tc := range []struct {
+		name string
+		key  string
+	}{
+		{name: "label", key: "RESEARCH"},
+		{name: "key ID", key: config.APIKeyID("client-secret")},
+		{name: "key secret", key: "client-secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"model":"routing-handler-model","api_key":%q,"client_type":"codex","headers":{"X-Team":"infra"},"session_id":"dry-run-session","rules":[{"name":"draft","when":{"all":[{"model":{"is":"routing-handler-model"}},{"api-key":{"is":"research"}},{"header":{"name":"x-team","is":"infra"}},{"client":{"is":"codex"}}]},"route-to":["routing-handler-auth"]},{"name":"unknown-label","when":{"api-key":{"is":"missing"}},"route-to":["routing-handler-auth"]}]}`, tc.key)
+			request := httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(body))
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			ctx.Request = request
+			handler.PostRoutingDryRun(ctx)
+			if response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			var result struct {
+				Trace    routing.Trace `json:"trace"`
+				Warnings []string      `json:"warnings"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if len(result.Trace.Candidates) != 1 || result.Trace.Candidates[0].ID != authID || result.Trace.Candidates[0].Label != "Primary account" {
+				t.Fatalf("trace candidates = %+v", result.Trace.Candidates)
+			}
+			if result.Trace.Rules == nil || result.Trace.Rules.Applied != 0 || result.Trace.Pick < 0 || len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], `unknown API-key label "missing"`) {
+				t.Fatalf("trace=%+v warnings=%v", result.Trace, result.Warnings)
+			}
+		})
 	}
 }
 

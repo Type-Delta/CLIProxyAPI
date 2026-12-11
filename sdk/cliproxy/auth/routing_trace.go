@@ -97,10 +97,11 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 	reg := registry.GetGlobalRegistry()
 	for _, a := range auths {
 		clone := a.Clone()
-		c := routing.Candidate{ID: a.ID, Provider: a.Provider, Priority: authPriority(a), AuthIndex: clone.EnsureIndex()}
+		c := routing.Candidate{ID: a.ID, Provider: a.Provider, Priority: authPriority(a), AuthIndex: clone.EnsureIndex(), LoadPool: publicLoadPool(m.loadLimitSettings(a).poolKey)}
 		blocked, reason, until := isAuthBlockedForModelForRequest(ctx, a, m.selectionModelForAuth(a, model), now, opts.Headers)
 		expiresAt, hasExpiry := a.AccessTokenExpirationTimeForRequest(ctx, opts.Headers)
 		expired := hasExpiry && !expiresAt.IsZero() && !expiresAt.After(now)
+		_, wasTried := tried[a.ID]
 		switch {
 		case a.Disabled || reason == blockReasonDisabled:
 			c.Gate = routing.GateDisabled
@@ -128,10 +129,10 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			c.Gate = routing.GateWeight
 		case trace.RetryRound > 0 && effectiveRequestRetryLimit(a, defaultRetry) < trace.RetryRound:
 			c.Gate = routing.GateRetryLimit
-		default:
-			if _, ok := tried[a.ID]; ok {
-				c.Gate = routing.GateTried
-			}
+		case wasTried:
+			c.Gate = routing.GateTried
+		case m.loadLimitBlockedLocked(a):
+			c.Gate = routing.GateLoadLimit
 		}
 		capture.indexes[c.ID] = len(trace.Candidates)
 		trace.Candidates = append(trace.Candidates, c)
@@ -156,6 +157,11 @@ func finishRoutingCapture(ctx context.Context, capture *routingCapture, selected
 			capture.indexes[selected.ID] = i
 		}
 		t.Pick = i
+		// The capture runs before any load-limit wait, so a credential that was
+		// full then and got a slot while the request waited is not blocked.
+		if t.Candidates[i].Gate == routing.GateLoadLimit {
+			t.Candidates[i].Gate = ""
+		}
 		if t.StrategyStep != nil && t.StrategyStep.Wanted < 0 {
 			t.StrategyStep.Wanted = i
 		}

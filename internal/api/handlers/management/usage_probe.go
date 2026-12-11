@@ -835,6 +835,8 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 		name, targetURL = "Z.ai", zaiUsageQuotaURL
 	case "kiro":
 		name, targetURL = "Kiro", kiroUsageLimitsURL(auth)
+	case "opendesign":
+		name, targetURL = "OpenDesign", opendesignQuotaURL(auth)
 	default:
 		if probe := strings.ToLower(strings.TrimSpace(authAttribute(auth, "usage_probe"))); probe != "" {
 			return fmt.Errorf("usage probe %q has no quota recovery probe", probe)
@@ -873,11 +875,13 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 		windows, err = parseZaiQuota(body, observedAt)
 	case "kiro":
 		windows, plan, err = parseKiroGSRQuota(body)
+	case "opendesign":
+		windows, plan, err = parseOpenDesignGSRQuota(body)
 	}
 	if err != nil {
 		return err
 	}
-	if provider == "zai" || provider == "kiro" {
+	if provider == "zai" || provider == "kiro" || provider == "opendesign" {
 		for _, window := range windows {
 			if window.ResetsAt == nil {
 				continue
@@ -885,6 +889,8 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 			var remaining float64
 			switch {
 			case provider == "kiro" && window.Percent != nil:
+				remaining = 100 - *window.Percent
+			case provider == "opendesign" && window.Percent != nil:
 				remaining = 100 - *window.Percent
 			case window.Limit != nil && *window.Limit <= 0:
 				continue
@@ -915,6 +921,9 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 	case provider == "kiro":
 		preferredLabels = []string{"monthly"}
 		signalName = "monthly_reset_at"
+	case provider == "opendesign":
+		preferredLabels = []string{"weekly", "five-hour"}
+		signalName = "weekly_reset_at"
 	}
 	var resetAt time.Time
 	for _, label := range preferredLabels {

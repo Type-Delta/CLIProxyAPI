@@ -1,0 +1,22 @@
+{
+  "deviceId": "x4b2jqjdaydfbosog7s803vm",
+  "userCode": "LF4SEX",
+  "status": "approved",
+  "cliVersion": "0.0.0",
+  "host": "cpa-probe",
+  "profile": "prod",
+  "expiresAt": "2026-12-10T03:33:35.954Z",
+  "approvedAppUserId": "lvvaoki19859xjdek8ipnxe9",
+  "controlKeyId": "w14y2cdnbis9ky0hmxr9vgum",
+  "controlKey": "vela_ctrl_REDACTED",
+  "runtimeKey": "sk-amr-REDACTED",
+  "user": {
+    "id": "lvvaoki19859xjdek8ipnxe9",
+    "authUserId": "MC80gZOPp7AqFmqri33Dd7m1lapWdMiq",
+    "email": "user@example.com",
+    "name": "Example User",
+    "image": "https://example.com/avatar.png",
+    "status": "active",
+    "plan": "free"
+  }
+}

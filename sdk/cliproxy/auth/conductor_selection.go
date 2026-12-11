@@ -272,7 +272,7 @@ func (m *Manager) prepareQuotaRecoveryCandidates(ctx context.Context, candidates
 		manual := candidate.Quota.ManualReset
 		needsManualReset := (provider == "codex" || provider == "claude") &&
 			(manual.Provider != provider || manual.ObservedAt.After(now) || !manual.ObservedAt.After(now.Add(-quotaRecoveryRefreshInterval)))
-		probeOnly := provider == "zai" || provider == "opencode-go" || provider == "kiro"
+		probeOnly := provider == "zai" || provider == "opencode-go" || provider == "kiro" || provider == "opendesign"
 		observedAt := candidate.Quota.ObservedAt
 		needsUsage := probeOnly && (observedAt.After(now) || !observedAt.After(now.Add(-quotaRecoveryRefreshInterval)))
 		if RecoveryTimestampForAuth(candidate, model).IsZero() || needsManualReset || needsUsage {
@@ -1479,6 +1479,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	}
 
 	availableByPriority := make(map[int][]*Auth)
+	loadLimitedCount := 0
 	cooldownCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
@@ -1486,6 +1487,10 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
 		if !blocked {
+			if m.loadLimitBlockedLocked(candidate) {
+				loadLimitedCount++
+				continue
+			}
 			priority := authPriority(candidate)
 			availableByPriority[priority] = append(availableByPriority[priority], candidate)
 			continue
@@ -1502,6 +1507,9 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	}
 
 	if len(availableByPriority) == 0 {
+		if loadLimitedCount > 0 {
+			return nil, &Error{Code: ErrorCodeLoadLimit, Message: "all credentials are at their load limit", Retryable: true, HTTPStatus: http.StatusTooManyRequests}
+		}
 		lastCandidateErr := latestCandidateErrorForModel(auths, func(candidate *Auth) string {
 			return m.selectionModelForAuth(candidate, routeModel)
 		})
@@ -2677,6 +2685,7 @@ func observeHomeCooldownRetryLimit(cooldown *homeDispatchRetryAfterError, retryL
 	}
 }
 
+// isCredentialRetryRoundStatus reports whether a failed status earns another credential retry round.
 func isCredentialRetryRoundStatus(status int) bool {
 	switch status {
 	case http.StatusForbidden,
@@ -2685,7 +2694,10 @@ func isCredentialRetryRoundStatus(status int) bool {
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+		http.StatusGatewayTimeout,
+		// Cloudflare origin errors. Opendesign eco models queue upstream and
+		// return 524 once the wait passes Cloudflare's ~125s origin timeout.
+		520, 521, 522, 523, 524, 525, 526:
 		return true
 	default:
 		return false
@@ -3019,7 +3031,21 @@ func (m *Manager) useSchedulerFastPath() bool {
 	}
 	// The scheduler index cannot apply per-request quota-reserve bypass, so held
 	// credentials route through the legacy candidate loops.
-	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve()
+	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve() && !m.hasLoadLimits()
+}
+
+func (m *Manager) hasLoadLimits() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, auth := range m.auths {
+		if _, explicit := loadLimitValue(auth); explicit || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign")) {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldRetrySchedulerPick(err error) bool {
@@ -3163,7 +3189,22 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
 	return unboundKeepaliveError()
 }
 
-func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (selectedTrace *Auth, executorTrace ProviderExecutor, errorTrace error) {
+func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
+	_, _, maxWait := m.retrySettings()
+	deadline := time.Now().Add(maxWait)
+	for {
+		notify := m.loadLimitSignal()
+		selected, executor, errPick := m.pickNextLegacyOnce(ctx, provider, model, opts, tried)
+		if errPick == nil || !isLoadLimitError(errPick) {
+			return selected, executor, errPick
+		}
+		if errWait := m.waitForLoadLimit(ctx, time.Until(deadline).Nanoseconds(), notify); errWait != nil {
+			return nil, nil, errWait
+		}
+	}
+}
+
+func (m *Manager) pickNextLegacyOnce(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (selectedTrace *Auth, executorTrace ProviderExecutor, errorTrace error) {
 	if pool := m.routingPoolForRequest(ctx, model, opts); pool != nil && ctx.Value(routingPoolKey{}) == nil {
 		ctx = context.WithValue(ctx, routingPoolKey{}, pool)
 	}
@@ -3209,7 +3250,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	registryRef := registry.GetGlobalRegistry()
 	targetKey := canonicalSchedulingProvider(provider)
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
-	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
+	trackTransientAffinity := hasAffinity && affinitySelector != nil
 	_, weighted := selector.(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
 		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
@@ -3413,6 +3454,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			selectorCtx = withQuotaRecoveryFallbackInfo(selectorCtx, gsrInfo)
 		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = m.withLoadLimitedAffinity(selectorCtx, affinityCandidates)
 		if deferAffinityRecovery {
 			prepare := affinityRecoveryPrepare(func(ctx context.Context, fullPool, narrowed []*Auth) (context.Context, []*Auth, error) {
 				return m.prepareRuleAffinityRecovery(ctx, provider, model, fullPool, narrowed, func(candidate *Auth) bool {
@@ -3791,7 +3833,21 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	return errAvailable == nil && len(available) > 0
 }
 
-func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (selectedTrace *Auth, executorTrace ProviderExecutor, providerTrace string, errorTrace error) {
+func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	ctx = m.withLoadLimitDeadline(ctx)
+	for {
+		notify := m.loadLimitSignal()
+		selected, executor, provider, errPick := m.pickNextMixedLegacyOnce(ctx, providers, model, opts, tried)
+		if errPick == nil || !isLoadLimitError(errPick) {
+			return selected, executor, provider, errPick
+		}
+		if errWait := m.waitForLoadLimit(ctx, m.loadLimitWaitBudget(ctx).Nanoseconds(), notify); errWait != nil {
+			return nil, nil, "", errWait
+		}
+	}
+}
+
+func (m *Manager) pickNextMixedLegacyOnce(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (selectedTrace *Auth, executorTrace ProviderExecutor, providerTrace string, errorTrace error) {
 	if pool := m.routingPoolForRequest(ctx, model, opts); pool != nil && ctx.Value(routingPoolKey{}) == nil {
 		ctx = context.WithValue(ctx, routingPoolKey{}, pool)
 	}
@@ -3856,7 +3912,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	registryRef := registry.GetGlobalRegistry()
 	affinitySelector, hasAffinity := selector.(*SessionAffinitySelector)
-	trackTransientAffinity := hasAffinity && affinitySelector != nil && (affinitySelector.rebindOnQuotaOnly || affinitySelector.rebindNeverForModel(model))
+	trackTransientAffinity := hasAffinity && affinitySelector != nil
 	_, weighted := selector.(*WeightedRoundRobinSelector)
 	if hasAffinity && affinitySelector != nil {
 		_, weighted = affinitySelector.fallback.(*WeightedRoundRobinSelector)
@@ -4077,6 +4133,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			selectorCtx = withQuotaRecoveryFallbackInfo(selectorCtx, gsrInfo)
 		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
+		selectorCtx = m.withLoadLimitedAffinity(selectorCtx, affinityCandidates)
 		if deferAffinityRecovery {
 			prepare := affinityRecoveryPrepare(func(ctx context.Context, fullPool, narrowed []*Auth) (context.Context, []*Auth, error) {
 				return m.prepareRuleAffinityRecovery(ctx, selectionProvider, model, fullPool, narrowed, func(candidate *Auth) bool {

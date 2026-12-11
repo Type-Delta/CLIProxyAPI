@@ -889,7 +889,16 @@ func (h *OpenAIResponsesAPIHandler) HandlerType() string {
 func (h *OpenAIResponsesAPIHandler) Models() []map[string]any {
 	// Get dynamic models from the global registry
 	modelRegistry := registry.GetGlobalRegistry()
-	return modelRegistry.GetAvailableModels("openai")
+	models := modelRegistry.GetAvailableModels("openai")
+	for _, model := range models {
+		if displayName, _ := model["display_name"].(string); strings.TrimSpace(displayName) != "" {
+			continue
+		}
+		if id, _ := model["id"].(string); strings.TrimSpace(id) != "" {
+			model["display_name"] = registry.GenerateModelDisplayName(id)
+		}
+	}
+	return models
 }
 
 // OpenAIResponsesModels handles the /v1/models endpoint.
