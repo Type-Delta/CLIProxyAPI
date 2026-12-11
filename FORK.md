@@ -1663,7 +1663,7 @@ failures. Each run made only two cached quota calls and completed all 24 request
 
 ### DL037 — Kiro static model definitions for OAuth exclusions
 
-`GET /v8/management/routing/model-definitions/kiro` returned `400 unknown channel`, so the CPAMC OAuth excluded-models editor showed Kiro as unsupported even though `oauth-excluded-models.kiro` filters Kiro's runtime models. The static channel lookup now serves the Claude catalog for `kiro`, the same list Kiro credentials register at runtime.
+`GET /v8/management/routing/model-definitions/kiro` returned `400 unknown channel`, so the CPAMC OAuth excluded-models editor showed Kiro as unsupported even though `oauth-excluded-models.kiro` filters Kiro's runtime models. The static channel lookup now serves the models Kiro credentials have registered at runtime. It first served the shared Claude catalog; DL072 replaced that with credential-scoped discovered registrations (`TestGetStaticModelDefinitionsByChannelServesDiscoveredKiroModels`).
 
 Credentials that only carry a `usage-probe` (for example Z.AI or OpenCode Go under `openai-compatibility`) remain unsupported there by design: they are API-key credentials, which `oauth-excluded-models` does not apply to. The bundled panel (CPAMC `5647a51`) therefore leaves them out of the OAuth excluded-models and model-alias pickers, and also carries the plan-weighted quota summary update.
 
@@ -3654,7 +3654,7 @@ executor and Gemini handler suites pass.
 
 **Last updated:** 2026-12-04
 
-### DL086 — OpenDesign Go OAuth provider
+### DL088 — OpenDesign Go OAuth provider
 
 Added the `opendesign` OAuth credential provider: custom device authorization and workspace/tier resolution, separate control/runtime key handling, OpenAI-compatible inference, live model discovery, preflight quota bars and recovery probes, GSR tier mapping, quota history, and v8 management login support. OpenDesign public pricing remains an external catalog integration point for CPAUK; inferred out-of-credit codes are documented by the implementation as status-based (429/402 and 403 codes containing `insufficient` or `exhausted`), while observed `tier_model_not_entitled` and `tier_request_kind_not_entitled` remain per-model unsupported errors.
 
@@ -3690,6 +3690,30 @@ effective limit and source.
 `internal/api/handlers/management/auth_files.go`.
 
 **Recorded validation:** On 2026-12-10, `go test -race ./sdk/cliproxy/auth -run '^TestLoadLimit'` passed on branch `feat/credential-load-limit`; `sdk/cliproxy/auth/load_limit_test.go` covers failover at the limit, notified waits, cancellation, timeout 429, single release across success, error, stream and disconnect paths, workspace pools, hot reload and dry-run non-acquisition. Later tests cover release when upstream ends while the consumer has stopped reading, a fixed per-round wait budget, and waking waiters on an empty reload; each failed before its fix. Live against OpenDesign Go, 12 concurrent requests held in-flight at 10 with the two extras waiting and succeeding, an explicit limit of 3 applied without restart, and mid-stream client disconnects returned the count to 0. `TestLoadLimitWaitedPickIsNotGated` failed before the trace fix (picked candidate gated `load_limit`) and passes after it. Against a local CPA with ClickHouse and a 25-second fake upstream, two limit-1 credentials and three requests: the dry run showed each busy credential gated `load_limit`, the second request's event showed the first credential blocked, and the third request waited 21 seconds and its event showed only the other credential blocked.
+
+**Last updated:** 2026-12-10
+
+### DL089 — Reasoning effort cap and requested-effort telemetry
+
+`requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
+The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
+budgets at `high`. It caps existing fields, including Codex configuration
+updates and Claude effort directives, at the payload rule barrier.
+Antigravity selects a credential's advertised high variant when the
+model ID encodes effort and returns a retryable unavailable-target error
+if the required variant cannot be selected.
+
+Analytics records the canonical client setting as
+`requested_reasoning_effort` alongside the existing effective attempt
+`reasoning_effort`. The new field is optional on historical rows.
+
+### DL090 — Generated display names for models without catalog labels
+
+Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
+
+**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
+
+**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
 
 **Last updated:** 2026-12-10
 
@@ -3995,27 +4019,3 @@ regressions cover the byte limits and stream propagation.
 Merged upstream `main` into the fork without rebasing or rewriting the six published fork commits. The merge resolved upstream's server and configuration file splits by moving DL001 hooks into the new route, reload, management, middleware, and config-load files instead of restoring the pre-refactor monoliths. Direct OpenAI Realtime routes receive the limiter after authentication. DL002 files remain unchanged from `53866c01`.
 
 The integration resolved content conflicts in `internal/api/server.go`, `internal/config/config.go`, and `internal/config/parse.go`. It kept upstream's refactored `server.go` and `config.go`, then reapplied the fork behavior in the split files listed under DL001.
-
-### Reasoning effort cap and requested-effort telemetry
-
-`requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
-The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
-budgets at `high`. It caps existing fields, including Codex configuration
-updates and Claude effort directives, at the payload rule barrier.
-Antigravity selects a credential's advertised high variant when the
-model ID encodes effort and returns a retryable unavailable-target error
-if the required variant cannot be selected.
-
-Analytics records the canonical client setting as
-`requested_reasoning_effort` alongside the existing effective attempt
-`reasoning_effort`. The new field is optional on historical rows.
-
-### DL086 — Generated display names for models without catalog labels
-
-Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
-
-**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
-
-**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
-
-**Last updated:** 2026-12-10
