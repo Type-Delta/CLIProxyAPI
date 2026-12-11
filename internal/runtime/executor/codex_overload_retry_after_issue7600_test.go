@@ -58,23 +58,27 @@ func TestQACodexWebsocketModelCapacityWithExplicit502IsRetryable(t *testing.T) {
 }
 
 func TestCodexCapacityErrorsNormalizeToRetryableRateLimit(t *testing.T) {
-	for _, body := range []string{
-		`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded"}}`,
-		`{"error":{"message":"Selected model is at capacity. Please try a different model."}}`,
-		`{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`,
+	for _, tc := range []struct {
+		body, wantType, wantCode string
+	}{
+		// Overload is not quota exhaustion: keep its own type and code so clients
+		// do not report a rate limit. Codex clients retry server_is_overloaded natively.
+		{`{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"overloaded"}}`, "service_unavailable_error", "server_is_overloaded"},
+		{`{"error":{"message":"Selected model is at capacity. Please try a different model."}}`, "rate_limit_error", "rate_limit_exceeded"},
+		{`{"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity"}}`, "rate_limit_error", "rate_limit_exceeded"},
 	} {
-		err := newCodexStatusErr(http.StatusServiceUnavailable, []byte(body))
+		err := newCodexStatusErr(http.StatusServiceUnavailable, []byte(tc.body))
 		if got := err.StatusCode(); got != http.StatusTooManyRequests {
-			t.Fatalf("StatusCode() = %d, want 429 for %s", got, body)
+			t.Fatalf("status = %d, want 429 for %s", got, tc.body)
 		}
 		if !err.IsTransientRateLimit() {
 			t.Fatalf("capacity error is not marked transient: %s", err)
 		}
-		if got := ojson.Get(err.Error(), "error.type").String(); got != "rate_limit_error" {
-			t.Fatalf("error.type = %q, want rate_limit_error", got)
+		if got := ojson.Get(err.Error(), "error.type").String(); got != tc.wantType {
+			t.Fatalf("error.type = %q, want %s", got, tc.wantType)
 		}
-		if got := ojson.Get(err.Error(), "error.code").String(); got != "rate_limit_exceeded" {
-			t.Fatalf("error.code = %q, want rate_limit_exceeded", got)
+		if got := ojson.Get(err.Error(), "error.code").String(); got != tc.wantCode {
+			t.Fatalf("error.code = %q, want %s", got, tc.wantCode)
 		}
 	}
 }

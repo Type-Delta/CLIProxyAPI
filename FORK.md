@@ -3595,8 +3595,13 @@ with OpenCode Go model metadata that omits input modalities.
 
 Codex can report temporary capacity through `server_is_overloaded`,
 `model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normally normalizes
-these transient failures to HTTP 429 with `rate_limit_error` and
-`rate_limit_exceeded`, including terminal SSE and WebSocket paths. When the
+these transient failures to retryable HTTP 429, including terminal SSE and
+WebSocket paths. `model_at_capacity` and `turn_rate_limit_exceeded` are
+presented as `rate_limit_error`/`rate_limit_exceeded`. `server_is_overloaded`
+keeps `service_unavailable_error`/`server_is_overloaded` so clients do not
+report provider overload as rate-limit or quota exhaustion; Codex clients
+retry that code natively. Credential cooldown, retry hints and internal
+failover treat all three the same. When the
 upstream error explicitly carries 502, only `server_is_overloaded` keeps 502;
 `model_at_capacity` and `turn_rate_limit_exceeded` still become retryable 429
 for both error frames and WebSocket handshake failures. Account and billing
@@ -3614,7 +3619,10 @@ covers the two normalized capacity codes and the retained overload status for
 frames and handshakes. Existing HTTP and WebSocket capacity tests cover the
 normalized error contract and retry hints. A real Codex CLI 0.174.0 request
 through a local CPA instance retried the normalized response and completed on the
-second upstream attempt.
+second upstream attempt. `TestCodexCapacityErrorsNormalizeToRetryableRateLimit`
+asserts the retained overload type and code. Codex CLI 0.177.1 retried a raw
+`server_is_overloaded` SSE error frame and HTTP 503 and completed on the second
+attempt.
 
 **Last updated:** 2026-12-11
 
