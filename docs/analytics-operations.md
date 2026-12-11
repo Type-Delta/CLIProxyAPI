@@ -214,7 +214,8 @@ history, run the reprice job (preferably with `all_history`). Raw events are
 re-aliased from their observed model and repriced, so removing an alias and
 reprocessing restores them. Retained rollups store no observed model: their
 rows are merged into the target permanently, and removing the alias later does
-not split them again. Each affected bucket is restaged as a new generation and
+not split them again. Only buckets wholly inside the selected range merge; use
+`all_history` to cover every bucket. Each affected bucket is restaged as a new generation and
 all heads are published together, so readers never see a partial merge.
 
 ## Pricing catalog discovery

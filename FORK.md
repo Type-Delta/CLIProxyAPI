@@ -3757,7 +3757,8 @@ Intake resolves the alias before pricing: the event's `model` holds the target a
 prices all see one model. The reprice maintenance job becomes a reprocess. It re-aliases each raw
 event from its observed model, then prices it, so adding, changing, or removing an alias and
 reprocessing always converges; removing an alias restores raw events. After the raw pass, the
-ClickHouse store merges retained rollups whose buckets start in range: every affected bucket is
+ClickHouse store merges retained rollups whose buckets lie wholly inside the range (a bucket that
+straddles a range edge is left alone, since restaging copies whole buckets): every affected bucket is
 restaged whole into one new generation with remapped models (re-summed totals, deduplicated request
 identities) and all heads are published in one block, so readers switch atomically and a failed
 stage leaves the old snapshot. Rollups keep no observed model, so this merge is permanent; summed
@@ -3782,7 +3783,11 @@ The legacy SQLite store (an import source only) neither stores nor applies alias
 retained `flash-eco` bucket and raw `flash-eco` event merge into `flash` (the model dimension across
 retained and raw history returns one row with all four attempts), a dry run changes nothing, a
 second merge finds nothing, and removing the alias restores the raw event while the rollup stays
-merged. Replacing the remap with the stored model fails the test. Unit tests cover glob matching
+merged. Replacing the remap with the stored model fails the test. After Sol QA,
+`TestRollupMergeOnlyTouchesBucketsInsideTheRange` proves a range ending inside an hourly bucket no
+longer merges it (it failed before the whole-bucket scope), and `TestReprocessKeepsPendingLateWrites`
+proves a late write interrupted after staging keeps its pending marker through a full reprocess and
+still publishes on recovery. Unit tests cover glob matching
 (including `/`), precedence, idempotent re-aliasing and reversal, chain and limit validation, model
 transitions in the change report, the PUT keep/clear contract, and the stable all-history range.
 

@@ -20,7 +20,7 @@ func rollupKey(provider, model string) string {
 }
 
 // MergeRollupModels applies the current analytics model aliases to retained
-// rollups whose buckets start inside selected. Rollups keep no original model,
+// rollups whose buckets lie wholly inside selected. Rollups keep no original model,
 // so a merge cannot be undone by removing the alias later. A dry run only
 // reports what would merge.
 //
@@ -46,7 +46,9 @@ func (s *Store) MergeRollupModels(ctx context.Context, selected model.Range, dry
 		}
 	}
 	rollups := s.table("analytics_rollups") + " FINAL"
-	scope := "is_deleted=0 AND " + s.c4bPublishedPredicate() + " AND bucket_start_ns>=? AND bucket_start_ns<?"
+	// Only buckets wholly inside the range: restaging copies a bucket whole, so
+	// a bucket that straddles an edge would merge usage outside the range.
+	scope := "is_deleted=0 AND " + s.c4bPublishedPredicate() + " AND bucket_start_ns>=? AND bucket_end_ns<=?"
 	scopeArgs := []any{selected.Start.UnixNano(), selected.End.UnixNano()}
 
 	rows, err := s.db.Conn().Query(ctx, "SELECT DISTINCT provider,model FROM "+rollups+" WHERE "+scope, scopeArgs...)

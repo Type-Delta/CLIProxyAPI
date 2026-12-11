@@ -2,6 +2,8 @@ package chstore
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -141,4 +143,99 @@ func retainedModelAttempts(t *testing.T, s *Store) map[string]int64 {
 		result[name] = attempts
 	}
 	return result
+}
+
+// TestReprocessKeepsPendingLateWrites covers a crash after a late event is
+// staged below the raw floor but before it is published: a full reprocess must
+// not turn the pending row into an ordinary raw row that recovery then skips.
+func TestReprocessKeepsPendingLateWrites(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	event := loadFixtureEvents(t)[0]
+	raw := time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)
+	hourly := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	if err := s.WriteBatch(ctx, []model.Event{event}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyRetentionPolicy(ctx, raw, hourly, 1); err != nil {
+		t.Fatal(err)
+	}
+	baseline := c4bVisible(t, s)
+	late := event
+	late.AttemptID = fmt.Sprintf("%032x", 901)
+	stopped := errors.New("late write interrupted")
+	interrupted := context.WithValue(ctx, c4bStepKey{}, func(name string) error {
+		if name == "late:source" {
+			return stopped
+		}
+		return nil
+	})
+	if _, err := s.WriteImportBatch(interrupted, []model.Event{late}, "late-reprocess"); !errors.Is(err, stopped) {
+		t.Fatalf("err=%v", err)
+	}
+	all := model.Range{Start: time.Unix(0, 0).UTC(), End: time.Date(2200, 1, 1, 0, 0, 0, 0, time.UTC), TimeZone: "UTC"}
+	pending := func() uint64 {
+		var count uint64
+		if err := s.db.Conn().QueryRow(ctx, "SELECT count() FROM "+s.table("analytics_events")+" FINAL WHERE is_deleted=0 AND retained_generation!=0 AND attempt_id=?", late.AttemptID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	if pending() != 1 {
+		t.Fatal("the interrupted late write should leave one pending staged row")
+	}
+	// Reprocessing reads raw rows from the retention floor up, so the pending
+	// row below it keeps its staging marker.
+	if _, err := s.Reprice(ctx, RepriceOptions{Range: all, ChunkSize: 100}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if pending() != 1 {
+		t.Fatal("reprocessing must not clear a pending late row's staging marker")
+	}
+	if _, err := s.MergeRollupModels(ctx, all, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyRetentionPolicy(ctx, raw, hourly, 1); err != nil {
+		t.Fatal(err)
+	}
+	if after := c4bVisible(t, s); after.Attempts != baseline.Attempts+1 {
+		t.Fatalf("pending late event lost: after=%+v baseline=%+v", after, baseline)
+	}
+}
+
+// TestRollupMergeOnlyTouchesBucketsInsideTheRange guards the permanent merge:
+// a range that ends inside a retained bucket must not merge that whole bucket.
+func TestRollupMergeOnlyTouchesBucketsInsideTheRange(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
+	s := openDiscoveryStore(t, filepath.Join(t.TempDir(), "a.db"), nil, &now)
+	e := c3V2Event(strings.Repeat("a", 32), strings.Repeat("a", 32), strings.Repeat("d", 64), time.Date(2026, 8, 12, 4, 50, 0, 0, time.UTC), true, nil, 0, 0, 10, 20)
+	e.Model = "flash-eco"
+	if err := s.WriteBatch(ctx, []model.Event{e}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyRetention(ctx, time.Date(2026, 8, 12, 6, 0, 0, 0, time.UTC), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdatePriceBook(ctx, aggregate.PriceBook{ModelAliases: []aggregate.ModelAlias{{Pattern: "flash*", Target: "flash"}}}); err != nil {
+		t.Fatal(err)
+	}
+	// The hourly bucket is 04:00-05:00; this range ends at 04:30, inside it.
+	partial := model.Range{Start: time.Date(2026, 8, 12, 4, 0, 0, 0, time.UTC), End: time.Date(2026, 8, 12, 4, 30, 0, 0, time.UTC), TimeZone: "UTC"}
+	merged, err := s.MergeRollupModels(ctx, partial, false)
+	if err != nil || merged.Merged || len(merged.Changes) != 0 {
+		t.Fatalf("partial-bucket range merged: %+v %v", merged, err)
+	}
+	if got := retainedModelAttempts(t, s); got["flash-eco"] != 1 {
+		t.Fatalf("rollups changed outside the range: %v", got)
+	}
+	whole := model.Range{Start: partial.Start, End: time.Date(2026, 8, 12, 5, 0, 0, 0, time.UTC), TimeZone: "UTC"}
+	if merged, err = s.MergeRollupModels(ctx, whole, false); err != nil || !merged.Merged {
+		t.Fatalf("whole-bucket range = %+v %v", merged, err)
+	}
+	if got := retainedModelAttempts(t, s); got["flash"] != 1 || got["flash-eco"] != 0 {
+		t.Fatalf("whole-bucket merge = %v", got)
+	}
 }
