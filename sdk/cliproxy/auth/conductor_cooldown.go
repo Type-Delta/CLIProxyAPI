@@ -229,19 +229,31 @@ func recoverableFailureRetryAfterWithResult(now time.Time, retryAfter *time.Dura
 	if seconds < 0 {
 		return time.Time{}
 	}
+	// Overload is per-request load shedding: retries a few seconds later often
+	// succeed, so the provider's multi-minute retry hint is ignored.
+	if isServerOverloadedResultError(resultErr) {
+		return now.Add(overloadBackoff(0))
+	}
 	if retryAfter != nil && *retryAfter > 0 {
 		return now.Add(*retryAfter)
 	}
 	if seconds == 0 {
-		if isServerOverloadedResultError(resultErr) {
-			return now.Add(codexOverloadCooldown)
-		}
 		if resultErr != nil && resultErr.HTTPStatus == 524 {
 			return now.Add(originTimeoutCooldown)
 		}
 		return now.Add(transientErrorCooldown)
 	}
 	return now.Add(time.Duration(seconds) * time.Second)
+}
+
+// overloadBackoff returns the cooldown after consecutive server_is_overloaded
+// rejections on one credential and model: 2s doubling up to 30s. The level
+// lives on ModelState and resets with the state on success.
+func overloadBackoff(level int) time.Duration {
+	if level >= 4 {
+		return overloadBackoffMax
+	}
+	return overloadBackoffBase << max(level, 0)
 }
 
 func isServerOverloadedResultError(resultErr *Error) bool {
@@ -3459,6 +3471,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 						// a still-live genuine quota deadline is left untouched and
 						// keeps blocking through the generic retry branches below.
 						next := transientRateLimitRetryAfter(now, result.RetryAfter, disableCooling, result.Error)
+						next = state.applyOverloadBackoff(next, now, result.Error)
 						ownModelNonQuotaDeadline = next
 						if isForceResult {
 							ownModelForceDeadline = next
@@ -3663,7 +3676,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 								}
 							}
 						case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
-							state.NextRetryAfter = recoverableFailureRetryAfterWithResult(now, result.RetryAfter, disableCooling, result.Error)
+							state.NextRetryAfter = state.applyOverloadBackoff(recoverableFailureRetryAfterWithResult(now, result.RetryAfter, disableCooling, result.Error), now, result.Error)
 							state.Unavailable = !state.NextRetryAfter.IsZero()
 						default:
 							state.NextRetryAfter = recoverableFailureRetryAfter(now, disableCooling)
@@ -4566,7 +4579,19 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.credentialQuotaPropagated = false
 	state.scopedQuotaShadow = nil
 	state.scopedQuotaPropagated = false
+	state.overloadLevel = 0
 	state.UpdatedAt = now
+}
+
+// applyOverloadBackoff stretches an overload cooldown to the state's current
+// back-off level and advances the level. Other errors pass through unchanged.
+func (state *ModelState) applyOverloadBackoff(next, now time.Time, resultErr *Error) time.Time {
+	if state == nil || next.IsZero() || !isServerOverloadedResultError(resultErr) {
+		return next
+	}
+	next = now.Add(overloadBackoff(state.overloadLevel))
+	state.overloadLevel++
+	return next
 }
 
 func isModelStateActiveCooldown(state *ModelState, now time.Time) bool {
@@ -5423,6 +5448,35 @@ func hasUnauthorizedAuthFailure(auth *Auth) bool {
 		return true
 	}
 	return false
+}
+
+// isDeadSelectionCandidate reports whether a blocked credential cannot recover
+// on its own: it is disabled, or its latest failure for model was an
+// authentication or permission rejection. Selection sets these aside when
+// deciding whether the rest of the pool is only cooling down.
+func isDeadSelectionCandidate(auth *Auth, model string) bool {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+		return true
+	}
+	lastErr := auth.LastError
+	if state := existingModelState(auth, model); state != nil {
+		if state.Status == StatusDisabled {
+			return true
+		}
+		if state.LastError != nil {
+			lastErr = state.LastError
+		}
+	}
+	if lastErr == nil {
+		return false
+	}
+	status := lastErr.StatusCode()
+	return status == http.StatusUnauthorized || status == http.StatusForbidden
+}
+
+func isModelCooldownSelectionError(err error) bool {
+	var cooldown *modelCooldownError
+	return errors.As(err, &cooldown) && cooldown != nil
 }
 
 // HasUnauthorizedAuthFailure reports whether the auth has a terminal unauthorized error

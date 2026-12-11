@@ -1514,6 +1514,23 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 			return m.selectionModelForAuth(candidate, routeModel)
 		})
 
+		// Set dead credentials aside: when every recoverable credential is
+		// cooling down, report that cooldown and its reset time instead of a
+		// generic unavailable error.
+		if cooldownCount > 0 && cooldownCount < len(auths) {
+			live := make([]*Auth, 0, len(auths))
+			for _, candidate := range auths {
+				if !isDeadSelectionCandidate(candidate, m.selectionModelForAuth(candidate, routeModel)) {
+					live = append(live, candidate)
+				}
+			}
+			if len(live) > 0 && len(live) < len(auths) {
+				if _, errLive := m.availableAuthsForRouteModelForRequest(ctx, live, provider, routeModel, now, allPriorities, clientHeaders...); isModelCooldownSelectionError(errLive) {
+					return nil, errLive
+				}
+			}
+		}
+
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
@@ -4511,7 +4528,8 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		}
 		checkModel := m.selectionModelForAuth(candidate, model)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
-		if blocked && (reason == blockReasonDisabled || !next.After(now)) {
+		// A dead credential's retry timer is not a recovery the client can wait for.
+		if blocked && (reason == blockReasonDisabled || !next.After(now) || isDeadSelectionCandidate(candidate, checkModel)) {
 			continue
 		}
 		until, held := m.quotaReserveHeldUntil(candidate, eligibility.clientKeyID, model)

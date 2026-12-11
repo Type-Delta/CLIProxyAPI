@@ -42,7 +42,8 @@ const (
 	quotaBackoffMax           = 30 * time.Minute
 	minQuotaCooldownFloor     = 10 * time.Second
 	transientErrorCooldown    = time.Minute
-	codexOverloadCooldown     = 15 * time.Second
+	overloadBackoffBase       = 2 * time.Second
+	overloadBackoffMax        = 30 * time.Second
 	// originTimeoutCooldown is the default cooldown after a Cloudflare 524. The
 	// origin was slow (for example Opendesign eco models queueing past ~125s),
 	// not broken, so the retry round should come back quickly.

@@ -1053,7 +1053,7 @@ func TestManager_MarkResult_TransientErrorCooldownDefault(t *testing.T) {
 	}
 }
 
-func TestManager_MarkResult_CodexOverloadCooldownDefault(t *testing.T) {
+func TestManager_MarkResult_CodexOverloadBackoff(t *testing.T) {
 	prevQuota := quotaCooldownDisabled.Load()
 	quotaCooldownDisabled.Store(false)
 	prevTransient := transientErrorCooldownSeconds.Load()
@@ -1064,33 +1064,36 @@ func TestManager_MarkResult_CodexOverloadCooldownDefault(t *testing.T) {
 	})
 
 	m := NewManager(nil, nil, nil)
-	auth := &Auth{ID: "auth-codex-overload-default", Provider: "codex"}
+	auth := &Auth{ID: "auth-codex-overload-backoff", Provider: "codex"}
 	if _, errRegister := m.Register(context.Background(), auth); errRegister != nil {
 		t.Fatalf("register auth: %v", errRegister)
 	}
-
-	m.MarkResult(context.Background(), Result{
-		AuthID:   auth.ID,
-		Provider: auth.Provider,
-		Model:    "gpt-6.1-sol",
-		Success:  false,
-		Error: &Error{
-			HTTPStatus: http.StatusServiceUnavailable,
-			Message:    `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`,
-		},
-	})
-
-	updated, ok := m.GetByID(auth.ID)
-	if !ok || updated == nil {
-		t.Fatalf("expected auth to be present")
+	const model = "gpt-6.1-sol"
+	overload := func(err *Error) time.Duration {
+		hint := 326 * time.Second
+		m.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: auth.Provider, Model: model, RetryAfter: &hint, Error: err})
+		updated, _ := m.GetByID(auth.ID)
+		return time.Until(updated.ModelStates[model].NextRetryAfter).Round(time.Second)
 	}
-	state := updated.ModelStates["gpt-6.1-sol"]
-	if state == nil {
-		t.Fatalf("expected model state to be present")
+	frame := `{"error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}`
+	transient := &Error{Code: transientRateLimitErrorCode, HTTPStatus: http.StatusTooManyRequests, Message: frame}
+	unavailable := &Error{HTTPStatus: http.StatusServiceUnavailable, Message: frame}
+
+	// The provider hint is ignored; the cooldown doubles from 2s and caps at 30s
+	// for both the 429 transient classification and a raw 503 overload.
+	for i, want := range []time.Duration{2, 4, 8, 16, 30, 30} {
+		err := transient
+		if i%2 == 1 {
+			err = unavailable
+		}
+		if got := overload(err); got != want*time.Second {
+			t.Fatalf("overload #%d cooldown = %v, want %v", i+1, got, want*time.Second)
+		}
 	}
-	diff := time.Until(state.NextRetryAfter)
-	if diff < 10*time.Second || diff > 20*time.Second {
-		t.Fatalf("expected Codex overload cooldown to be ~15 seconds, got %v", diff)
+
+	m.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: auth.Provider, Model: model, Success: true})
+	if got := overload(transient); got != 2*time.Second {
+		t.Fatalf("cooldown after success = %v, want back-off reset to 2s", got)
 	}
 }
 

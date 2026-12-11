@@ -1735,23 +1735,41 @@ tests pass, and the complete `internal/runtime/executor` package test suite pass
 
 **Last updated:** 2026-10-15
 
-### DL041 — Short Codex overload cooldown
+### DL041 — Short Codex overload back-off
 
-Codex `server_is_overloaded` responses use a 15-second credential/model cooldown
-when no upstream retry hint is provided. Other transient upstream errors retain
-the existing configurable cooldown, and an explicit retry hint still takes
-precedence. This lets a credential re-enter rotation quickly during a temporary
-OpenAI capacity spike without changing the broader transient-error policy.
+Codex `server_is_overloaded` is per-request load shedding: in production about 43%
+of attempts on the same credential and model within two seconds of an overload
+succeeded, while the upstream retry hint was 301–375 seconds. CPA therefore
+ignores that hint and cools the credential/model for 2 seconds, doubling on each
+consecutive overload up to 30 seconds. A success resets the step. The step lives
+on the in-memory model state and starts over after a restart. A configured
+`transient-error-cooldown-seconds` does not override it; `disable-cooling` and a
+negative value still disable it. Other transient errors keep their hint and the
+configurable cooldown.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go` and
-`sdk/cliproxy/auth/conductor_overrides_test.go`.
+Because every overload cooldown now fits inside `max-retry-interval`, requests
+that arrive while all credentials are overloaded wait and retry instead of
+failing immediately with `auth_unavailable`. DL081 Codex stream recovery no longer
+falls back to the overload hint either.
 
-**Recorded validation:** focused transient and Codex overload cooldown tests pass;
-the overload regression observes a 10-20 second deadline around the 15-second
-default while the existing generic transient test continues to observe about 60
-seconds.
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
+(`overloadBackoff`, `ModelState.applyOverloadBackoff`),
+`sdk/cliproxy/auth/conductor_codex_stream_retry.go`,
+`sdk/cliproxy/auth/conductor_overrides_test.go`,
+`internal/runtime/executor/codex_overload_retry_after_issue7600_test.go` and
+`test/codex_outage_retry_test.go`.
 
-**Last updated:** 2026-10-15
+**Recorded validation:** On 2026-12-11, `TestManager_MarkResult_CodexOverloadBackoff`
+observes 2, 4, 8, 16, 30 and 30 seconds for a 326-second hint, then 2 seconds after
+a success; it observed 5m26s before the change.
+`TestCodexOutageRetriesSoonDespiteLongOverloadHint` retries within the back-off
+while the SSE connection stays alive. A local server with two Codex API keys
+against a fake upstream that returned an in-stream overload with
+`retry-after: 300` until it recovered after about 22 seconds: before the change,
+a second request got a 503 `auth_unavailable` in 3 ms and the first waited
+302 seconds; after it, both returned 200 within 27–29 seconds.
+
+**Last updated:** 2026-12-11
 
 ### DL042 — Local-time compact analytics reads
 
@@ -3527,8 +3545,8 @@ CPA keeps a replayable local Codex turn open across overload, transient capacity
 credential selector and starts new sweeps outside the ordinary retry round and maximum wait
 settings. Sweeps are cancellable, use a jittered delay of at least one second, and honor
 eligible credential cooldowns and upstream retry hints. A direct HTTP or WebSocket 429 with
-`server_is_overloaded` records a transient model cooldown. Without a hint or override, the
-default overload cooldown is 15 seconds.
+`server_is_overloaded` records a transient model cooldown that follows the DL041 overload
+back-off and ignores the upstream hint.
 
 HTTP streams send SSE comments while recovering, and downstream WebSockets send pings.
 Managed SSE turns buffer the upstream handshake up to the existing bootstrap limits. Native
@@ -3729,6 +3747,37 @@ Model listings derive a human-readable display name when the model has no config
 **Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
 
 **Last updated:** 2026-12-10
+
+### DL091 — Report cooldowns past dead credentials
+
+When no credential can serve a request, CPA returns the cooldown error (HTTP 429,
+`model_cooldown`, the reset in the message and `Retry-After`, and the Claude
+`Anthropic-Ratelimit-Unified-*` headers) only when every candidate is cooling down.
+Upstream returned a generic 503 `auth_unavailable` with no reset time as soon as one
+other candidate was blocked for another reason. The fork sets dead credentials
+aside first: disabled credentials and credentials whose latest failure for the model
+was 401 or 403. If every remaining credential is cooling down, the cooldown error
+is returned with the earliest reset among them. The pool cooldown annotation also
+skips dead credentials, so a 401 retry timer no longer replaces the real reset.
+This covers the scheduler fast path, the mixed-provider path and the legacy
+candidate loop.
+
+In production, a Claude pool with quota-cooled credentials plus one unauthorized
+credential returned the 503 without a reset, so Claude Code showed "This request
+would exceed your account's rate limit" with no reset time.
+
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
+(`isDeadSelectionCandidate`), `sdk/cliproxy/auth/conductor_selection.go`,
+`sdk/cliproxy/auth/scheduler.go` and
+`sdk/cliproxy/auth/conductor_dead_candidate_cooldown_test.go`.
+
+**Recorded validation:** On 2026-12-11,
+`TestExecuteReportsCooldownWhenOtherCandidatesAreDead` returned the 503
+`auth_unavailable` with `Retry-After: 1800` for the unauthorized cases before the
+change. After it, the scheduler and legacy paths return the cooldown error with the
+2-hour `Retry-After` and `Anthropic-Ratelimit-Unified-Reset`.
+
+**Last updated:** 2026-12-11
 
 ## Sync Checklist
 
