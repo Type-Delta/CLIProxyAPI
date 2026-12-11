@@ -3738,6 +3738,56 @@ Model listings derive a human-readable display name when the model has no config
 
 **Last updated:** 2026-12-10
 
+### DL091 — Analytics model aliases and history reprocessing
+
+Analytics model aliases let CPAUK record model variants under one model ID, for example
+`deepseek-v4.1-flash-eco` as `deepseek-v4.1-flash`, because they are the same model at the same
+price. They are separate from routing aliases (`oauth-model-alias`, provider `models[].alias`):
+they never change routing, only how usage is grouped and priced. Aliases live with the price book
+(`aggregate.PriceBook.ModelAliases`), persist in the ClickHouse pricing snapshot, and are managed
+through `model_aliases` on `GET`/`PUT /v8/management/analytics/pricing`; omitting the field from a
+`PUT` keeps the stored set, so rule-only writes cannot erase aliases. A pattern is an exact model
+ID or a `*` glob (no other wildcard syntax; `/` is ordinary). Exact patterns beat globs and
+provider-scoped aliases beat global ones; list order breaks ties. Validation caps the set at 500,
+rejects duplicates and pattern targets, and requires every target to resolve to itself under
+every named provider, so one resolution is final.
+
+Intake resolves the alias before pricing: the event's `model` holds the target and
+`model_original` keeps the observed ID, so pricing, grouping, leaderboards, filters, and missing
+prices all see one model. The reprice maintenance job becomes a reprocess. It re-aliases each raw
+event from its observed model, then prices it, so adding, changing, or removing an alias and
+reprocessing always converges; removing an alias restores raw events. After the raw pass, the
+ClickHouse store merges retained rollups whose buckets start in range: every affected bucket is
+restaged whole into one new generation with remapped models (re-summed totals, deduplicated request
+identities) and all heads are published in one block, so readers switch atomically and a failed
+stage leaves the old snapshot. Rollups keep no observed model, so this merge is permanent; summed
+`proxy_requests` per merged row can overcount a request that retried across two merged variants,
+while exact request counts still come from deduplicated request identities. Dry runs report
+`before_model` in the change groups and `rollup_changes`/`rollup_buckets` without writing.
+`all_history: true` reprocesses every event and rollup over one fixed range, so resumes find their
+checkpoint. The resume digest includes aliases only when some exist, keeping older checkpoints valid.
+The legacy SQLite store (an import source only) neither stores nor applies aliases.
+
+**Implementation evidence:** `internal/cpauk/aggregate/{model_alias.go,pricing.go}`,
+`internal/cpauk/model/event.go`, `internal/cpauk/backend/{types.go,reprice_diff.go}`,
+`internal/cpauk/chstore/{model_alias_rollups.go,reprice.go,write.go,pricing.go,pricing_discovery.go,store.go,backup.go,legacy_control.go}`,
+`internal/cpauk/maintenance/operations.go`,
+`internal/api/handlers/management/{analytics_pricing.go,analytics_events.go}`,
+`docs/analytics-operations.md`, `internal/agentdocs/management.md`; tests:
+`internal/cpauk/aggregate/model_alias_test.go`, `internal/cpauk/backend/reprice_diff_test.go`,
+`internal/cpauk/chstore/model_alias_test.go`, `internal/cpauk/maintenance/reprice_test.go`,
+`internal/api/handlers/management/{analytics_pricing_catalog_test.go,analytics_v2_test.go}`.
+
+**Recorded validation:** `TestModelAliasIntakeReprocessAndRollupMerge` runs against ClickHouse: a
+retained `flash-eco` bucket and raw `flash-eco` event merge into `flash` (the model dimension across
+retained and raw history returns one row with all four attempts), a dry run changes nothing, a
+second merge finds nothing, and removing the alias restores the raw event while the rollup stays
+merged. Replacing the remap with the stored model fails the test. Unit tests cover glob matching
+(including `/`), precedence, idempotent re-aliasing and reversal, chain and limit validation, model
+transitions in the change report, the PUT keep/clear contract, and the stable all-history range.
+
+**Last updated:** 2026-12-11
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.
