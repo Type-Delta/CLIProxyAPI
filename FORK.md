@@ -3633,15 +3633,20 @@ credential even though only Max and Pro Max subscriptions can use them. CPA
 filters Fable models out of non-Max Claude OAuth registrations before they enter
 the per-credential routing registry. Max, Pro Max, and API-key Claude
 credentials retain Fable routes, while ordinary Claude models remain available.
+The plan comes from a manual `plan_type` override when present, otherwise from
+the `organization_type` (`claude_max`) and `rate_limit_tier`
+(`default_claude_max_5x`, `default_claude_max_20x`) fields that Claude OAuth
+login records; Claude OAuth files have no `plan_type` of their own.
 
 **Implementation evidence:** `sdk/cliproxy/service_models.go` and
 `sdk/cliproxy/service_excluded_models_test.go`.
 
 **Recorded validation:** Registration tests verify that Pro OAuth credentials
 lose Fable routes, Max and Pro Max retain them, and API-key credentials retain
-their catalog behavior.
+their catalog behavior. OAuth cases with only `organization_type` and
+`rate_limit_tier` verify that Max 5x keeps Fable and Pro does not.
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-11
 
 ### DL084 — Preserve Antigravity stream quota retry hints
 
