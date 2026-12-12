@@ -42,6 +42,17 @@ func TestCopilotAutoEndpointFromAccountCatalog(t *testing.T) {
 	}
 }
 
+func TestCopilotAstra63UsesResponsesAndFusionOrder(t *testing.T) {
+	const modelID = "gpt-6.3-astra"
+	compat, ok := compatibility[modelID]
+	if !ok || compat.Endpoint != Responses {
+		t.Fatalf("%s compatibility = %+v, want Responses", modelID, compat)
+	}
+	if !slices.Contains(fusionPickerOrder, modelID) {
+		t.Fatalf("fusion picker order does not include %s", modelID)
+	}
+}
+
 func TestResolveAccountEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name, entry, want string

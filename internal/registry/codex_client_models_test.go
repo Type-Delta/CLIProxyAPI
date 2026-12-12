@@ -54,6 +54,39 @@ func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testin
 	}
 }
 
+func TestEmbeddedCodexClientModelsCatalogIncludesAstra63FullContextWindow(t *testing.T) {
+	data, _ := GetCodexClientModelsSnapshot()
+	var payload codexClientModelsPayload
+	if err := json.Unmarshal(data, &payload); err != nil {
+		t.Fatalf("unmarshal embedded catalog: %v", err)
+	}
+
+	var model map[string]any
+	for _, candidate := range payload.Models {
+		if candidate["slug"] == "gpt-6.3-astra" {
+			if model != nil {
+				t.Fatal("embedded catalog contains duplicate gpt-6.3-astra entries")
+			}
+			model = candidate
+		}
+	}
+	if model == nil {
+		t.Fatal("embedded catalog missing gpt-6.3-astra")
+	}
+	if got, ok := model["context_window"].(float64); !ok || got != 1050000 {
+		t.Fatalf("gpt-6.3-astra context_window = %v, want 1050000", model["context_window"])
+	}
+	if got, ok := model["max_context_window"].(float64); !ok || got != 1050000 {
+		t.Fatalf("gpt-6.3-astra max_context_window = %v, want 1050000", model["max_context_window"])
+	}
+	if got, ok := model["minimal_client_version"].(string); !ok || got != "0.177.0" {
+		t.Fatalf("gpt-6.3-astra minimal_client_version = %v, want 0.177.0", model["minimal_client_version"])
+	}
+	if supported, _ := model["supported_in_api"].(bool); !supported {
+		t.Fatal("gpt-6.3-astra is not marked supported_in_api")
+	}
+}
+
 func TestValidateCodexClientModelsJSON(t *testing.T) {
 	validDefault := testCodexClientModel("gpt-5.5", 1)
 	validOther := testCodexClientModel("gpt-5.6-sol", 2)

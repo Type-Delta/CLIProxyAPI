@@ -599,6 +599,33 @@
       }
     },
     {
+      "id": "gpt-6.3-astra",
+      "object": "model",
+      "owned_by": "copilot",
+      "type": "copilot",
+      "display_name": "GPT-6.3 Astra",
+      "context_length": 1050000,
+      "inputTokenLimit": 922000,
+      "outputTokenLimit": 128000,
+      "max_completion_tokens": 128000,
+      "supportedInputModalities": [
+        "text",
+        "image"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      }
+    },
+    {
       "id": "gpt-6.2-astra",
       "object": "model",
       "owned_by": "copilot",
@@ -3874,6 +3901,38 @@
   ],
   "codex-team": [
     {
+      "id": "gpt-6.3-astra",
+      "object": "model",
+      "created": 1797033600,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.3 Astra",
+      "version": "gpt-6.3",
+      "description": "GPT-6.3 Astra for complex coding and professional work.",
+      "context_length": 1050000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
       "id": "gpt-6.2-astra",
       "object": "model",
       "created": 1794942000,
@@ -4262,6 +4321,38 @@
   ],
   "codex-plus": [
     {
+      "id": "gpt-6.3-astra",
+      "object": "model",
+      "created": 1797033600,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.3 Astra",
+      "version": "gpt-6.3",
+      "description": "GPT-6.3 Astra for complex coding and professional work.",
+      "context_length": 1050000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
+    {
       "id": "gpt-6.2-astra",
       "object": "model",
       "created": 1794942000,
@@ -4649,6 +4740,38 @@
     }
   ],
   "codex-pro": [
+    {
+      "id": "gpt-6.3-astra",
+      "object": "model",
+      "created": 1797033600,
+      "owned_by": "openai",
+      "type": "openai",
+      "display_name": "GPT 6.3 Astra",
+      "version": "gpt-6.3",
+      "description": "GPT-6.3 Astra for complex coding and professional work.",
+      "context_length": 1050000,
+      "max_completion_tokens": 128000,
+      "supported_parameters": [
+        "tools"
+      ],
+      "thinking": {
+        "levels": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "supportedInputModalities": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "supportedOutputModalities": [
+        "text"
+      ]
+    },
     {
       "id": "gpt-6.2-astra",
       "object": "model",

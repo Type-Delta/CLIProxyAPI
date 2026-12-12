@@ -3779,6 +3779,66 @@ change. After it, the scheduler and legacy paths return the cooldown error with 
 
 **Last updated:** 2026-12-11
 
+### DL092 — Management ban accounting and late telemetry capture safety
+
+Management authentication counts only wrong non-empty credentials as failed logins. Missing
+management keys still return `401`, but they do not consume the five-attempt budget or extend an
+existing ban, so unauthenticated discovery, Redis protocol probes, and revoked internal clients
+cannot lock out an address by omission. Wrong non-empty keys retain the existing five-attempt,
+30-minute IP ban, including the cached-secret short-circuit while banned. Management auth failures
+are logged with the resolved client IP, user agent, HTTP method and path when available, the public
+failure reason, and the active ban expiry. Logs never include the supplied management key or request
+query string. Client-IP resolution continues to use the global `server.trusted-proxies` setting, so
+operators behind a reverse proxy can log and ban the original client instead of the proxy.
+
+`TelemetryCapture` becomes read-only after `Finish`. Late response metadata, chunks, timelines,
+errors, secrets, or attempts from asynchronous stream and WebSocket callbacks are ignored instead of
+indexing the cleared spool slots that previously caused a panic or mutating an already published
+attempt. Repeated `Finish` calls return the original attempt slice without reopening the capture.
+
+**Implementation evidence:** `internal/api/handlers/management/handler.go` and
+`internal/api/handlers/management/handler_test.go` cover missing-key accounting, wrong-key bans,
+structured denial logs, resolved proxy IPs, and key-free log fields. `internal/logging/telemetry_capture.go`
+and `internal/logging/telemetry_regression_test.go` cover all late mutators after `Finish`.
+`docs/management-api-v8.md` and `config.example.yaml` document trusted-proxy resolution,
+management ban use, and restart behavior.
+
+**Recorded validation:** On 2026-12-12, the late-capture regression panicked before the guard with
+`index out of range [0] with length 0` in `TelemetryCapture.Chunk` and passes after it. The missing-key
+regression reached a 403 ban on its sixth attempt before the accounting fix and now allows a valid key
+after ten missing credentials. Focused management handler and logging tests pass, including forwarded
+client IP and user-agent assertions for both invalid-key and active-ban logs.
+
+**Last updated:** 2026-12-12
+
+### DL093 — GPT-6.3 Astra publishes its full context window
+
+The fork's static catalog includes GPT-6.3 Astra in both the Copilot CAPI models and the Codex Team, Plus,
+and Pro catalogs. The model publishes its full 1,050,000-token context window, 922,000-token input limit,
+and 128,000-token output limit. Existing Copilot compatibility routing treats it as a Responses model with
+medium/default effort, and the Copilot Fusion picker orders it with the current Astra family.
+
+The embedded Codex client catalog provides a dedicated GPT-6.3 Astra template for Codex clients 0.177.0
+and later. Both `context_window` and `max_context_window` are 1,050,000, so Codex resolves compaction and
+the client UI against the full window instead of the smaller context value used by upstream's fetched
+catalog. The model retains Responses Lite, websocket preference, parallel tool calls, search-tool support,
+the priority service tier, and the modern reasoning levels. The Codex model fetcher defaults to client
+0.177.1 so a future catalog refresh requests the metadata that includes this model.
+
+**Implementation evidence:** `internal/registry/models/models.json`,
+`internal/registry/models/codex_client_models.json`, `internal/auth/copilot/{compat.json,fusion.go}`,
+and `cmd/fetch_codex_models/main.go`. Regression coverage is in
+`internal/registry/{model_definitions_test.go,codex_client_models_test.go}`,
+`internal/auth/copilot/catalog_test.go`, and `internal/client/codex/models/models_test.go`.
+
+**Recorded validation:** On 2026-12-12, the focused registry, Copilot, Codex client-model, and model-fetcher
+packages pass. The registry tests assert the 1,050,000-token context in every Codex plan tier and Copilot,
+the embedded catalog test rejects a missing, duplicate, or undersized GPT-6.3 template, and the client
+model test verifies that a 0.177.3 Codex response advertises 1,050,000 for both context fields. The required
+`go build -o test-output ./cmd/server && unlink test-output` compile check passes.
+
+**Last updated:** 2026-12-12
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

@@ -537,6 +537,30 @@ func TestCodexClientModelsResponseAppliesMaxContextLengthOverride(t *testing.T) 
 	}
 }
 
+func TestCodexClientModelsResponseIncludesAstra63FullContextWindow(t *testing.T) {
+	const modelID = "gpt-6.3-astra"
+	const wantContext = 1050000
+
+	resp := BuildResponseForClient([]map[string]any{{"id": modelID}}, nil, false, "0.177.3")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want one model", resp["models"])
+	}
+	model := models[0]
+	if got := stringModelValue(model, "slug"); got != modelID {
+		t.Fatalf("slug = %q, want %q", got, modelID)
+	}
+	if got := intModelValue(model, "context_window"); got != wantContext {
+		t.Fatalf("context_window = %d, want %d", got, wantContext)
+	}
+	if got := intModelValue(model, "max_context_window"); got != wantContext {
+		t.Fatalf("max_context_window = %d, want %d", got, wantContext)
+	}
+	if got := stringModelValue(model, "minimal_client_version"); got != "0.177.0" {
+		t.Fatalf("minimal_client_version = %q, want 0.177.0", got)
+	}
+}
+
 func TestCodexClientModelsResponseMapsMaxCompletionTokensToMaxTokens(t *testing.T) {
 	const wantTemplateLimit = 64000
 	const wantSynthesizedLimit = 32000

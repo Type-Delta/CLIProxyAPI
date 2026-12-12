@@ -473,6 +473,13 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 		snapshot := h.managementAuthSnapshot()
 		scope, allowed, statusCode, errMsg := h.checkManagementScopeWithSnapshot(snapshot, clientIP, localClient, providedManagementKey(c), true)
 		if !allowed {
+			userAgent, method, path := "", "", ""
+			if c.Request != nil {
+				userAgent = c.Request.UserAgent()
+				method = c.Request.Method
+				path = c.Request.URL.Path
+			}
+			h.logManagementAuthFailure(clientIP, userAgent, method, path, statusCode, errMsg)
 			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
 			return
 		}
@@ -553,10 +560,52 @@ func (h *Handler) managementAuthSnapshot() managementAuthConfig {
 // It mirrors the behaviour of Middleware() so non-HTTP callers can reuse the same logic.
 func (h *Handler) AuthenticateManagementKey(clientIP string, localClient bool, provided string) (bool, int, string) {
 	scope, allowed, status, message := h.authenticateManagementScope(clientIP, localClient, provided)
+	if !allowed {
+		h.logManagementAuthFailure(clientIP, "", "", "", status, message)
+	}
 	if allowed && scope != config.ManagementScopeFullAccess {
 		return false, http.StatusForbidden, "full-access management key required"
 	}
 	return allowed, status, message
+}
+
+// logManagementAuthFailure records only request metadata and the public failure reason.
+// The supplied management key is never passed here or written to logs.
+func (h *Handler) logManagementAuthFailure(clientIP, userAgent, method, path string, statusCode int, reason string) {
+	fields := log.Fields{
+		"status": statusCode,
+		"reason": reason,
+	}
+	if clientIP = strings.TrimSpace(clientIP); clientIP != "" {
+		fields["client_ip"] = clientIP
+	}
+	if userAgent = strings.TrimSpace(userAgent); userAgent != "" {
+		const maxUserAgentLogBytes = 512
+		if len(userAgent) > maxUserAgentLogBytes {
+			userAgent = userAgent[:maxUserAgentLogBytes]
+		}
+		fields["user_agent"] = userAgent
+	}
+	if method != "" {
+		fields["method"] = method
+	}
+	if path != "" {
+		fields["path"] = path
+	}
+	if h != nil {
+		now := time.Now()
+		h.attemptsMu.Lock()
+		if ai := h.failedAttempts[clientIP]; ai != nil && now.Before(ai.blockedUntil) {
+			fields["blocked_until"] = ai.blockedUntil.UTC().Format(time.RFC3339)
+		}
+		h.attemptsMu.Unlock()
+	}
+	entry := log.WithFields(fields)
+	if reason == "missing management key" {
+		entry.Debug("management authentication failed")
+		return
+	}
+	entry.Warn("management authentication failed")
 }
 
 func (h *Handler) authenticateManagementScope(clientIP string, localClient bool, provided string) (string, bool, int, string) {
@@ -639,7 +688,8 @@ func (h *Handler) checkManagementScopeWithSnapshot(cfg managementAuthConfig, cli
 	}
 
 	if provided == "" {
-		fail()
+		// Missing credentials are common for unauthenticated discovery and protocol
+		// probes. Only a wrong non-empty key is evidence of a failed login attempt.
 		return "", false, http.StatusUnauthorized, "missing management key"
 	}
 

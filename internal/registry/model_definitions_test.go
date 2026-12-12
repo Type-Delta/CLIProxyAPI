@@ -73,6 +73,56 @@ func TestCodexConfigurationUpdateCapability(t *testing.T) {
 	}
 }
 
+func TestCodexTiersIncludeAstra63FullContextWindow(t *testing.T) {
+	const modelID = "gpt-6.3-astra"
+	const wantContext = 1050000
+
+	for _, tier := range []struct {
+		name   string
+		models func() []*ModelInfo
+	}{
+		{name: "team", models: GetCodexTeamModels},
+		{name: "plus", models: GetCodexPlusModels},
+		{name: "pro", models: GetCodexProModels},
+	} {
+		t.Run(tier.name, func(t *testing.T) {
+			model := findModelInfo(tier.models(), modelID)
+			if model == nil {
+				t.Fatalf("%s is missing", modelID)
+			}
+			if model.ContextLength != wantContext {
+				t.Fatalf("%s context_length = %d, want %d", modelID, model.ContextLength, wantContext)
+			}
+			if model.MaxCompletionTokens != 128000 {
+				t.Fatalf("%s max_completion_tokens = %d, want 128000", modelID, model.MaxCompletionTokens)
+			}
+			if !reflect.DeepEqual(model.SupportedInputModalities, []string{"text", "image", "audio"}) {
+				t.Fatalf("%s input modalities = %#v, want text/image/audio", modelID, model.SupportedInputModalities)
+			}
+		})
+	}
+}
+
+func TestCopilotModelsIncludeAstra63FullContextWindow(t *testing.T) {
+	const modelID = "gpt-6.3-astra"
+	model := findModelInfo(GetCopilotModels(), modelID)
+	if model == nil {
+		t.Fatalf("%s is missing", modelID)
+	}
+	if model.ContextLength != 1050000 || model.InputTokenLimit != 922000 {
+		t.Fatalf("%s context/input limits = %d/%d, want 1050000/922000", modelID, model.ContextLength, model.InputTokenLimit)
+	}
+}
+
+func findModelInfo(models []*ModelInfo, id string) *ModelInfo {
+	for _, model := range models {
+		if model != nil && model.ID == id {
+			return model
+		}
+	}
+	return nil
+}
+
 func TestModelTableDecisionsDeclaration(t *testing.T) {
 	model := LookupStaticModelInfoByChannel("gpt-6-luna-decisions", "copilot")
 	if model == nil || !model.SupportsDecisions {

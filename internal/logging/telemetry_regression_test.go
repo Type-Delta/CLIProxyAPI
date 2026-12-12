@@ -1,6 +1,8 @@
 package logging
 
 import (
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,42 @@ func TestTelemetryAttemptSpoolsLazily(t *testing.T) {
 	entries, _ = os.ReadDir(dir)
 	if len(entries) != 0 {
 		t.Fatal("spools not cleaned")
+	}
+}
+
+func TestTelemetryCaptureLateCallsAfterFinishAreIgnored(t *testing.T) {
+	dir := t.TempDir()
+	capture := NewTelemetryCapture(dir)
+	capture.StartAttempt(record.Attempt{URL: "https://example.test/path", Method: http.MethodPost})
+	capture.Metadata(http.StatusOK, http.Header{"Content-Type": {"application/json"}})
+	capture.Chunk([]byte("before-finish"))
+	capture.Timeline([]byte("before-finish-timeline"))
+
+	got := capture.Finish()
+	if len(got) != 1 {
+		t.Fatalf("Finish() returned %d attempts, want 1", len(got))
+	}
+
+	// WebSocket and stream callbacks can outlive the request and arrive after Finish.
+	capture.Metadata(http.StatusInternalServerError, http.Header{"Content-Type": {"text/plain"}})
+	capture.Chunk([]byte("late-response"))
+	capture.Timeline([]byte("late-timeline"))
+	capture.Error(errors.New("late error"))
+	capture.StartAttempt(record.Attempt{URL: "https://example.test/late"})
+
+	again := capture.Finish()
+	if len(again) != 1 {
+		t.Fatalf("second Finish() returned %d attempts, want the original 1", len(again))
+	}
+	if again[0].Status != http.StatusOK || string(again[0].Response) != "before-finish" || string(again[0].WebsocketTimeline) != "before-finish-timeline" || len(again[0].Errors) != 0 {
+		t.Fatalf("late calls mutated finished capture: %+v", again[0])
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("late calls created %d capture entries", len(entries))
 	}
 }
 func TestRenderedRequestErrors(t *testing.T) {

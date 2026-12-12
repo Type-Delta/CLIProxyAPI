@@ -15,6 +15,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	log "github.com/sirupsen/logrus"
+	"github.com/sirupsen/logrus/hooks/test"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -44,6 +46,101 @@ func TestAuthenticateManagementKey_LocalhostIPBan_BlocksCorrectKeyDuringBan(t *t
 	}
 	if !strings.HasPrefix(errMsg, "IP banned due to too many failed attempts. Try again in") {
 		t.Fatalf("unexpected banned message: %q", errMsg)
+	}
+}
+
+func TestAuthenticateManagementKey_MissingKeyDoesNotCountTowardBan(t *testing.T) {
+	h := &Handler{
+		cfg:            &config.Config{},
+		failedAttempts: make(map[string]*attemptInfo),
+		envSecret:      "test-secret",
+	}
+
+	for i := 0; i < 10; i++ {
+		allowed, statusCode, errMsg := h.AuthenticateManagementKey("127.0.0.1", true, "")
+		if allowed || statusCode != http.StatusUnauthorized || errMsg != "missing management key" {
+			t.Fatalf("missing attempt %d = (%v, %d, %q), want (false, 401, missing management key)", i+1, allowed, statusCode, errMsg)
+		}
+	}
+	if allowed, statusCode, errMsg := h.AuthenticateManagementKey("127.0.0.1", true, "test-secret"); !allowed {
+		t.Fatalf("valid key after missing attempts = (%v, %d, %q), want allowed", allowed, statusCode, errMsg)
+	}
+}
+
+func TestMiddlewareLogsResolvedAuthFailures(t *testing.T) {
+	hook := test.NewLocal(log.StandardLogger())
+	defer hook.Reset()
+
+	h := &Handler{
+		cfg:            &config.Config{RemoteManagement: config.RemoteManagement{AllowRemote: true}},
+		failedAttempts: make(map[string]*attemptInfo),
+		envSecret:      "test-secret",
+	}
+	engine := gin.New()
+	if err := engine.SetTrustedProxies([]string{"192.0.2.0/24"}); err != nil {
+		t.Fatalf("SetTrustedProxies: %v", err)
+	}
+	engine.GET("/v8/management/config", h.Middleware(), func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	serve := func(key string, withQuery bool) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		url := "/v8/management/config"
+		if withQuery {
+			url += "?secret=must-not-log"
+		}
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.RemoteAddr = "192.0.2.10:43123"
+		req.Header.Set("X-Forwarded-For", "203.0.113.8")
+		req.Header.Set("User-Agent", "management-test/1.0")
+		req.Header.Set("X-Management-Key", key)
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	assertFailureLog := func(reasonPrefix string) *log.Entry {
+		entry := hook.LastEntry()
+		if entry == nil || entry.Level != log.WarnLevel || entry.Message != "management authentication failed" {
+			t.Fatalf("log entry = %+v", entry)
+		}
+		if got := entry.Data["client_ip"]; got != "203.0.113.8" {
+			t.Fatalf("client_ip = %v, want resolved forwarded client IP", got)
+		}
+		if got := entry.Data["user_agent"]; got != "management-test/1.0" {
+			t.Fatalf("user_agent = %v", got)
+		}
+		reason, _ := entry.Data["reason"].(string)
+		if !strings.HasPrefix(reason, reasonPrefix) {
+			t.Fatalf("reason = %q, want prefix %q", reason, reasonPrefix)
+		}
+		return entry
+	}
+
+	if rec := serve("wrong-secret", true); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid key status = %d, want 401", rec.Code)
+	}
+	assertFailureLog("invalid management key")
+	for i := 2; i <= 5; i++ {
+		if rec := serve(fmt.Sprintf("wrong-secret-%d", i), false); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i, rec.Code)
+		}
+	}
+	rec := serve("wrong-secret-6", false)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("banned status = %d, want 403", rec.Code)
+	}
+	entry := assertFailureLog("IP banned due to too many failed attempts. Try again in")
+	if _, ok := entry.Data["blocked_until"]; !ok {
+		t.Fatalf("missing blocked_until: %+v", entry.Data)
+	}
+	for _, logged := range hook.AllEntries() {
+		rendered := fmt.Sprint(logged.Data)
+		for _, secret := range []string{"wrong-secret", "must-not-log"} {
+			if strings.Contains(rendered, secret) {
+				t.Fatalf("auth log leaked %q: %s", secret, rendered)
+			}
+		}
 	}
 }
 

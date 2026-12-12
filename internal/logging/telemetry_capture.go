@@ -22,6 +22,7 @@ type TelemetryCapture struct {
 	responses []*FileBodySource
 	timelines []*FileBodySource
 	secrets   []string
+	finished  bool
 }
 
 func NewTelemetryCapture(dir string) *TelemetryCapture { return &TelemetryCapture{dir: dir} }
@@ -58,6 +59,9 @@ func (c *TelemetryCapture) AddSecret(secret string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.finished {
+		return
+	}
 	c.secrets = append(c.secrets, secret)
 }
 func (c *TelemetryCapture) redact(message string) string {
@@ -75,6 +79,9 @@ func (c *TelemetryCapture) Redact(message string) string {
 func (c *TelemetryCapture) StartAttempt(a record.Attempt) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.finished {
+		return
+	}
 	if parsed, err := url.Parse(a.URL); err == nil {
 		for key, values := range parsed.Query() {
 			for _, value := range values {
@@ -108,7 +115,7 @@ func (c *TelemetryCapture) StartAttempt(a record.Attempt) {
 func (c *TelemetryCapture) Metadata(status int, headers http.Header) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.attempts) == 0 {
+	if c.finished || len(c.attempts) == 0 {
 		return
 	}
 	a := &c.attempts[len(c.attempts)-1]
@@ -121,7 +128,7 @@ func (c *TelemetryCapture) Metadata(status int, headers http.Header) {
 func (c *TelemetryCapture) Chunk(chunk []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.attempts) == 0 {
+	if c.finished || len(c.attempts) == 0 {
 		return
 	}
 	i := len(c.attempts) - 1
@@ -144,7 +151,7 @@ func (c *TelemetryCapture) Error(err error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.attempts) > 0 {
+	if !c.finished && len(c.attempts) > 0 {
 		i := len(c.attempts) - 1
 		if c.attempts[i].ResponseAt.IsZero() {
 			c.attempts[i].ResponseAt = time.Now()
@@ -155,7 +162,7 @@ func (c *TelemetryCapture) Error(err error) {
 func (c *TelemetryCapture) Timeline(data []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.attempts) == 0 {
+	if c.finished || len(c.attempts) == 0 {
 		return
 	}
 	i := len(c.attempts) - 1
@@ -173,6 +180,9 @@ func (c *TelemetryCapture) Timeline(data []byte) {
 func (c *TelemetryCapture) Finish() []record.Attempt {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.finished {
+		return c.attempts
+	}
 	for i := range c.attempts {
 		for j := range c.attempts[i].Errors {
 			c.attempts[i].Errors[j] = c.redact(c.attempts[i].Errors[j])
@@ -202,5 +212,6 @@ func (c *TelemetryCapture) Finish() []record.Attempt {
 	}
 	c.responses = nil
 	c.timelines = nil
+	c.finished = true
 	return c.attempts
 }

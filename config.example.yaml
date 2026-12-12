@@ -56,6 +56,7 @@ server:
 
   # IP addresses or CIDRs of proxies allowed to supply forwarded client IP headers.
   # An empty list (the default) does not trust forwarded headers. Restart after changing this setting.
+  # Client-IP metadata and management API IP bans use the resolved address.
   trusted-proxies: []
   # Example:
   # trusted-proxies:

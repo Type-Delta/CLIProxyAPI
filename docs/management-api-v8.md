@@ -19,6 +19,13 @@ Send `Authorization: Bearer <management-key>` or `X-Management-Key: <management-
 OAuth callbacks validate a pending login state and do not require a management-key
 header. Home mode disables local management endpoints for both versions.
 
+IP bans use CPA's resolved client address. When CPA is behind a reverse proxy, list
+only that proxy's immediate IP addresses or CIDRs in `server.trusted-proxies`; CPA
+then trusts forwarded client-IP headers from those peers. If the proxy is not
+trusted, forwarded headers are ignored and all proxied callers share the proxy's
+ban bucket. Restart CPA after changing the list, and do not trust public or broad
+ranges that can accept connections from untrusted clients.
+
 Authenticated management responses include `X-CPA-SERVER-ID` when an identity
 is available, including on v0 routes that use the management key. Cross-origin
 clients can read the header. Authentication failures, CORS preflights, OAuth
