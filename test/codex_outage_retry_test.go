@@ -57,7 +57,9 @@ func TestCodexOutageRetriesOnOneResponsesConnection(t *testing.T) {
 	}
 }
 
-func TestCodexOutageKeepsConnectionAliveDuringLongHint(t *testing.T) {
+// Overload is per-request load shedding, so a long provider hint is ignored:
+// the stream stays alive and CPA retries after the short overload back-off.
+func TestCodexOutageRetriesSoonDespiteLongOverloadHint(t *testing.T) {
 	restore := handlers.SetContinuityKeepAliveIntervalForTest(10 * time.Millisecond)
 	defer restore()
 	var attempts atomic.Int32
@@ -76,12 +78,16 @@ func TestCodexOutageKeepsConnectionAliveDuringLongHint(t *testing.T) {
 	}
 	auth, _ := manager.GetByID("codex-outage")
 	state := auth.ModelStates["gpt-5.4"]
-	if auth.Quota.Exceeded || state == nil || state.Quota.Exceeded || time.Until(state.NextRetryAfter) < 5*time.Minute {
-		t.Fatalf("expected a model overload cooldown without quota exhaustion, got %+v", state)
+	if auth.Quota.Exceeded || state == nil || state.Quota.Exceeded || time.Until(state.NextRetryAfter) > 5*time.Second {
+		t.Fatalf("expected a short model overload cooldown without quota exhaustion, got %+v", state)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for attempts.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
 	}
 	cancel()
-	if attempts.Load() != 1 {
-		t.Fatalf("retried before Retry-After elapsed, attempts=%d", attempts.Load())
+	if attempts.Load() < 2 {
+		t.Fatalf("did not retry within the overload back-off, attempts=%d", attempts.Load())
 	}
 }
 

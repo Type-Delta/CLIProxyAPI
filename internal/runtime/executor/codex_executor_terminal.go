@@ -412,8 +412,11 @@ func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header,
 	return err
 }
 
-// normalizeCodexCapacityError presents all transient capacity failures using
-// the retryable Responses error contract understood by Codex clients.
+// normalizeCodexCapacityError presents transient capacity failures using the
+// retryable Responses error contract understood by Codex clients. Server
+// overload keeps service_unavailable_error/server_is_overloaded, which Codex
+// clients retry natively, so it is not mistaken for quota exhaustion; the
+// other capacity codes become rate_limit_error/rate_limit_exceeded.
 func normalizeCodexCapacityError(errorBody []byte) []byte {
 	if !isCodexCapacityError(errorBody) {
 		return errorBody
@@ -428,9 +431,13 @@ func normalizeCodexCapacityError(errorBody []byte) []byte {
 	if message == "" {
 		message = "The Codex service is temporarily at capacity. Please try again later."
 	}
+	errType, errCode := "rate_limit_error", "rate_limit_exceeded"
+	if isCodexServerOverloadedError(errorBody) {
+		errType, errCode = "service_unavailable_error", "server_is_overloaded"
+	}
 	doc := ojson.NewDocString(`{"error":{}}`)
-	_ = doc.Set("error.type", "rate_limit_error")
-	_ = doc.Set("error.code", "rate_limit_exceeded")
+	_ = doc.Set("error.type", errType)
+	_ = doc.Set("error.code", errCode)
 	_ = doc.Set("error.message", message)
 	return doc.Bytes()
 }

@@ -41,6 +41,15 @@ func TestRepriceDryRunCommitAndResumeCheckpoint(t *testing.T) {
 	if dryRun.Matched != 2 || dryRun.Updated != 0 || dryRun.Checkpoint == "" || dryRun.Completed {
 		t.Fatalf("dry-run result = %+v", dryRun)
 	}
+	if len(dryRun.Changes) != 1 {
+		t.Fatalf("dry-run changes = %+v", dryRun.Changes)
+	}
+	if change := dryRun.Changes[0]; change.Events != 1 || change.Model != "model-v2" ||
+		change.BeforeRuleID != "" || change.AfterRuleID != "reprice-v2" ||
+		change.BeforeCost != 0 || change.AfterCost != 200_000 ||
+		change.BeforeUnpricedTokens != 200 || change.AfterUnpricedTokens != 0 {
+		t.Fatalf("dry-run change = %+v", change)
+	}
 	assertStoredPricing(t, database, events[0].AttemptID, false)
 
 	options.DryRun = false
@@ -61,6 +70,13 @@ func TestRepriceDryRunCommitAndResumeCheckpoint(t *testing.T) {
 	}
 	for _, event := range events {
 		assertStoredPricing(t, database, event.AttemptID, true)
+	}
+	settled, err := database.Reprice(ctx, RepriceOptions{Range: options.Range, DryRun: true, ChunkSize: 10}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !settled.Completed || len(settled.Changes) != 0 {
+		t.Fatalf("dry run after reprice should report no changes: %+v", settled)
 	}
 }
 

@@ -37,7 +37,9 @@ func TestGetRoutingCredentialsIsSecretFreeAndComplete(t *testing.T) {
 			Provider:      "codex",
 			Label:         "failing account",
 			Status:        coreauth.StatusError,
-			StatusMessage: "refresh-failure-private-detail",
+			StatusMessage: "refresh failed: Bearer sk-routing-message-secret",
+			LastError:     &coreauth.Error{Code: "invalid_grant", Message: "token=sk-routing-error-secret rejected", HTTPStatus: http.StatusUnauthorized},
+			Metadata:      map[string]any{"email": "failing@example.com"},
 		},
 		{
 			ID:       "api-key-auth",
@@ -49,6 +51,7 @@ func TestGetRoutingCredentialsIsSecretFreeAndComplete(t *testing.T) {
 			Attributes: map[string]string{
 				coreauth.AttributeAuthKind: coreauth.AuthKindAPIKey,
 				coreauth.AttributeAPIKey:   "upstream-api-key-secret",
+				"base_url":                 "https://user:base-url-password@api.example.test/v1?key=base-url-query-secret#frag",
 				"priority":                 "7",
 				coreauth.AttributeWeight:   "3",
 			},
@@ -84,10 +87,23 @@ func TestGetRoutingCredentialsIsSecretFreeAndComplete(t *testing.T) {
 	if body.Credentials[2].ID != "api-key-auth" || body.Credentials[2].Kind != "api-key" || !body.Credentials[2].Disabled || body.Credentials[2].Priority != 7 || body.Credentials[2].Weight != 3 || body.Credentials[2].Prefix != "team/" || body.Credentials[2].Status != string(coreauth.StatusDisabled) {
 		t.Fatalf("API-key credential = %+v", body.Credentials[2])
 	}
+	// Details match what the read-only /credentials list already reveals: the
+	// sanitized status message and OAuth email, never an API key or token.
+	failing := body.Credentials[1]
+	if failing.Account != "failing@example.com" || failing.ErrorCode != "invalid_grant" || failing.ErrorHTTPStatus != http.StatusUnauthorized ||
+		!strings.HasPrefix(failing.StatusMessage, "refresh failed: Bearer [redacted]") || !strings.Contains(failing.ErrorMessage, "rejected") {
+		t.Fatalf("error credential details = %+v", failing.routingCredentialDetail)
+	}
+	if body.Credentials[2].BaseURL != "https://api.example.test/v1" {
+		t.Fatalf("API-key base_url should keep only scheme, host, and path: %q", body.Credentials[2].BaseURL)
+	}
+	if body.Credentials[2].Account != "" {
+		t.Fatalf("API-key credential exposed an account: %+v", body.Credentials[2].routingCredentialDetail)
+	}
 	if len(body.ClientTypes) != 7 || body.ClientTypes[0] != "claude" || body.ClientTypes[6] != "generic" {
 		t.Fatalf("client types = %v", body.ClientTypes)
 	}
-	for _, secret := range []string{"refresh-failure-private-detail", `"status_message"`, `"statusMessage"`, "oauth-access-secret", "oauth-token-secret", "upstream-api-key-secret", `"attributes"`, `"metadata"`} {
+	for _, secret := range []string{"sk-routing-message-secret", "sk-routing-error-secret", "base-url-password", "base-url-query-secret", `"statusMessage"`, "oauth-access-secret", "oauth-token-secret", "upstream-api-key-secret", `"attributes"`, `"metadata"`} {
 		if strings.Contains(response.Body.String(), secret) {
 			t.Fatalf("routing credentials response exposed %q: %s", secret, response.Body.String())
 		}

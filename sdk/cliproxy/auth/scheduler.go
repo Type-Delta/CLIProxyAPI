@@ -946,7 +946,16 @@ func scheduledRecoveryAuths(entries []*scheduledAuth, predicate func(*scheduledA
 }
 
 // mixedUnavailableErrorLocked synthesizes the mixed-provider cooldown or unavailable error.
+// Dead candidates are set aside first so a pool whose recoverable credentials
+// are all cooling down still reports that cooldown and its reset time.
 func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
+	if err := s.mixedUnavailableErrorForLocked(providers, model, liveSchedulerPredicate(predicate, model)); isModelCooldownSelectionError(err) {
+		return err
+	}
+	return s.mixedUnavailableErrorForLocked(providers, model, predicate)
+}
+
+func (s *authScheduler) mixedUnavailableErrorForLocked(providers []string, model string, predicate func(*scheduledAuth) bool) error {
 	now := time.Now()
 	total := 0
 	cooldownCount := 0
@@ -1896,7 +1905,26 @@ func (m *modelScheduler) readyCountAtPriorityLocked(preferWebsocket bool, priori
 }
 
 // unavailableErrorLocked returns the correct unavailable or cooldown error for the shard.
+// Dead candidates are set aside first so a pool whose recoverable credentials
+// are all cooling down still reports that cooldown and its reset time.
 func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
+	if err := m.unavailableErrorForLocked(provider, model, liveSchedulerPredicate(predicate, model)); isModelCooldownSelectionError(err) {
+		return err
+	}
+	return m.unavailableErrorForLocked(provider, model, predicate)
+}
+
+// liveSchedulerPredicate narrows predicate to entries that can recover on their own.
+func liveSchedulerPredicate(predicate func(*scheduledAuth) bool, model string) func(*scheduledAuth) bool {
+	return func(entry *scheduledAuth) bool {
+		if predicate != nil && !predicate(entry) {
+			return false
+		}
+		return entry != nil && entry.state != scheduledStateDisabled && !isDeadSelectionCandidate(entry.auth, model)
+	}
+}
+
+func (m *modelScheduler) unavailableErrorForLocked(provider, model string, predicate func(*scheduledAuth) bool) error {
 	now := time.Now()
 	total, cooldownCount, unauthorizedCount, earliest := m.availabilitySummaryLocked(predicate)
 	_, _, _, authErr, _, _ := m.candidateErrorsLocked(model, predicate)

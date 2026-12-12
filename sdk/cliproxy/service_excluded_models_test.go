@@ -75,6 +75,7 @@ func TestRegisterModelsForAuth_ClaudeFableRequiresMaxPlan(t *testing.T) {
 	tests := []struct {
 		name      string
 		plan      string
+		metadata  map[string]any
 		wantFable bool
 		authKind  string
 	}{
@@ -82,6 +83,10 @@ func TestRegisterModelsForAuth_ClaudeFableRequiresMaxPlan(t *testing.T) {
 		{name: "max", plan: "max_20x", wantFable: true, authKind: coreauth.AuthKindOAuth},
 		{name: "pro max", plan: "pro max", wantFable: true, authKind: coreauth.AuthKindOAuth},
 		{name: "api key", plan: "", wantFable: true, authKind: coreauth.AuthKindAPIKey},
+		// Claude OAuth files record the plan as organization_type and rate_limit_tier, not plan_type.
+		{name: "oauth max 5x", metadata: map[string]any{"organization_type": "claude_max", "rate_limit_tier": "default_claude_max_5x"}, wantFable: true, authKind: coreauth.AuthKindOAuth},
+		{name: "oauth max org only", metadata: map[string]any{"organization_type": "claude_max"}, wantFable: true, authKind: coreauth.AuthKindOAuth},
+		{name: "oauth pro", metadata: map[string]any{"organization_type": "claude_pro", "rate_limit_tier": "default_claude_ai"}, wantFable: false, authKind: coreauth.AuthKindOAuth},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -93,6 +98,7 @@ func TestRegisterModelsForAuth_ClaudeFableRequiresMaxPlan(t *testing.T) {
 					"auth_kind": tt.authKind,
 					"plan_type": tt.plan,
 				},
+				Metadata: tt.metadata,
 			}
 			registry.UnregisterClient(auth.ID)
 			t.Cleanup(func() { registry.UnregisterClient(auth.ID) })

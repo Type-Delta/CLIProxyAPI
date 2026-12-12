@@ -448,6 +448,9 @@ type ModelState struct {
 	// provider-reported model quota. It is persisted in CooldownStateRecord.
 	scopedQuotaShadow     *ModelState `json:"-"`
 	scopedQuotaPropagated bool        `json:"-"`
+	// overloadLevel counts consecutive server_is_overloaded cooldowns so the
+	// next one backs off further. Runtime only; success resets it.
+	overloadLevel int `json:"-"`
 }
 
 func recentRequestBucketID(now time.Time) int64 {

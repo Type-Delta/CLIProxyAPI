@@ -65,7 +65,7 @@ func (m *Manager) codexStreamRetryDelay(ctx context.Context, opts cliproxyexecut
 		return max(codexStreamRetryMinDelay, wait), true
 	}
 
-	if hint := retryAfterFromError(err); hint != nil && *hint > 0 {
+	if hint := retryAfterFromError(err); hint != nil && *hint > 0 && !isServerOverloadedResultError(resultErrorFromError(err)) {
 		return max(codexStreamRetryMinDelay, *hint), true
 	}
 	return codexStreamRetryMinDelay, true

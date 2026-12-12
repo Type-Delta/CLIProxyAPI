@@ -1663,7 +1663,7 @@ failures. Each run made only two cached quota calls and completed all 24 request
 
 ### DL037 — Kiro static model definitions for OAuth exclusions
 
-`GET /v8/management/routing/model-definitions/kiro` returned `400 unknown channel`, so the CPAMC OAuth excluded-models editor showed Kiro as unsupported even though `oauth-excluded-models.kiro` filters Kiro's runtime models. The static channel lookup now serves the Claude catalog for `kiro`, the same list Kiro credentials register at runtime.
+`GET /v8/management/routing/model-definitions/kiro` returned `400 unknown channel`, so the CPAMC OAuth excluded-models editor showed Kiro as unsupported even though `oauth-excluded-models.kiro` filters Kiro's runtime models. The static channel lookup now serves the models Kiro credentials have registered at runtime. It first served the shared Claude catalog; DL072 replaced that with credential-scoped discovered registrations (`TestGetStaticModelDefinitionsByChannelServesDiscoveredKiroModels`).
 
 Credentials that only carry a `usage-probe` (for example Z.AI or OpenCode Go under `openai-compatibility`) remain unsupported there by design: they are API-key credentials, which `oauth-excluded-models` does not apply to. The bundled panel (CPAMC `5647a51`) therefore leaves them out of the OAuth excluded-models and model-alias pickers, and also carries the plan-weighted quota summary update.
 
@@ -1735,23 +1735,41 @@ tests pass, and the complete `internal/runtime/executor` package test suite pass
 
 **Last updated:** 2026-10-15
 
-### DL041 — Short Codex overload cooldown
+### DL041 — Short Codex overload back-off
 
-Codex `server_is_overloaded` responses use a 15-second credential/model cooldown
-when no upstream retry hint is provided. Other transient upstream errors retain
-the existing configurable cooldown, and an explicit retry hint still takes
-precedence. This lets a credential re-enter rotation quickly during a temporary
-OpenAI capacity spike without changing the broader transient-error policy.
+Codex `server_is_overloaded` is per-request load shedding: in production about 43%
+of attempts on the same credential and model within two seconds of an overload
+succeeded, while the upstream retry hint was 301–375 seconds. CPA therefore
+ignores that hint and cools the credential/model for 2 seconds, doubling on each
+consecutive overload up to 30 seconds. A success resets the step. The step lives
+on the in-memory model state and starts over after a restart. A configured
+`transient-error-cooldown-seconds` does not override it; `disable-cooling` and a
+negative value still disable it. Other transient errors keep their hint and the
+configurable cooldown.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go` and
-`sdk/cliproxy/auth/conductor_overrides_test.go`.
+Because every overload cooldown now fits inside `max-retry-interval`, requests
+that arrive while all credentials are overloaded wait and retry instead of
+failing immediately with `auth_unavailable`. DL081 Codex stream recovery no longer
+falls back to the overload hint either.
 
-**Recorded validation:** focused transient and Codex overload cooldown tests pass;
-the overload regression observes a 10-20 second deadline around the 15-second
-default while the existing generic transient test continues to observe about 60
-seconds.
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
+(`overloadBackoff`, `ModelState.applyOverloadBackoff`),
+`sdk/cliproxy/auth/conductor_codex_stream_retry.go`,
+`sdk/cliproxy/auth/conductor_overrides_test.go`,
+`internal/runtime/executor/codex_overload_retry_after_issue7600_test.go` and
+`test/codex_outage_retry_test.go`.
 
-**Last updated:** 2026-10-15
+**Recorded validation:** On 2026-12-11, `TestManager_MarkResult_CodexOverloadBackoff`
+observes 2, 4, 8, 16, 30 and 30 seconds for a 326-second hint, then 2 seconds after
+a success; it observed 5m26s before the change.
+`TestCodexOutageRetriesSoonDespiteLongOverloadHint` retries within the back-off
+while the SSE connection stays alive. A local server with two Codex API keys
+against a fake upstream that returned an in-stream overload with
+`retry-after: 300` until it recovered after about 22 seconds: before the change,
+a second request got a 503 `auth_unavailable` in 3 ms and the first waited
+302 seconds; after it, both returned 200 within 27–29 seconds.
+
+**Last updated:** 2026-12-11
 
 ### DL042 — Local-time compact analytics reads
 
@@ -2211,6 +2229,15 @@ snapshot after validating its arithmetic, rule, and source; ordinary intake igno
 pricing evidence, and missing or invalid snapshots are repriced. Historical rows keep a null
 snapshot.
 
+Reprice jobs report what they change. Both stores price every event in each chunk, including dry
+runs, and group events whose stored cost, rule, or unpriced tokens differ by provider, model, and
+rule transition (`backend.RepriceDiff`). The job result adds `changed_events`, `before_cost_usd`,
+`after_cost_usd`, `change_groups`, and `changes`: the 100 groups with the largest absolute cost
+change, each with event count, before/after rule IDs, costs, and unpriced tokens. Totals cover every
+changed event. Totals use checked nano-USD addition and fail the job instead of wrapping, matching
+event pricing's overflow handling. A dry run still writes nothing; CPAMC DL025 shows the result as a
+before/after preview.
+
 Session IDs are captured from the usage record or the client request metadata, bounded, and
 stored with a source prefix so namespaces cannot collide. Reads return the raw ID and its source
 separately, and identities derived by CPA (`derived`, `ctx`, `lcp`) are reported with the `derived` source. The
@@ -2225,6 +2252,8 @@ Upstream cached image/audio counts remain diagnostic subcounts of cache-read tok
 `internal/cpauk/aggregate/{pricing.go,pricing_snapshot.go}`,
 `internal/cpauk/model/{pricing_breakdown.go,session_identity.go}`,
 `internal/cpauk/collector/adapter.go`, `internal/cpauk/store/{write.go,reprice.go,query.go}`,
+`internal/cpauk/backend/reprice_diff.go`, `internal/cpauk/chstore/reprice.go`,
+`internal/cpauk/maintenance/operations.go`,
 and `internal/api/handlers/management/analytics_events.go`. The Codex tier option is mapped in `internal/config/config_v8.go` and passed through `internal/api/analytics_options.go` and `internal/cpauk/{config.go,service.go}`. `internal/cpauk/collector/adapter_test.go` covers `Adapter.HandleUsage` through sanitization and pricing, returned versus outbound precedence, client-only fallback, the opt-in Codex override, other-provider isolation, and raw-tier preservation. `internal/cpauk/service_test.go` covers switching the policy on and off through hot reload.
 
 **Recorded validation:** regression tests cover token and Kiro snapshots, repricing consistency, native
@@ -2232,7 +2261,9 @@ import after a pricebook change, invalid snapshots, session capture, and raw-ID 
 sources. A copy of an existing database downgraded to v16 migrated through 019 with rows and cost
 totals intact. The synthetic auto-to-priority override prices 100 input and 100 output tokens at 400,000 nano-USD; restoring the old adapter through a Go overlay fails the regression. With the Codex assumption off, an authoritative returned default prices the same usage at 200,000 nano-USD; with it on, outbound priority prices at 400,000 nano-USD while raw evidence retains default. Removing the opt-in selection through a Go overlay fails that regression. Config, API, CPAUK service, and collector tests and vet pass, including policy hot reload. The server compiles and starts on localhost with the option enabled. Live `gpt-6-luna` calls on 2026-10-31 that sent `priority` upstream returned `default` (non-stream) and `auto` then `default` (stream); none of 10,848 production Codex events requested as priority or flex over the prior seven days returned either tier.
 
-**Last updated:** 2026-11-07
+Reprice change reports: `TestRepriceDiffGroupsChangedEventsByRuleTransition`, `TestRepriceDiffRejectsOverflowingTotals`, and the extended `TestRepriceDryRunCommitAndResumeCheckpoint` (a dry run reports the unpriced-to-priced transition without writing; after repricing, a dry run reports no changes) pass with the full `internal/cpauk/...` suite, including ClickHouse stores. A loopback CPA with ClickHouse reported 6 changing events and +$0.0018 for a new override, applied them, and then reported none.
+
+**Last updated:** 2026-12-11
 
 ### DL058 — Event outcomes, failure hops, and client cancellation
 
@@ -2516,8 +2547,14 @@ credential eligibility and reserve enforcement are unchanged. The trace travels 
 ClickHouse `analytics_events.routing_trace_json` as nullable String, with candidate IDs replaced
 by credential pseudonyms. `GET /v8/management/analytics/events/:attempt_id` returns the trace
 with labels resolved from loaded credentials. `GET /v8/management/routing/credentials` lists routable
-credentials without secrets and includes the v8 group name for all API-key families and the non-secret
-auth lifecycle `status`, never status-message details.
+credentials without secrets and includes the v8 group name for all API-key families, the non-secret
+auth lifecycle `status`, and health details for CPAMC's priority-tier tooltips: OAuth `account` email,
+API-key `base_url` (scheme, host, and path only; userinfo, query, and fragment are dropped because
+they can carry credentials), the reconciled `status_message` and last-error `error_message` (both passed through
+the renewal-message sanitizer, the same text the read-only `/credentials` list already exposes),
+`error_code`, `error_http_status`, `unavailable`, `next_retry_after`, `quota_exceeded`/`quota_reason`,
+`requires_sign_in`, `last_refresh`, and `success`/`failed` counts. API keys and tokens are never
+included, and API-key credentials carry no `account`.
 Non-compat key-level name overrides take precedence; labels are unchanged. Names survive v8 saves
 and legacy migration at group level. `POST /v8/management/routing/dry-run` simulates a
 request (optionally with draft rules) without moving strategy, affinity, or cooldown state. CPAMC DL073 adds the Config →
@@ -2584,6 +2621,8 @@ suites and the server compile check. The Windows auth suite reports two existing
 `TestSessionCacheKVAliasesProvenanceAndInvalidation` and `TestSessionCacheKVExpiryAndEviction`,
 because `kv.db` remains open. Both reproduce with the status fix removed. The auth suite passes
 with only those two tests skipped, including the cooldown/reserve regression cases.
+
+Routing credential details: `TestGetRoutingCredentialsIsSecretFreeAndComplete` proves the account, error code and status, and sanitized messages are returned while a Bearer token, a `token=` value, `base_url` userinfo and query secrets, API keys, and access tokens are not, and that API-key credentials carry no account; restoring the raw `base_url` makes it fail.
 
 **Last updated:** 2026-12-11
 
@@ -3527,8 +3566,8 @@ CPA keeps a replayable local Codex turn open across overload, transient capacity
 credential selector and starts new sweeps outside the ordinary retry round and maximum wait
 settings. Sweeps are cancellable, use a jittered delay of at least one second, and honor
 eligible credential cooldowns and upstream retry hints. A direct HTTP or WebSocket 429 with
-`server_is_overloaded` records a transient model cooldown. Without a hint or override, the
-default overload cooldown is 15 seconds.
+`server_is_overloaded` records a transient model cooldown that follows the DL041 overload
+back-off and ignores the upstream hint.
 
 HTTP streams send SSE comments while recovering, and downstream WebSockets send pings.
 Managed SSE turns buffer the upstream handshake up to the existing bootstrap limits. Native
@@ -3595,8 +3634,13 @@ with OpenCode Go model metadata that omits input modalities.
 
 Codex can report temporary capacity through `server_is_overloaded`,
 `model_at_capacity`, or `turn_rate_limit_exceeded`. CPA normally normalizes
-these transient failures to HTTP 429 with `rate_limit_error` and
-`rate_limit_exceeded`, including terminal SSE and WebSocket paths. When the
+these transient failures to retryable HTTP 429, including terminal SSE and
+WebSocket paths. `model_at_capacity` and `turn_rate_limit_exceeded` are
+presented as `rate_limit_error`/`rate_limit_exceeded`. `server_is_overloaded`
+keeps `service_unavailable_error`/`server_is_overloaded` so clients do not
+report provider overload as rate-limit or quota exhaustion; Codex clients
+retry that code natively. Credential cooldown, retry hints and internal
+failover treat all three the same. When the
 upstream error explicitly carries 502, only `server_is_overloaded` keeps 502;
 `model_at_capacity` and `turn_rate_limit_exceeded` still become retryable 429
 for both error frames and WebSocket handshake failures. Account and billing
@@ -3614,7 +3658,10 @@ covers the two normalized capacity codes and the retained overload status for
 frames and handshakes. Existing HTTP and WebSocket capacity tests cover the
 normalized error contract and retry hints. A real Codex CLI 0.174.0 request
 through a local CPA instance retried the normalized response and completed on the
-second upstream attempt.
+second upstream attempt. `TestCodexCapacityErrorsNormalizeToRetryableRateLimit`
+asserts the retained overload type and code. Codex CLI 0.177.1 retried a raw
+`server_is_overloaded` SSE error frame and HTTP 503 and completed on the second
+attempt.
 
 **Last updated:** 2026-12-11
 
@@ -3625,15 +3672,20 @@ credential even though only Max and Pro Max subscriptions can use them. CPA
 filters Fable models out of non-Max Claude OAuth registrations before they enter
 the per-credential routing registry. Max, Pro Max, and API-key Claude
 credentials retain Fable routes, while ordinary Claude models remain available.
+The plan comes from a manual `plan_type` override when present, otherwise from
+the `organization_type` (`claude_max`) and `rate_limit_tier`
+(`default_claude_max_5x`, `default_claude_max_20x`) fields that Claude OAuth
+login records; Claude OAuth files have no `plan_type` of their own.
 
 **Implementation evidence:** `sdk/cliproxy/service_models.go` and
 `sdk/cliproxy/service_excluded_models_test.go`.
 
 **Recorded validation:** Registration tests verify that Pro OAuth credentials
 lose Fable routes, Max and Pro Max retain them, and API-key credentials retain
-their catalog behavior.
+their catalog behavior. OAuth cases with only `organization_type` and
+`rate_limit_tier` verify that Max 5x keeps Fable and Pro does not.
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-11
 
 ### DL084 — Preserve Antigravity stream quota retry hints
 
@@ -3654,7 +3706,7 @@ executor and Gemini handler suites pass.
 
 **Last updated:** 2026-12-04
 
-### DL086 — OpenDesign Go OAuth provider
+### DL088 — OpenDesign Go OAuth provider
 
 Added the `opendesign` OAuth credential provider: custom device authorization and workspace/tier resolution, separate control/runtime key handling, OpenAI-compatible inference, live model discovery, preflight quota bars and recovery probes, GSR tier mapping, quota history, and v8 management login support. OpenDesign public pricing remains an external catalog integration point for CPAUK; inferred out-of-credit codes are documented by the implementation as status-based (429/402 and 403 codes containing `insufficient` or `exhausted`), while observed `tier_model_not_entitled` and `tier_request_kind_not_entitled` remain per-model unsupported errors.
 
@@ -3692,6 +3744,61 @@ effective limit and source.
 **Recorded validation:** On 2026-12-10, `go test -race ./sdk/cliproxy/auth -run '^TestLoadLimit'` passed on branch `feat/credential-load-limit`; `sdk/cliproxy/auth/load_limit_test.go` covers failover at the limit, notified waits, cancellation, timeout 429, single release across success, error, stream and disconnect paths, workspace pools, hot reload and dry-run non-acquisition. Later tests cover release when upstream ends while the consumer has stopped reading, a fixed per-round wait budget, and waking waiters on an empty reload; each failed before its fix. Live against OpenDesign Go, 12 concurrent requests held in-flight at 10 with the two extras waiting and succeeding, an explicit limit of 3 applied without restart, and mid-stream client disconnects returned the count to 0. `TestLoadLimitWaitedPickIsNotGated` failed before the trace fix (picked candidate gated `load_limit`) and passes after it. Against a local CPA with ClickHouse and a 25-second fake upstream, two limit-1 credentials and three requests: the dry run showed each busy credential gated `load_limit`, the second request's event showed the first credential blocked, and the third request waited 21 seconds and its event showed only the other credential blocked.
 
 **Last updated:** 2026-12-10
+
+### DL089 — Reasoning effort cap and requested-effort telemetry
+
+`requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
+The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
+budgets at `high`. It caps existing fields, including Codex configuration
+updates and Claude effort directives, at the payload rule barrier.
+Antigravity selects a credential's advertised high variant when the
+model ID encodes effort and returns a retryable unavailable-target error
+if the required variant cannot be selected.
+
+Analytics records the canonical client setting as
+`requested_reasoning_effort` alongside the existing effective attempt
+`reasoning_effort`. The new field is optional on historical rows.
+
+### DL090 — Generated display names for models without catalog labels
+
+Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
+
+**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
+
+**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
+
+**Last updated:** 2026-12-10
+
+### DL091 — Report cooldowns past dead credentials
+
+When no credential can serve a request, CPA returns the cooldown error (HTTP 429,
+`model_cooldown`, the reset in the message and `Retry-After`, and the Claude
+`Anthropic-Ratelimit-Unified-*` headers) only when every candidate is cooling down.
+Upstream returned a generic 503 `auth_unavailable` with no reset time as soon as one
+other candidate was blocked for another reason. The fork sets dead credentials
+aside first: disabled credentials and credentials whose latest failure for the model
+was 401 or 403. If every remaining credential is cooling down, the cooldown error
+is returned with the earliest reset among them. The pool cooldown annotation also
+skips dead credentials, so a 401 retry timer no longer replaces the real reset.
+This covers the scheduler fast path, the mixed-provider path and the legacy
+candidate loop.
+
+In production, a Claude pool with quota-cooled credentials plus one unauthorized
+credential returned the 503 without a reset, so Claude Code showed "This request
+would exceed your account's rate limit" with no reset time.
+
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`
+(`isDeadSelectionCandidate`), `sdk/cliproxy/auth/conductor_selection.go`,
+`sdk/cliproxy/auth/scheduler.go` and
+`sdk/cliproxy/auth/conductor_dead_candidate_cooldown_test.go`.
+
+**Recorded validation:** On 2026-12-11,
+`TestExecuteReportsCooldownWhenOtherCandidatesAreDead` returned the 503
+`auth_unavailable` with `Retry-After: 1800` for the unauthorized cases before the
+change. After it, the scheduler and legacy paths return the cooldown error with the
+2-hour `Retry-After` and `Anthropic-Ratelimit-Unified-Reset`.
+
+**Last updated:** 2026-12-11
 
 ## Sync Checklist
 
@@ -3995,31 +4102,3 @@ regressions cover the byte limits and stream propagation.
 Merged upstream `main` into the fork without rebasing or rewriting the six published fork commits. The merge resolved upstream's server and configuration file splits by moving DL001 hooks into the new route, reload, management, middleware, and config-load files instead of restoring the pre-refactor monoliths. Direct OpenAI Realtime routes receive the limiter after authentication. DL002 files remain unchanged from `53866c01`.
 
 The integration resolved content conflicts in `internal/api/server.go`, `internal/config/config.go`, and `internal/config/parse.go`. It kept upstream's refactored `server.go` and `config.go`, then reapplied the fork behavior in the split files listed under DL001.
-
-### Reasoning effort cap and requested-effort telemetry
-
-`requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
-The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
-budgets at `high`. It caps existing fields, including Codex configuration
-updates and Claude effort directives, at the payload rule barrier.
-Antigravity selects a credential's advertised high variant when the
-model ID encodes effort and returns a retryable unavailable-target error
-if the required variant cannot be selected.
-
-Analytics records the canonical client setting as
-`requested_reasoning_effort` alongside the existing effective attempt
-`reasoning_effort`. The new field is optional on historical rows.
-
-### DL086 — Generated display names for models without catalog labels
-
-Model listings derive a human-readable display name when the model has no configured or catalog-provided name. The fallback starts with the model ID, treats hyphens, underscores, slashes, and whitespace as word boundaries, uppercases the first letter of each word, and applies fixed casing rules for common product words such as `DeepSeek`, `GPT`, `GLM`, `OpenAI`, `xAI`, and `MiniMax`. Explicit display names always win. The fallback covers Claude, Codex, Gemini, OpenAI Responses, and their Home-backed model catalogs.
-
-**Implementation evidence:** `internal/registry/model_display_name.go`, `internal/client/claude/models/models.go`, `internal/client/codex/models/models.go`, `internal/registry/model_registry.go`, `internal/api/server_routes.go`, `sdk/cliproxy/service_models.go`, `sdk/api/handlers/openai/openai_responses_handlers.go`, and `sdk/api/handlers/gemini/gemini_handlers.go`.
-
-**Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
-
-**Last updated:** 2026-12-10
-
-### DL097 — Event details diagnostic corrections
-
-The analytics event details panel now preserves arithmetic visibility in pricing breakdowns by rendering stored component and total costs with sufficient decimal precision. It marks explicit client-to-CPA failures at the client node, colors provider and CPA status pills according to the classified failure hop when transport status is otherwise successful, and shows missing token counts as unavailable instead of zero. Focused CPAMC diagnostics and pricing tests cover these cases.

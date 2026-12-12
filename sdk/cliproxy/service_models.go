@@ -415,29 +415,29 @@ func filterClaudeFableModelsForCredential(a *coreauth.Auth, models []*ModelInfo)
 	return filtered
 }
 
+// claudeCredentialSupportsFable reports whether any recorded plan signal names a
+// Max-tier subscription. Manual plan_type overrides come first; Claude OAuth
+// files record the plan as organization_type (claude_max) and rate_limit_tier
+// (default_claude_max_5x) instead.
 func claudeCredentialSupportsFable(a *coreauth.Auth) bool {
 	if a == nil {
 		return false
 	}
-	plan := ""
-	if a.Attributes != nil {
-		plan = strings.TrimSpace(a.Attributes["plan_type"])
-	}
-	if plan == "" && a.Metadata != nil {
-		if value, ok := a.Metadata["plan_type"].(string); ok {
-			plan = strings.TrimSpace(value)
+	for _, key := range []string{"plan_type", "organization_type", "rate_limit_tier"} {
+		plan := ""
+		if a.Attributes != nil {
+			plan = a.Attributes[key]
+		}
+		if strings.TrimSpace(plan) == "" && a.Metadata != nil {
+			plan, _ = a.Metadata[key].(string)
+		}
+		normalized := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(plan), "-", "_"), " ", "_"))
+		switch normalized {
+		case "max", "claude_max", "max5", "max_5x", "default_claude_max_5x", "max20", "max_20x", "default_claude_max_20x", "ultra", "pro_max", "promax":
+			return true
 		}
 	}
-	if plan == "" {
-		return false
-	}
-	normalized := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(plan, "-", "_"), " ", "_"))
-	switch normalized {
-	case "max", "max5", "max_5x", "default_claude_max_5x", "max20", "max_20x", "default_claude_max_20x", "ultra", "pro_max", "promax":
-		return true
-	default:
-		return false
-	}
+	return false
 }
 
 // refreshModelRegistrationForAuth re-applies the latest model registration for
