@@ -4019,3 +4019,7 @@ Model listings derive a human-readable display name when the model has no config
 **Recorded validation:** On 2026-12-10, the registry formatter test, Claude and Codex catalog tests, Claude and OpenAI Responses model-list tests, Gemini handler tests, and Home model formatting tests pass. The full OpenAI handler package still reports pre-existing Antigravity loopback delivery failures in `TestIssue6332AntigravityResponsesDelivery` and `TestIssue6332ReasoningReplayTwoTurns`; focused Codex and model-list tests in that package pass.
 
 **Last updated:** 2026-12-10
+
+### DL097 — Event details diagnostic corrections
+
+The analytics event details panel now preserves arithmetic visibility in pricing breakdowns by rendering stored component and total costs with sufficient decimal precision. It marks explicit client-to-CPA failures at the client node, colors provider and CPA status pills according to the classified failure hop when transport status is otherwise successful, and shows missing token counts as unavailable instead of zero. Focused CPAMC diagnostics and pricing tests cover these cases.
