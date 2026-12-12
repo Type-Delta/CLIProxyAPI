@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -113,13 +114,17 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		last := events[len(events)-1]
 		result.Checkpoint = formatRepriceCheckpoint(digest, last.RequestedAt.UnixNano(), last.AttemptID)
 	}
-	if options.DryRun {
-		return result, nil
-	}
+	var diff backend.RepriceDiff
 	for i := range events {
 		priced, err := s.config.PriceBook.Price(events[i])
 		if err != nil {
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", i, err)
+		}
+		if errDiff := diff.Observe(events[i], priced); errDiff != nil {
+			return RepriceResult{}, errDiff
+		}
+		if options.DryRun {
+			continue
 		}
 		events[i].KnownCost = priced.KnownCost
 		events[i].UnpricedTokens = priced.UnpricedTokens
@@ -127,6 +132,10 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		events[i].PriceSource = priced.Source
 		events[i].PriceUSDPerCredit = priced.PriceUSDPerCredit
 		events[i].PricingBreakdown = priced.Breakdown
+	}
+	result.Changes = diff.Changes()
+	if options.DryRun {
+		return result, nil
 	}
 	if _, err := s.insertEvents(ctx, events, "", true); err != nil {
 		return RepriceResult{}, err

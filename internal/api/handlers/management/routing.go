@@ -3,6 +3,7 @@ package management
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,69 @@ type routingCredential struct {
 	LoadInFlightSelf   int                     `json:"load_in_flight_self"`
 	LoadLimitEffective int                     `json:"load_limit_effective"`
 	LoadLimitSource    string                  `json:"load_limit_source"`
+	routingCredentialDetail
+}
+
+// routingCredentialDetail is the secret-free health and identity context the
+// panel shows when an operator inspects a credential. API keys are never
+// included; Account is an OAuth email and BaseURL an upstream endpoint.
+type routingCredentialDetail struct {
+	Account         string     `json:"account,omitempty"`
+	BaseURL         string     `json:"base_url,omitempty"`
+	StatusMessage   string     `json:"status_message,omitempty"`
+	Unavailable     bool       `json:"unavailable,omitempty"`
+	NextRetryAfter  *time.Time `json:"next_retry_after,omitempty"`
+	ErrorCode       string     `json:"error_code,omitempty"`
+	ErrorMessage    string     `json:"error_message,omitempty"`
+	ErrorHTTPStatus int        `json:"error_http_status,omitempty"`
+	QuotaExceeded   bool       `json:"quota_exceeded,omitempty"`
+	QuotaReason     string     `json:"quota_reason,omitempty"`
+	RequiresSignIn  bool       `json:"requires_sign_in,omitempty"`
+	LastRefresh     *time.Time `json:"last_refresh,omitempty"`
+	Success         int64      `json:"success"`
+	Failed          int64      `json:"failed"`
+}
+
+// displayBaseURL keeps only an endpoint's scheme, host, and path. Userinfo, query,
+// and fragment can carry credentials (e.g. ?key=...), and read-only management keys
+// cannot otherwise read provider configuration.
+func displayBaseURL(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	return (&url.URL{Scheme: parsed.Scheme, Host: parsed.Host, Path: parsed.Path}).String()
+}
+
+// routingCredentialDetails reuses the auth-file status reconciliation so the
+// routing view and Auth Files agree on why a credential is unavailable.
+func routingCredentialDetails(auth *coreauth.Auth, now time.Time) routingCredentialDetail {
+	unavailable, _, statusMessage, nextRetry := reconcileAuthFileCooldownState(auth, now)
+	detail := routingCredentialDetail{
+		Account:        authEmail(auth),
+		BaseURL:        displayBaseURL(authAttribute(auth, "base_url")),
+		StatusMessage:  coreauth.SanitizeRenewalMessage(statusMessage),
+		Unavailable:    unavailable,
+		QuotaExceeded:  auth.Quota.Exceeded,
+		QuotaReason:    coreauth.SanitizeRenewalMessage(auth.Quota.Reason),
+		RequiresSignIn: auth.RequiresSignIn,
+		Success:        auth.Success,
+		Failed:         auth.Failed,
+	}
+	if nextRetry.After(now) {
+		retry := nextRetry.UTC()
+		detail.NextRetryAfter = &retry
+	}
+	if auth.LastError != nil {
+		detail.ErrorCode = auth.LastError.Code
+		detail.ErrorMessage = coreauth.SanitizeRenewalMessage(auth.LastError.Message)
+		detail.ErrorHTTPStatus = auth.LastError.HTTPStatus
+	}
+	if !auth.LastRefreshedAt.IsZero() {
+		refreshed := auth.LastRefreshedAt.UTC()
+		detail.LastRefresh = &refreshed
+	}
+	return detail
 }
 
 type routingCredentialsResponse struct {
@@ -82,23 +146,24 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 			explicitLimit = map[string]int{"max_concurrent": load.MemberLimit}
 		}
 		credentials = append(credentials, routingCredential{
-			ID:                 auth.ID,
-			Label:              routingCredentialLabel(auth),
-			Name:               name,
-			Provider:           auth.Provider,
-			Kind:               kind,
-			Priority:           routingCredentialPriority(auth),
-			Weight:             weight,
-			Disabled:           auth.Disabled || auth.Status == coreauth.StatusDisabled,
-			Status:             string(auth.Status),
-			Prefix:             auth.Prefix,
-			Cooldowns:          cooldowns,
-			LoadLimit:          explicitLimit,
-			LoadPool:           load.Pool,
-			LoadInFlight:       load.InFlight,
-			LoadInFlightSelf:   load.InFlightSelf,
-			LoadLimitEffective: load.EffectiveLimit,
-			LoadLimitSource:    load.Source,
+			ID:                      auth.ID,
+			Label:                   routingCredentialLabel(auth),
+			Name:                    name,
+			Provider:                auth.Provider,
+			Kind:                    kind,
+			Priority:                routingCredentialPriority(auth),
+			Weight:                  weight,
+			Disabled:                auth.Disabled || auth.Status == coreauth.StatusDisabled,
+			Status:                  string(auth.Status),
+			Prefix:                  auth.Prefix,
+			Cooldowns:               cooldowns,
+			LoadLimit:               explicitLimit,
+			LoadPool:                load.Pool,
+			LoadInFlight:            load.InFlight,
+			LoadInFlightSelf:        load.InFlightSelf,
+			LoadLimitEffective:      load.EffectiveLimit,
+			LoadLimitSource:         load.Source,
+			routingCredentialDetail: routingCredentialDetails(auth, observedAt),
 		})
 	}
 	sort.Slice(credentials, func(i, j int) bool {

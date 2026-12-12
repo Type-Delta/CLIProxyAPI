@@ -2229,6 +2229,15 @@ snapshot after validating its arithmetic, rule, and source; ordinary intake igno
 pricing evidence, and missing or invalid snapshots are repriced. Historical rows keep a null
 snapshot.
 
+Reprice jobs report what they change. Both stores price every event in each chunk, including dry
+runs, and group events whose stored cost, rule, or unpriced tokens differ by provider, model, and
+rule transition (`backend.RepriceDiff`). The job result adds `changed_events`, `before_cost_usd`,
+`after_cost_usd`, `change_groups`, and `changes`: the 100 groups with the largest absolute cost
+change, each with event count, before/after rule IDs, costs, and unpriced tokens. Totals cover every
+changed event. Totals use checked nano-USD addition and fail the job instead of wrapping, matching
+event pricing's overflow handling. A dry run still writes nothing; CPAMC DL025 shows the result as a
+before/after preview.
+
 Session IDs are captured from the usage record or the client request metadata, bounded, and
 stored with a source prefix so namespaces cannot collide. Reads return the raw ID and its source
 separately, and identities derived by CPA (`derived`, `ctx`, `lcp`) are reported with the `derived` source. The
@@ -2243,6 +2252,8 @@ Upstream cached image/audio counts remain diagnostic subcounts of cache-read tok
 `internal/cpauk/aggregate/{pricing.go,pricing_snapshot.go}`,
 `internal/cpauk/model/{pricing_breakdown.go,session_identity.go}`,
 `internal/cpauk/collector/adapter.go`, `internal/cpauk/store/{write.go,reprice.go,query.go}`,
+`internal/cpauk/backend/reprice_diff.go`, `internal/cpauk/chstore/reprice.go`,
+`internal/cpauk/maintenance/operations.go`,
 and `internal/api/handlers/management/analytics_events.go`. The Codex tier option is mapped in `internal/config/config_v8.go` and passed through `internal/api/analytics_options.go` and `internal/cpauk/{config.go,service.go}`. `internal/cpauk/collector/adapter_test.go` covers `Adapter.HandleUsage` through sanitization and pricing, returned versus outbound precedence, client-only fallback, the opt-in Codex override, other-provider isolation, and raw-tier preservation. `internal/cpauk/service_test.go` covers switching the policy on and off through hot reload.
 
 **Recorded validation:** regression tests cover token and Kiro snapshots, repricing consistency, native
@@ -2250,7 +2261,9 @@ import after a pricebook change, invalid snapshots, session capture, and raw-ID 
 sources. A copy of an existing database downgraded to v16 migrated through 019 with rows and cost
 totals intact. The synthetic auto-to-priority override prices 100 input and 100 output tokens at 400,000 nano-USD; restoring the old adapter through a Go overlay fails the regression. With the Codex assumption off, an authoritative returned default prices the same usage at 200,000 nano-USD; with it on, outbound priority prices at 400,000 nano-USD while raw evidence retains default. Removing the opt-in selection through a Go overlay fails that regression. Config, API, CPAUK service, and collector tests and vet pass, including policy hot reload. The server compiles and starts on localhost with the option enabled. Live `gpt-6-luna` calls on 2026-10-31 that sent `priority` upstream returned `default` (non-stream) and `auto` then `default` (stream); none of 10,848 production Codex events requested as priority or flex over the prior seven days returned either tier.
 
-**Last updated:** 2026-11-07
+Reprice change reports: `TestRepriceDiffGroupsChangedEventsByRuleTransition`, `TestRepriceDiffRejectsOverflowingTotals`, and the extended `TestRepriceDryRunCommitAndResumeCheckpoint` (a dry run reports the unpriced-to-priced transition without writing; after repricing, a dry run reports no changes) pass with the full `internal/cpauk/...` suite, including ClickHouse stores. A loopback CPA with ClickHouse reported 6 changing events and +$0.0018 for a new override, applied them, and then reported none.
+
+**Last updated:** 2026-12-11
 
 ### DL058 — Event outcomes, failure hops, and client cancellation
 
@@ -2534,8 +2547,14 @@ credential eligibility and reserve enforcement are unchanged. The trace travels 
 ClickHouse `analytics_events.routing_trace_json` as nullable String, with candidate IDs replaced
 by credential pseudonyms. `GET /v8/management/analytics/events/:attempt_id` returns the trace
 with labels resolved from loaded credentials. `GET /v8/management/routing/credentials` lists routable
-credentials without secrets and includes the v8 group name for all API-key families and the non-secret
-auth lifecycle `status`, never status-message details.
+credentials without secrets and includes the v8 group name for all API-key families, the non-secret
+auth lifecycle `status`, and health details for CPAMC's priority-tier tooltips: OAuth `account` email,
+API-key `base_url` (scheme, host, and path only; userinfo, query, and fragment are dropped because
+they can carry credentials), the reconciled `status_message` and last-error `error_message` (both passed through
+the renewal-message sanitizer, the same text the read-only `/credentials` list already exposes),
+`error_code`, `error_http_status`, `unavailable`, `next_retry_after`, `quota_exceeded`/`quota_reason`,
+`requires_sign_in`, `last_refresh`, and `success`/`failed` counts. API keys and tokens are never
+included, and API-key credentials carry no `account`.
 Non-compat key-level name overrides take precedence; labels are unchanged. Names survive v8 saves
 and legacy migration at group level. `POST /v8/management/routing/dry-run` simulates a
 request (optionally with draft rules) without moving strategy, affinity, or cooldown state. CPAMC DL073 adds the Config →
@@ -2602,6 +2621,8 @@ suites and the server compile check. The Windows auth suite reports two existing
 `TestSessionCacheKVAliasesProvenanceAndInvalidation` and `TestSessionCacheKVExpiryAndEviction`,
 because `kv.db` remains open. Both reproduce with the status fix removed. The auth suite passes
 with only those two tests skipped, including the cooldown/reserve regression cases.
+
+Routing credential details: `TestGetRoutingCredentialsIsSecretFreeAndComplete` proves the account, error code and status, and sanitized messages are returned while a Bearer token, a `token=` value, `base_url` userinfo and query secrets, API keys, and access tokens are not, and that API-key credentials carry no account; restoring the raw `base_url` makes it fail.
 
 **Last updated:** 2026-12-11
 
