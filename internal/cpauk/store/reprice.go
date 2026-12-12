@@ -111,8 +111,22 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 		last := events[len(events)-1]
 		result.Checkpoint = formatRepriceCheckpoint(catalogDigest, last.RequestedAt.UnixNano(), last.AttemptID)
 	}
-	if options.DryRun || len(events) == 0 {
-		if !options.DryRun && result.Completed {
+	if options.DryRun {
+		var diff backend.RepriceDiff
+		for index, event := range events {
+			priced, errPrice := s.price(event)
+			if errPrice != nil {
+				return RepriceResult{}, fmt.Errorf("dry-run reprice event %d: %w", index, errPrice)
+			}
+			if errDiff := diff.Observe(event, priced); errDiff != nil {
+				return RepriceResult{}, errDiff
+			}
+		}
+		result.Changes = diff.Changes()
+		return result, nil
+	}
+	if len(events) == 0 {
+		if result.Completed {
 			if _, err := s.db.ExecContext(ctx, "DELETE FROM analytics_metadata WHERE key=?", checkpointKey); err != nil {
 				return RepriceResult{}, fmt.Errorf("clear reprice checkpoint: %w", err)
 			}
@@ -127,11 +141,16 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 	for _, event := range events {
 		bucketSet[materialized15mBucketStart(event.RequestedAt.UnixNano())] = struct{}{}
 	}
+	var diff backend.RepriceDiff
 	for index, event := range events {
 		priced, errPrice := s.price(event)
 		if errPrice != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", index, errPrice)
+		}
+		if errDiff := diff.Observe(event, priced); errDiff != nil {
+			_ = tx.Rollback()
+			return RepriceResult{}, errDiff
 		}
 		var knownCost any
 		if priced.KnownCost != nil {
@@ -172,6 +191,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value`, checkpointKey, result.Chec
 	if err := tx.Commit(); err != nil {
 		return RepriceResult{}, fmt.Errorf("commit reprice chunk: %w", err)
 	}
+	result.Changes = diff.Changes()
 	return result, nil
 }
 

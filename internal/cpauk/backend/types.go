@@ -107,6 +107,8 @@ type RepriceResult struct {
 	EffectiveStart  time.Time
 	RetainedCutoff  *time.Time
 	HistoryComplete bool
+	// Changes groups this chunk's events whose price would change (dry run) or changed.
+	Changes []RepriceChange
 }
 type BackupManifest struct {
 	SchemaVersion          int    `json:"schema_version"`

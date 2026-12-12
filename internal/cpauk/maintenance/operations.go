@@ -83,6 +83,7 @@ func StoreOperations(database Store) map[string]Operation {
 			var effectiveStart time.Time
 			var retainedCutoff *time.Time
 			historyComplete := true
+			var diff backenddto.RepriceDiff
 			for {
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -96,6 +97,11 @@ func StoreOperations(database Store) map[string]Operation {
 				}
 				matched = result.Matched
 				updated += result.Updated
+				for _, change := range result.Changes {
+					if errDiff := diff.Add(change); errDiff != nil {
+						return nil, errDiff
+					}
+				}
 				checkpoint = result.Checkpoint
 				effectiveStart = result.EffectiveStart
 				retainedCutoff = result.RetainedCutoff
@@ -106,11 +112,15 @@ func StoreOperations(database Store) map[string]Operation {
 				}
 				progress(percent, checkpoint)
 				if result.Completed {
-					return map[string]any{
+					summary := map[string]any{
 						"matched": matched, "updated": updated, "checkpoint": checkpoint,
 						"completed": true, "dry_run": dryRun, "effective_start": effectiveStart,
 						"retained_cutoff": retainedCutoff, "history_complete": historyComplete,
-					}, nil
+					}
+					if errSummary := addRepriceChangeSummary(summary, diff.Changes()); errSummary != nil {
+						return nil, errSummary
+					}
+					return summary, nil
 				}
 				resume = false
 			}
@@ -385,4 +395,31 @@ func intOption(options map[string]any, name string, fallback, minimum, maximum i
 		return 0, fmt.Errorf("maintenance option %s must be between %d and %d", name, minimum, maximum)
 	}
 	return result, nil
+}
+
+// maxRepriceChangeRows bounds the before/after rows kept in a job result; the
+// totals still cover every changed event.
+const maxRepriceChangeRows = 100
+
+// addRepriceChangeSummary reports what a reprice would change (dry run) or
+// changed: totals across all changed events and the largest change groups.
+func addRepriceChangeSummary(summary map[string]any, changes []backenddto.RepriceChange) error {
+	var events int64
+	var before, after model.NanoUSD
+	var err error
+	for _, change := range changes {
+		events += change.Events
+		if before, err = backenddto.AddNanoUSD(before, change.BeforeCost); err != nil {
+			return err
+		}
+		if after, err = backenddto.AddNanoUSD(after, change.AfterCost); err != nil {
+			return err
+		}
+	}
+	summary["changed_events"] = events
+	summary["before_cost_usd"] = before
+	summary["after_cost_usd"] = after
+	summary["change_groups"] = len(changes)
+	summary["changes"] = changes[:min(len(changes), maxRepriceChangeRows)]
+	return nil
 }
