@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -375,5 +376,103 @@ func TestAbsoluteSessionAffinityBindsOnlyAcceptedRequests(t *testing.T) {
 	}
 	if n := affinity.absoluteCache.Len(); n == 0 {
 		t.Fatal("accepted request left no ASA binding")
+	}
+}
+
+// A cooling bound credential is filtered out of the selector pool by the manager;
+// ASA must still report it as unavailable (503), not deleted (410).
+func TestAbsoluteSessionAffinityCoolingBoundCredentialIsUnavailableNotDeleted(t *testing.T) {
+	const provider = "asa-cooling"
+	const model = "asa-cooling-model"
+	affinity := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback:        &FillFirstSelector{},
+		TTL:             time.Hour,
+		Absolute:        true,
+		AbsoluteTargets: []string{"oauth-" + provider},
+		AbsoluteOnly:    true,
+	})
+	defer affinity.Stop()
+	manager := NewManager(nil, affinity, nil)
+	manager.RegisterExecutor(schedulerTestExecutor{provider: provider})
+	oauth := map[string]string{AttributeAuthKind: AuthKindOAuth}
+	for _, a := range []*Auth{
+		{ID: "cool-a", Provider: provider, Status: StatusActive, Attributes: oauth},
+		{ID: "cool-b", Provider: provider, Status: StatusActive, Attributes: oauth},
+	} {
+		if _, err := manager.Register(WithSkipPersist(context.Background()), a); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+		id := a.ID
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	pick := func() (*Auth, error) {
+		o := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": {"asa-cooling"}}, Metadata: map[string]any{}}
+		selected, _, err := manager.pickNext(context.Background(), provider, model, o, nil)
+		if selected != nil {
+			affinity.OnResult(Result{AuthID: selected.ID, Success: true, Options: o})
+		}
+		return selected, err
+	}
+	wantCode := func(label string, err error, code string, status int) {
+		t.Helper()
+		var authErr *Error
+		if !errors.As(err, &authErr) || authErr.Code != code || authErr.HTTPStatus != status {
+			t.Fatalf("%s err=%v, want %s (%d)", label, err, code, status)
+		}
+	}
+
+	bound, err := pick()
+	if err != nil || bound == nil {
+		t.Fatalf("first pick=%v err=%v", bound, err)
+	}
+	manager.MarkResult(context.Background(), Result{AuthID: bound.ID, Provider: provider, Model: model, Success: false,
+		Error: &Error{Code: "not_found", Message: "Requested entity was not found.", HTTPStatus: http.StatusNotFound}})
+
+	_, err = pick()
+	wantCode("cooling pick", err, "session_absolute_auth_unavailable", http.StatusServiceUnavailable)
+	dry, errDry := manager.DryRunRouteWithProjection(context.Background(), routing.DryRunRequest{Model: model, SessionID: "asa-cooling"})
+	if errDry != nil {
+		t.Fatal(errDry)
+	}
+	wantCode("cooling dry run", dry.Error, "session_absolute_auth_unavailable", http.StatusServiceUnavailable)
+
+	disabled, _ := manager.GetByID(bound.ID)
+	disabled.Disabled = true
+	if _, err := manager.Update(WithSkipPersist(context.Background()), disabled); err != nil {
+		t.Fatal(err)
+	}
+	_, err = pick()
+	wantCode("disabled pick", err, "session_absolute_auth_unavailable", http.StatusServiceUnavailable)
+
+	manager.Remove(context.Background(), bound.ID)
+	_, err = pick()
+	wantCode("deleted pick", err, "session_absolute_credential_deleted", http.StatusGone)
+}
+
+// Executors that classify a 404 as transient attach RetryAfter; it replaces the 12-hour default.
+func TestNotFoundRetryAfterShortensModelCooldown(t *testing.T) {
+	const provider = "notfound-retry"
+	const model = "notfound-retry-model"
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	if _, err := manager.Register(WithSkipPersist(context.Background()), &Auth{ID: "nf-a", Provider: provider, Status: StatusActive}); err != nil {
+		t.Fatal(err)
+	}
+	mark := func(retryAfter *time.Duration) time.Duration {
+		manager.MarkResult(context.Background(), Result{AuthID: "nf-a", Provider: provider, Model: model, Success: false, RetryAfter: retryAfter,
+			Error: &Error{Code: "not_found", Message: "Requested entity was not found.", HTTPStatus: http.StatusNotFound}})
+		updated, _ := manager.GetByID("nf-a")
+		state := updated.ModelStates[model]
+		if state == nil {
+			t.Fatal("missing model state")
+		}
+		return time.Until(state.NextRetryAfter)
+	}
+	short := 30 * time.Second
+	if got := mark(&short); got <= 0 || got > short {
+		t.Fatalf("cooldown with RetryAfter = %s, want <= %s", got, short)
+	}
+	if got := mark(nil); got < 11*time.Hour {
+		t.Fatalf("cooldown without RetryAfter = %s, want 12h default", got)
 	}
 }

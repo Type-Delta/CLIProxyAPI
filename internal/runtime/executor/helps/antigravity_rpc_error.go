@@ -359,6 +359,26 @@ func IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode int, body []byte) b
 	return strings.Contains(strings.ToLower(string(unwrapped)), "incomplete envelope: unexpected eof")
 }
 
+// IsAntigravityTransientNotFound reports whether an HTTP 404 carries Google's generic
+// NOT_FOUND body ("Requested entity was not found.") without naming a resource. Antigravity
+// returns it mid-session for a request whose identical retry succeeds, so it is treated as
+// transient; a 404 that names a model or other resource is not matched.
+func IsAntigravityTransientNotFound(statusCode int, body []byte) bool {
+	if statusCode != http.StatusNotFound {
+		return false
+	}
+	unwrapped := bytes.TrimSpace(UnwrapGoogleRPCErrorObjectBytes(body))
+	if len(unwrapped) == 0 || unwrapped[0] != '{' || !ojson.ValidBytes(unwrapped) {
+		return false
+	}
+	errObj := ojson.GetBytesNoCopy(unwrapped, "error")
+	if !errObj.IsObject() {
+		return false
+	}
+	message := strings.TrimSuffix(strings.TrimSpace(errObj.Get("message").String()), ".")
+	return strings.EqualFold(errObj.Get("status").String(), "NOT_FOUND") && strings.EqualFold(message, "Requested entity was not found")
+}
+
 // IsAntigravityHardBillingReason identifies non-retryable billing, credit,
 // spend-cap or tier-quota reasons, not project or access policy denials.
 func IsAntigravityHardBillingReason(reason string) bool {

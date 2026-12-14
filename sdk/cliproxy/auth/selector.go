@@ -3059,6 +3059,13 @@ func (s *SessionAffinitySelector) pickAbsolute(ctx context.Context, provider, mo
 			return nil, true, absoluteAffinityUnavailableError(auth.ID, false, errAvailable)
 		}
 		captureAffinity(ctx, routing.AffinityRefused, authID)
+		// The manager drops cooling, disabled and already-tried credentials before Pick;
+		// only a credential the manager no longer holds counts as deleted.
+		if state, _ := ctx.Value(absoluteBoundAuthStateKey{}).(absoluteBoundAuthState); state != nil {
+			if exists, cause := state(authID); exists {
+				return nil, true, absoluteAffinityUnavailableError(authID, false, cause)
+			}
+		}
 		return nil, true, absoluteAffinityUnavailableError(authID, true, nil)
 	}
 	captureAffinity(ctx, routing.AffinityNew, "")
@@ -3083,6 +3090,13 @@ func (s *SessionAffinitySelector) pickAbsolute(ctx context.Context, provider, mo
 	s.stageAbsolute(ctx, provider, opts, auth.ID, key, fallbackKey)
 	return auth, true, nil
 }
+
+// absoluteBoundAuthStateKey carries an absoluteBoundAuthState from the manager into Pick.
+type absoluteBoundAuthStateKey struct{}
+
+// absoluteBoundAuthState reports whether the manager still holds a bound credential that
+// the selector pool omitted, and why that credential cannot serve the request.
+type absoluteBoundAuthState func(authID string) (exists bool, cause error)
 
 // absolutePendingBindingMetadataKey carries a staged ASA binding from Pick to OnResult.
 const absolutePendingBindingMetadataKey = "cpa_absolute_pending_binding"

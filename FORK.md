@@ -3583,11 +3583,17 @@ persisted KV entries before the next selection. Failure-driven invalidation keep
 the regular affinity release tombstones and does not release ASA; only the
 management release takes the absolute path.
 
-**Implementation evidence:** `internal/config/config_types.go`, `sdk/cliproxy/service_config.go`, `sdk/cliproxy/auth/selector.go`, `sdk/cliproxy/auth/routing_dry_run.go`, `sdk/cliproxy/auth/routing_trace.go`, `sdk/cliproxy/auth/session_cache.go`, `sdk/cliproxy/auth/session_cache_persistence.go`, `sdk/cliproxy/auth/conductor_selection.go`, `internal/api/handlers/managementv8/session_affinity.go`, `internal/api/server_management_v8.go`, `sdk/cliproxy/routing/contract.go`, `sdk/cliproxy/auth/absolute_session_affinity_test.go`, `sdk/cliproxy/auth/session_cache_persistence_test.go`, `sdk/cliproxy/auth/routing_merge_qa_test.go`, and `internal/api/session_affinity_merge_qa_test.go`.
+The manager drops cooling, disabled and already-tried credentials before the selector runs, so
+ASA asks the manager whether a bound credential missing from that pool still exists. Only a
+credential the manager no longer holds returns `410 session_absolute_credential_deleted`; a held
+one returns `503 session_absolute_auth_unavailable` with its cooldown or other cause, in live
+routing and in the dry run.
 
-**Recorded validation:** ASA selector, trace, dry-run, hash-session, accepted-request and persistence regression tests remain. `TestQABAbsoluteRelease` covers session and credential release across a persistent-cache reload, and `TestQABManagementV8AbsoluteRelease` covers both v8 query forms. A local CPA with real Antigravity OAuth requests showed `new` then `kept` traces for header and Gemini-native sessions, and kept bindings across a restart and a routing config reload.
+**Implementation evidence:** `internal/config/config_types.go`, `sdk/cliproxy/service_config.go`, `sdk/cliproxy/auth/selector.go`, `sdk/cliproxy/auth/routing_dry_run.go`, `sdk/cliproxy/auth/routing_trace.go`, `sdk/cliproxy/auth/session_cache.go`, `sdk/cliproxy/auth/session_cache_persistence.go`, `sdk/cliproxy/auth/conductor_selection.go` (`withAbsoluteBoundAuthState`), `internal/api/handlers/managementv8/session_affinity.go`, `internal/api/server_management_v8.go`, `sdk/cliproxy/routing/contract.go`, `sdk/cliproxy/auth/absolute_session_affinity_test.go`, `sdk/cliproxy/auth/session_cache_persistence_test.go`, `sdk/cliproxy/auth/routing_merge_qa_test.go`, and `internal/api/session_affinity_merge_qa_test.go`.
 
-**Last updated:** 2026-12-11
+**Recorded validation:** ASA selector, trace, dry-run, hash-session, accepted-request and persistence regression tests remain. `TestAbsoluteSessionAffinityCoolingBoundCredentialIsUnavailableNotDeleted` covers cooling, disabled and removed bound credentials through manager selection and the dry run. `TestQABAbsoluteRelease` covers session and credential release across a persistent-cache reload, and `TestQABManagementV8AbsoluteRelease` covers both v8 query forms. A local CPA with real Antigravity OAuth requests showed `new` then `kept` traces for header and Gemini-native sessions, and kept bindings across a restart and a routing config reload.
+
+**Last updated:** 2026-12-14
 
 ### DL082 — OpenCode Go string-only tool results
 
@@ -3787,6 +3793,29 @@ merged. Replacing the remap with the stored model fails the test. Unit tests cov
 transitions in the change report, the PUT keep/clear contract, and the stable all-history range.
 
 **Last updated:** 2026-12-11
+
+### DL092 — Antigravity transient NOT_FOUND
+
+Antigravity occasionally answers a mid-session request with HTTP 404 and Google's generic body
+`{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`, although
+the same credential, project, model and session succeeded seconds earlier. Upstream treats every
+404 as a 12-hour model cooldown, which under ASA pins the session to an unusable credential.
+CPA matches only that generic body (`helps.IsAntigravityTransientNotFound`); a 404 that names a
+model or other resource is unchanged. A match takes the same-auth micro-retry used for transient
+TPU errors, and when those retries are spent the error carries a 30-second retry hint, which the
+conductor's 404 branch uses instead of 12 hours.
+
+**Implementation evidence:** `internal/runtime/executor/helps/antigravity_rpc_error.go`,
+`internal/runtime/executor/antigravity_executor_credits.go`,
+`internal/runtime/executor/antigravity_transient_not_found_test.go`, and
+`sdk/cliproxy/auth/absolute_session_affinity_test.go` (`TestNotFoundRetryAfterShortensModelCooldown`).
+
+**Recorded validation:** The executor tests cover stream recovery after one 404, a 30-second hint
+after exhausted retries, and no retry for a specific not-found body. Production telemetry from
+2026-11-20 to 2026-12-14 held two Antigravity 404s in about 10,000 attempts, both with this body,
+each following successful requests on the same session.
+
+**Last updated:** 2026-12-14
 
 ## Sync Checklist
 

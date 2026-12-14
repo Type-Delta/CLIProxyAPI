@@ -630,6 +630,10 @@ func (e *AntigravityExecutor) shouldAntigravitySameAuthMicroRetry(ctx context.Co
 		if helps.IsAntigravityIncompleteEnvelopeUnexpectedEOF(statusCode, body) {
 			return true, nil
 		}
+	case http.StatusNotFound:
+		if helps.IsAntigravityTransientNotFound(statusCode, body) {
+			return true, nil
+		}
 	}
 	if statusCode == http.StatusTooManyRequests {
 		decision := decideAntigravity429WithHeaders(body, headers)
@@ -1484,6 +1488,10 @@ func newAntigravityStatusErr(statusCode int, body []byte) statusErr {
 	return newAntigravityStatusErrWithHeaders(statusCode, nil, body)
 }
 
+// antigravityTransientNotFoundCooldown is the model cooldown after Google's generic
+// NOT_FOUND outlives the same-auth micro-retries.
+const antigravityTransientNotFoundCooldown = 30 * time.Second
+
 func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
 	err := statusErr{code: statusCode, msg: logging.RedactCredentialSecrets(string(body)), headers: headers.Clone()}
 	antigravity.VisitGoogleRPCErrorInfo(body, func(info antigravity.GoogleRPCErrorInfo) {
@@ -1506,6 +1514,10 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		if ceilingDelay := antigravityCeilingRetryAfter(headers, body, now); ceilingDelay != nil {
 			err.retryAfter = ceilingDelay
 		}
+	} else if helps.IsAntigravityTransientNotFound(statusCode, body) {
+		// Replace the default 12-hour 404 model cooldown once same-auth retries are spent.
+		cooldown := antigravityTransientNotFoundCooldown
+		err.retryAfter = &cooldown
 	} else if statusCode == http.StatusUnauthorized {
 		err.credentialScoped = true
 		if reason, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(http.StatusUnauthorized, body); policyCredTerm && !policyReqTerm && reason != "ACCESS_TOKEN_EXPIRED" {

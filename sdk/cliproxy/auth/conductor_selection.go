@@ -1631,6 +1631,29 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	return context.WithValue(ctx, prevalidatedAuthCandidatesKey{}, true)
 }
 
+// withAbsoluteBoundAuthState lets absolute session affinity distinguish a bound credential that
+// was filtered out of the selector pool (cooling, disabled, already tried) from a deleted one.
+func (m *Manager) withAbsoluteBoundAuthState(ctx context.Context, selector Selector, provider, routeModel string, headers http.Header) context.Context {
+	if affinity, ok := selector.(*SessionAffinitySelector); !ok || affinity == nil || !affinity.absoluteEnabled {
+		return ctx
+	}
+	return context.WithValue(ctx, absoluteBoundAuthStateKey{}, absoluteBoundAuthState(func(authID string) (bool, error) {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		auth := m.auths[authID]
+		if auth == nil {
+			return false, nil
+		}
+		if isAuthDisabled(auth) {
+			return true, errors.New("credential is disabled")
+		}
+		if _, err := m.availableAuthsForRouteModelForRequest(ctx, []*Auth{auth}, provider, routeModel, time.Now(), true, headers); err != nil {
+			return true, err
+		}
+		return true, errors.New("credential is not eligible for this request")
+	}))
+}
+
 func (m *Manager) transientlyUnavailableSessionAffinityAuthIDs(ctx context.Context, selector Selector, affinityCandidates []*Auth, routeModel string, opts cliproxyexecutor.Options, now time.Time) map[string]struct{} {
 	affinity, ok := selector.(*SessionAffinitySelector)
 	if !ok || affinity == nil || (!affinity.rebindOnQuotaOnly && !affinity.rebindNeverForModel(routeModel)) || len(affinityCandidates) == 0 {
@@ -3472,6 +3495,7 @@ func (m *Manager) pickNextLegacyOnce(ctx context.Context, provider, model string
 		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selectorCtx = m.withLoadLimitedAffinity(selectorCtx, affinityCandidates)
+		selectorCtx = m.withAbsoluteBoundAuthState(selectorCtx, selector, provider, model, opts.Headers)
 		if deferAffinityRecovery {
 			prepare := affinityRecoveryPrepare(func(ctx context.Context, fullPool, narrowed []*Auth) (context.Context, []*Auth, error) {
 				return m.prepareRuleAffinityRecovery(ctx, provider, model, fullPool, narrowed, func(candidate *Auth) bool {
@@ -4151,6 +4175,7 @@ func (m *Manager) pickNextMixedLegacyOnce(ctx context.Context, providers []strin
 		}
 		selectorCtx = withSessionAffinityTransientAuthIDs(selectorCtx, transientAuthIDs)
 		selectorCtx = m.withLoadLimitedAffinity(selectorCtx, affinityCandidates)
+		selectorCtx = m.withAbsoluteBoundAuthState(selectorCtx, selector, "mixed", model, opts.Headers)
 		if deferAffinityRecovery {
 			prepare := affinityRecoveryPrepare(func(ctx context.Context, fullPool, narrowed []*Auth) (context.Context, []*Auth, error) {
 				return m.prepareRuleAffinityRecovery(ctx, selectionProvider, model, fullPool, narrowed, func(candidate *Auth) bool {
