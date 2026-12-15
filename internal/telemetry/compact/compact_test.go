@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -403,5 +404,31 @@ func TestCompactionWaitsForDisk(t *testing.T) {
 	}
 	if status, err = JobStatus(ctx, db); err != nil || status.State != "done" {
 		t.Fatalf("status = %+v, %v", status, err)
+	}
+}
+
+// TestCompactionStatementsOutlastDriverReadTimeout covers OPTIMIZE ... FINAL and
+// INSERT ... SELECT, which send nothing until the server finishes. The driver's
+// read timeout (300s by default) used to abort them while ClickHouse kept
+// working, and every retry of the failed job repeated the whole merge.
+func TestCompactionStatementsOutlastDriverReadTimeout(t *testing.T) {
+	ctx := context.Background()
+	base := chtest.New(t)
+	u, err := url.Parse(chtest.DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("read_timeout", "1s")
+	u.RawQuery = q.Encode()
+	h := clickhouse.NewHandle(clickhouse.Config{DSN: u.String(), Database: base.Database()})
+	t.Cleanup(func() { _ = h.Close() })
+	db, err := h.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := &job{db: db}
+	if err = j.exec(ctx, "SELECT sleep(2) FORMAT Null"); err != nil {
+		t.Fatalf("statement slower than the read timeout failed: %v", err)
 	}
 }

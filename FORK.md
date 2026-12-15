@@ -3817,6 +3817,28 @@ each following successful requests on the same session.
 
 **Last updated:** 2026-12-14
 
+### DL093 — Telemetry compaction statements outlast the driver read timeout
+
+The storage-v2 compaction job (`internal/telemetry/compact`) issues `OPTIMIZE ... FINAL`,
+`CREATE ... AS SELECT` and `INSERT ... SELECT` statements that send nothing back until ClickHouse
+finishes. clickhouse-go applies its read timeout (300 seconds by default) to every statement
+whose context has no deadline, so a merge longer than five minutes failed on the client while the
+server finished it. The failed job then retried and ran the same merge again. Each compaction
+statement now runs under a 24-hour context deadline, which the driver uses in place of its read
+timeout. Job cancellation still stops the statement.
+
+**Implementation evidence:** `internal/telemetry/compact/compact.go` (`job.exec`),
+`internal/telemetry/compact/swap.go`, and `internal/telemetry/compact/compact_test.go`
+(`TestCompactionStatementsOutlastDriverReadTimeout`); `internal/clickhouse/chtest` exposes `DSN`
+for the test.
+
+**Recorded validation:** In production on 2026-12-14, one `attempts` partition `OPTIMIZE` ran five
+times. Each run took the server 291 to 458 seconds, and each time the client failed with `i/o
+timeout` after about 300 seconds. The regression test connects with `read_timeout=1s` and runs a
+2-second statement. It reproduced the same `i/o timeout` before the fix and passes after it.
+
+**Last updated:** 2026-12-15
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

@@ -235,6 +235,21 @@ func (j *job) bytesOnDisk(ctx context.Context, tableName, partitionID string) (u
 	return n, nil
 }
 
+// statementTimeout bounds one compaction statement. clickhouse-go aborts any
+// statement after its read timeout (300s by default) unless the context has a
+// deadline. OPTIMIZE ... FINAL and INSERT ... SELECT send nothing until the
+// server finishes, so the client gave up while ClickHouse kept working, and
+// each retry of the failed job repeated the merge.
+const statementTimeout = 24 * time.Hour
+
+// exec runs a compaction statement under statementTimeout instead of the
+// driver's read timeout. Job cancellation still stops it.
+func (j *job) exec(ctx context.Context, query string, args ...any) error {
+	ctx, cancel := context.WithTimeout(ctx, statementTimeout)
+	defer cancel()
+	return j.db.Conn().Exec(ctx, query, args...)
+}
+
 // partitions rewrites each active partition, then OPTIMIZEs it so old parts
 // merge away. A nil rewrite only re-merges the partition.
 func (j *job) partitions(ctx context.Context, tableName string, rewrite func(context.Context, string) error) error {
@@ -272,7 +287,7 @@ func (j *job) partitions(ctx context.Context, tableName string, rewrite func(con
 				return err
 			}
 		}
-		if err = j.db.Conn().Exec(ctx, "OPTIMIZE TABLE "+j.table(tableName)+" PARTITION ID '"+id+"' FINAL"); err != nil {
+		if err = j.exec(ctx, "OPTIMIZE TABLE "+j.table(tableName)+" PARTITION ID '"+id+"' FINAL"); err != nil {
 			return fmt.Errorf("optimize %s partition %s: %w", tableName, id, err)
 		}
 		j.cp.PartitionsDone = append(j.cp.PartitionsDone, id)

@@ -22,10 +22,7 @@ const container = "cpa-test-clickhouse"
 
 func Handle(t testing.TB) *clickhouse.Handle {
 	t.Helper()
-	dsn := os.Getenv("CPA_TEST_CLICKHOUSE_DSN")
-	if dsn == "" {
-		dsn = dockerDSN(t)
-	}
+	dsn := DSN(t)
 	var random [12]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		t.Fatal(err)
@@ -66,6 +63,15 @@ func New(t testing.TB) *clickhouse.DB {
 		t.Fatal(err)
 	}
 	return db
+}
+
+// DSN returns the test server from CPA_TEST_CLICKHOUSE_DSN, starting Docker when unset.
+func DSN(t testing.TB) string {
+	t.Helper()
+	if dsn := os.Getenv("CPA_TEST_CLICKHOUSE_DSN"); dsn != "" {
+		return dsn
+	}
+	return dockerDSN(t)
 }
 func dockerDSN(t testing.TB) string {
 	t.Helper()

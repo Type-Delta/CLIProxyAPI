@@ -42,11 +42,11 @@ func (j *job) swap(ctx context.Context, tableName, targetKey, idCol string) erro
 		}
 		if !ready || j.cp.Phase == "" {
 			// A crash during CREATE ... AS SELECT can leave a partial lookup table.
-			if err = j.db.Conn().Exec(ctx, "DROP TABLE IF EXISTS "+j.table(sessionsTmp)+" SYNC"); err != nil {
+			if err = j.exec(ctx, "DROP TABLE IF EXISTS "+j.table(sessionsTmp)+" SYNC"); err != nil {
 				return fmt.Errorf("drop %s: %w", sessionsTmp, err)
 			}
 			query := "CREATE TABLE " + j.table(sessionsTmp) + " ENGINE = MergeTree ORDER BY content_id AS SELECT content_id, argMin(session_id, first_observed_at) AS session_id FROM " + j.table("transcript_entries") + " GROUP BY content_id"
-			if err = j.db.Conn().Exec(ctx, query); err != nil {
+			if err = j.exec(ctx, query); err != nil {
 				return fmt.Errorf("build %s: %w", sessionsTmp, err)
 			}
 			j.cp.Phase = ""
@@ -62,14 +62,14 @@ func (j *job) swap(ctx context.Context, tableName, targetKey, idCol string) erro
 	}
 	if j.cp.Phase == "" || !slices.Equal(liveCols, nextCols) {
 		// A missing staging table or one from an older binary restarts the copy.
-		if err = j.db.Conn().Exec(ctx, "DROP TABLE IF EXISTS "+j.table(next)+" SYNC"); err != nil {
+		if err = j.exec(ctx, "DROP TABLE IF EXISTS "+j.table(next)+" SYNC"); err != nil {
 			return fmt.Errorf("drop %s: %w", next, err)
 		}
 		ddl, errDDL := store.StagingDDL(j.db, next)
 		if errDDL != nil {
 			return errDDL
 		}
-		if err = j.db.Conn().Exec(ctx, ddl); err != nil {
+		if err = j.exec(ctx, ddl); err != nil {
 			return fmt.Errorf("create %s: %w", next, err)
 		}
 		if nextCols, err = j.columns(ctx, next); err != nil {
@@ -138,7 +138,7 @@ func (j *job) cutover(ctx context.Context, cp copier) error {
 	if staged < live {
 		return fmt.Errorf("verify %s copy: %s has %d distinct %s, source has %d", cp.table, cp.next, staged, cp.idCol, live)
 	}
-	if err := j.db.Conn().Exec(ctx, "EXCHANGE TABLES "+j.table(cp.table)+" AND "+j.table(cp.next)); err != nil {
+	if err := j.exec(ctx, "EXCHANGE TABLES "+j.table(cp.table)+" AND "+j.table(cp.next)); err != nil {
 		return fmt.Errorf("exchange %s: %w", cp.table, err)
 	}
 	log.Infof("telemetry compaction swapped %s (%d distinct ids)", cp.table, staged)
@@ -151,7 +151,7 @@ func (j *job) cleanup(ctx context.Context, next string, content bool) error {
 		drop = append(drop, sessionsTmp)
 	}
 	for _, name := range drop {
-		if err := j.db.Conn().Exec(ctx, "DROP TABLE IF EXISTS "+j.table(name)+" SYNC"); err != nil {
+		if err := j.exec(ctx, "DROP TABLE IF EXISTS "+j.table(name)+" SYNC"); err != nil {
 			return fmt.Errorf("drop %s: %w", name, err)
 		}
 	}
@@ -214,7 +214,7 @@ func (c copier) copy(ctx context.Context, bucket int, excludeCopied bool) error 
 	if !c.content {
 		cols := strings.Join(c.cols, ",")
 		query := "INSERT INTO " + c.job.table(c.next) + " (" + cols + ") SELECT " + cols + " FROM " + c.job.table(c.table) + " FINAL WHERE " + where
-		if err := c.job.db.Conn().Exec(ctx, query, args...); err != nil {
+		if err := c.job.exec(ctx, query, args...); err != nil {
 			return fmt.Errorf("copy %s bucket %d: %w", c.table, bucket, err)
 		}
 		return nil
