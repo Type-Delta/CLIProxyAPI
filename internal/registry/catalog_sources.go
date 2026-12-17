@@ -135,6 +135,7 @@ type CatalogSourceStatus struct {
 type CatalogRefreshResult struct {
 	Catalog          string                         `json:"catalog"`
 	CodexCatalog     string                         `json:"codex_catalog"`
+	CodexPrompt      string                         `json:"codex_prompt"`
 	DevinCatalog     string                         `json:"devin_catalog"`
 	Sources          CatalogSources                 `json:"sources"`
 	Catalogs         map[string]CatalogSourceStatus `json:"catalogs"`
@@ -604,7 +605,7 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 		errDevin      error
 		wg            sync.WaitGroup
 	)
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		generalStatus, errGeneral = generalCatalogUpdater.refreshOnDemandWithProxy(ctx, effectiveFallback.Catalog, proxyURL, modelsURLs)
@@ -616,6 +617,12 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 	go func() {
 		defer wg.Done()
 		devinStatus, errDevin = devinCatalogUpdater.refreshOnDemandWithProxy(ctx, effectiveFallback.DevinCatalog, proxyURL, devinModelsURLs)
+	}()
+	var codexPromptStatus CatalogSourceStatus
+	var errCodexPrompt error
+	go func() {
+		defer wg.Done()
+		codexPromptStatus, errCodexPrompt = refreshCodexClientPromptOnDemand(ctx, effectiveFallback.CodexPrompt, proxyURL)
 	}()
 	wg.Wait()
 
@@ -630,6 +637,7 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 	result := CatalogRefreshResult{
 		Catalog:      generalStatus.Source,
 		CodexCatalog: codexStatus.Source,
+		CodexPrompt:  codexPromptStatus.Source,
 		DevinCatalog: devinStatus.Source,
 		Sources: CatalogSources{
 			Catalog:      generalStatus.Source,
@@ -639,11 +647,12 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 		Catalogs: map[string]CatalogSourceStatus{
 			"catalog":       generalStatus,
 			"codex-catalog": codexStatus,
+			"codex-prompt":  codexPromptStatus,
 			"devin-catalog": devinStatus,
 		},
 		ChangedProviders: changed,
 	}
-	return result, errors.Join(errGeneral, errCodex, errDevin)
+	return result, errors.Join(errGeneral, errCodex, errCodexPrompt, errDevin)
 }
 
 func configureCatalogs(ctx context.Context, sources CatalogSources, local, home bool, proxyURL string) {
@@ -654,6 +663,7 @@ func configureCatalogs(ctx context.Context, sources CatalogSources, local, home 
 	sources = effectiveCatalogSources(sources, local, home)
 	generalCatalogUpdater.configureWithProxy(ctx, sources.Catalog, proxyURL)
 	codexCatalogUpdater.configureWithProxy(ctx, sources.CodexCatalog, proxyURL)
+	codexPromptUpdater.configureWithProxy(ctx, sources.CodexPrompt, proxyURL)
 	devinCatalogUpdater.configureWithProxy(ctx, sources.DevinCatalog, proxyURL)
 }
 
@@ -670,7 +680,7 @@ func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSo
 		general = "disabled"
 		devin = "disabled"
 	}
-	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin}
+	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), CodexPrompt: selectSource(sources.CodexPrompt), DevinCatalog: devin}
 }
 
 func validateDevinCatalogBytes(data []byte) error {

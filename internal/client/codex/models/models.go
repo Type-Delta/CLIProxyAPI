@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	log "github.com/sirupsen/logrus"
 )
 
 type codexClientModelsPayload struct {
@@ -28,12 +29,15 @@ type WebSearchCapabilityForModelFunc func(string) *bool
 type ToolSearchCapabilityForModelFunc func(id string) bool
 
 var (
-	codexClientModelTemplatesMu       sync.Mutex
-	codexClientModelTemplatesLoaded   bool
-	codexClientModelTemplatesRevision uint64
-	codexClientModelTemplates         map[string]map[string]any
-	codexClientDefaultTemplate        map[string]any
-	codexClientModelTemplatesErr      error
+	codexClientModelTemplatesMu           sync.Mutex
+	codexClientModelTemplatesLoaded       bool
+	codexClientModelTemplatesRevision     uint64
+	codexClientModelTemplates             map[string]map[string]any
+	codexClientDefaultTemplate            map[string]any
+	codexClientModelTemplatesErr          error
+	codexClientInstructionWarningsMu      sync.Mutex
+	codexClientInstructionWarnings        = map[string]struct{}{}
+	codexClientInstructionWarningRevision uint64
 )
 
 var codexClientAllowedReasoningLevels = map[string]struct{}{
@@ -115,6 +119,17 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 	}
 
 	result := make([]map[string]any, 0, len(models))
+	genericInstructions, _ := registry.GetCodexClientGenericInstructions()
+	genericGPTCount := 0
+	for _, model := range models {
+		id := codexClientMetadataModelID(strings.TrimSpace(stringModelValue(model, "id")))
+		if strings.HasPrefix(strings.ToLower(id), "gpt-") && templates[id] == nil && nearestCodexClientFamilyTemplate(id, templates) == nil && genericInstructions != "" {
+			genericGPTCount++
+		}
+	}
+	if genericGPTCount > 0 && len(genericInstructions)*(genericGPTCount+1) > 1<<20 {
+		genericInstructions = ""
+	}
 	for _, model := range models {
 		id := strings.TrimSpace(stringModelValue(model, "id"))
 		if id == "" {
@@ -123,7 +138,19 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 
 		metadataID := codexClientMetadataModelID(id)
 
-		if template, ok := templates[metadataID]; ok {
+		template, exactTemplate := templates[metadataID]
+		inheritedTemplate := false
+		genericPrompt := false
+		if !exactTemplate && strings.HasPrefix(strings.ToLower(metadataID), "gpt-") {
+			if familyTemplate := nearestCodexClientFamilyTemplate(metadataID, templates); familyTemplate != nil {
+				template = familyTemplate
+				inheritedTemplate = true
+			} else {
+				genericPrompt = true
+			}
+		}
+
+		if template != nil && !genericPrompt {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
 			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
@@ -156,12 +183,21 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			}
 			applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
+			if inheritedTemplate {
+				warnCodexClientInstructionFallback(id, "nearest family template")
+			}
 			result = append(result, entry)
 			continue
 		}
 
 		entry := cloneCodexClientModelMap(defaultTemplate)
 		applyCodexClientModelMetadata(entry, id, model, optimizeMultiAgentV2, clientVersion)
+		if genericPrompt {
+			if genericInstructions != "" {
+				applyCodexClientInstructions(entry, genericInstructions)
+				warnCodexClientInstructionFallback(id, "Codex release prompt")
+			}
+		}
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
@@ -179,6 +215,115 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 	})
 
 	return result
+}
+
+type codexClientModelVersion struct {
+	family string
+	parts  []int
+	valid  bool
+}
+
+func parseCodexClientModelVersion(id string) codexClientModelVersion {
+	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "gpt-")
+	segments := strings.Split(trimmed, "-")
+	if len(segments) == 0 {
+		return codexClientModelVersion{}
+	}
+	versionParts := strings.Split(segments[0], ".")
+	parts := make([]int, len(versionParts))
+	for index, part := range versionParts {
+		value, err := strconv.Atoi(part)
+		if err != nil {
+			return codexClientModelVersion{}
+		}
+		parts[index] = value
+	}
+	family := ""
+	if len(segments) > 1 {
+		family = strings.Join(segments[1:], "-")
+	}
+	return codexClientModelVersion{family: family, parts: parts, valid: true}
+}
+
+func compareCodexClientVersions(left, right []int) int {
+	length := len(left)
+	if len(right) > length {
+		length = len(right)
+	}
+	for index := 0; index < length; index++ {
+		leftValue, rightValue := 0, 0
+		if index < len(left) {
+			leftValue = left[index]
+		}
+		if index < len(right) {
+			rightValue = right[index]
+		}
+		if leftValue < rightValue {
+			return -1
+		}
+		if leftValue > rightValue {
+			return 1
+		}
+	}
+	return 0
+}
+
+func nearestCodexClientFamilyTemplate(id string, templates map[string]map[string]any) map[string]any {
+	target := parseCodexClientModelVersion(id)
+	if !target.valid || target.family == "" {
+		return nil
+	}
+	var closestOlder map[string]any
+	var closestOlderVersion []int
+	var closest map[string]any
+	var closestVersion []int
+	for slug, template := range templates {
+		candidate := parseCodexClientModelVersion(slug)
+		if !candidate.valid || candidate.family != target.family {
+			continue
+		}
+		if closest == nil || compareCodexClientVersions(candidate.parts, closestVersion) < 0 {
+			closest, closestVersion = template, candidate.parts
+		}
+		if compareCodexClientVersions(candidate.parts, target.parts) <= 0 && (closestOlder == nil || compareCodexClientVersions(candidate.parts, closestOlderVersion) > 0) {
+			closestOlder, closestOlderVersion = template, candidate.parts
+		}
+	}
+	if closestOlder != nil {
+		return closestOlder
+	}
+	return closest
+}
+
+func applyCodexClientInstructions(entry map[string]any, instructions string) {
+	entry["base_instructions"] = instructions
+	entry["model_messages"] = map[string]any{
+		"instructions_template":  instructions,
+		"instructions_variables": nil,
+		"approvals":              nil,
+		"collaboration_modes":    nil,
+		"auto_review":            nil,
+		"permissions":            nil,
+		"multi_agent":            nil,
+	}
+}
+
+func warnCodexClientInstructionFallback(model, source string) {
+	revision := registry.GetCodexClientModelsRevision()
+	codexClientInstructionWarningsMu.Lock()
+	if codexClientInstructionWarningRevision != revision {
+		codexClientInstructionWarnings = make(map[string]struct{})
+		codexClientInstructionWarningRevision = revision
+	}
+	key := model
+	_, alreadyLogged := codexClientInstructionWarnings[key]
+	if !alreadyLogged {
+		codexClientInstructionWarnings[key] = struct{}{}
+	}
+	codexClientInstructionWarningsMu.Unlock()
+	if !alreadyLogged {
+		log.Warnf("Codex model %s has no catalog template; using %s", model, source)
+	}
 }
 
 func maxCodexClientTemplatePriority(templates map[string]map[string]any) int {

@@ -9,6 +9,45 @@ import (
 	"github.com/MoeForge/moego/json"
 )
 
+func TestFetchCodexClientPromptResolvesIncludeStrFromPinnedRelease(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"tag_name":"rust-v0.178.0"}`))
+		case "/rust-v0.178.0/codex-rs/models-manager/src/model_info.rs":
+			_, _ = w.Write([]byte(`pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");`))
+		case "/rust-v0.178.0/codex-rs/models-manager/prompt.md":
+			_, _ = w.Write([]byte("You are Codex, a test prompt."))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	data, source, err := fetchCodexClientPrompt(context.Background(), server.URL)
+	if err != nil {
+		t.Fatalf("fetchCodexClientPrompt: %v", err)
+	}
+	if string(data) != "You are Codex, a test prompt." || source != server.URL+"/rust-v0.178.0/codex-rs/models-manager/prompt.md" {
+		t.Fatalf("prompt = %q from %q", data, source)
+	}
+}
+
+func TestPublishCodexClientPromptKeepsLastValidValue(t *testing.T) {
+	previous, _ := GetCodexClientGenericInstructions()
+	if err := publishCodexClientPrompt([]byte("You are Codex, a valid test prompt."), "test"); err != nil {
+		t.Fatalf("publish valid prompt: %v", err)
+	}
+	t.Cleanup(func() { _ = publishCodexClientPrompt([]byte(previous), "test cleanup") })
+	if err := publishCodexClientPrompt([]byte("not a prompt"), "test invalid"); err == nil {
+		t.Fatal("publish invalid prompt succeeded")
+	}
+	got, _ := GetCodexClientGenericInstructions()
+	if got != "You are Codex, a valid test prompt." {
+		t.Fatalf("prompt after invalid publish = %q", got)
+	}
+}
+
 func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	data, revision := GetCodexClientModelsSnapshot()
 	if revision == 0 {

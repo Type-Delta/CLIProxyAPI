@@ -8,16 +8,16 @@ import (
 func TestEffectiveCatalogSources(t *testing.T) {
 	for _, local := range []bool{false, true} {
 		for _, home := range []bool{false, true} {
-			for mask := 0; mask < 8; mask++ {
+			for mask := 0; mask < 16; mask++ {
 				sources := CatalogSources{}
-				fields := []*string{&sources.Catalog, &sources.CodexCatalog, &sources.DevinCatalog}
+				fields := []*string{&sources.Catalog, &sources.CodexCatalog, &sources.CodexPrompt, &sources.DevinCatalog}
 				for index, field := range fields {
 					if mask&(1<<index) != 0 {
 						*field = "https://example.com/catalog.json"
 					}
 				}
 				got := effectiveCatalogSources(sources, local, home)
-				values := []string{got.Catalog, got.CodexCatalog, got.DevinCatalog}
+				values := []string{got.Catalog, got.CodexCatalog, got.CodexPrompt, got.DevinCatalog}
 				for index, field := range fields {
 					want := *field
 					if want == "" && local {
@@ -26,7 +26,7 @@ func TestEffectiveCatalogSources(t *testing.T) {
 					if index == 0 && home {
 						want = "disabled"
 					}
-					if index == 2 && home {
+					if index == 3 && home {
 						want = "disabled"
 					}
 					if values[index] != want {

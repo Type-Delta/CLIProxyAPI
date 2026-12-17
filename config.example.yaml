@@ -18,6 +18,7 @@ config-version: 8
 models:
   catalog: ""
   codex-catalog: ""
+  codex-prompt: ""
   devin-catalog: ""
 
 # Listener, TLS, network discovery, and server operation.

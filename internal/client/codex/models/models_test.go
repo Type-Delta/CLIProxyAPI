@@ -1761,6 +1761,9 @@ func TestCodexClientModelsResponse_NonTemplateCatalogStaysWithinOneMiB(t *testin
 	for index := 0; index < 120; index++ {
 		ids = append(ids, fmt.Sprintf("custom-model-%d", index))
 	}
+	for index := 0; index < 2; index++ {
+		ids = append(ids, fmt.Sprintf("gpt-9.%d-unknown", index))
+	}
 	available := make([]map[string]any, 0, len(ids))
 	for _, id := range ids {
 		available = append(available, map[string]any{"id": id})
@@ -1796,6 +1799,69 @@ func TestCodexClientModelsResponse_NonTemplateCatalogStaysWithinOneMiB(t *testin
 	}
 	if stringModelValue(customModel, "base_instructions") != codexClientFallbackInstructions {
 		t.Fatalf("custom base_instructions = %q", stringModelValue(customModel, "base_instructions"))
+	}
+}
+
+func TestCodexClientModelsResponse_ResolvesUncataloguedGPTInstructions(t *testing.T) {
+	raw, revision := registry.GetCodexClientModelsSnapshot()
+	var payload codexClientModelsPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("decode catalog: %v", err)
+	}
+	filtered := payload.Models[:0]
+	for _, model := range payload.Models {
+		if stringModelValue(model, "slug") != "gpt-6.3-astra" {
+			filtered = append(filtered, model)
+		}
+	}
+	payload.Models = filtered
+	customCatalog, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode catalog: %v", err)
+	}
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+	if _, _, err = loadCodexClientModelTemplatesSnapshot(customCatalog, revision+1); err != nil {
+		t.Fatalf("load custom catalog: %v", err)
+	}
+
+	response := BuildResponseForClient([]map[string]any{
+		{"id": "gpt-6.3-astra"},
+		{"id": "gpt-9.1-unknown"},
+		{"id": "claude-uncatalogued"},
+	}, nil, false, "")
+	entries := response["models"].([]map[string]any)
+	bySlug := make(map[string]map[string]any, len(entries))
+	for _, entry := range entries {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+	family := bySlug["gpt-6.3-astra"]
+	templates, _, err := loadCodexClientModelTemplatesSnapshot(customCatalog, revision+1)
+	if err != nil {
+		t.Fatalf("reload custom catalog: %v", err)
+	}
+	if stringModelValue(family, "base_instructions") != stringModelValue(templates["gpt-6.2-astra"], "base_instructions") {
+		t.Fatalf("family fallback instructions did not match gpt-6.2-astra")
+	}
+	generic := bySlug["gpt-9.1-unknown"]
+	wantGeneric, _ := registry.GetCodexClientGenericInstructions()
+	if stringModelValue(generic, "base_instructions") != wantGeneric {
+		t.Fatalf("generic fallback instructions = %q, want embedded Codex prompt", stringModelValue(generic, "base_instructions"))
+	}
+	if stringModelValue(bySlug["claude-uncatalogued"], "base_instructions") != codexClientFallbackInstructions {
+		t.Fatalf("non-GPT fallback unexpectedly changed")
 	}
 }
 

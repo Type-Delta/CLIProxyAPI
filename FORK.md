@@ -4187,3 +4187,12 @@ The Astra 6.3 and Sol rechecks found and the follow-up changes fixed alias-aware
 ### 2026-12-14 - Final concurrency audit closure
 
 Serialized all ClickHouse pricing mutations with online reprice, and protected reprice’s legacy-import/close lifecycle check under the store lock. This closes the final audit concern about stale catalog writes and concurrent backend shutdown during online reprocessing.
+### DL094 — Codex catalog prompt resolution
+
+The Codex model catalog keeps the upstream template for catalogued models. An uncatalogued `gpt-*` model inherits the nearest same-family template by version, or receives the generic prompt extracted from the latest pinned OpenAI Codex release. Non-GPT models retain the compact fallback so the serialized catalog remains within Codex's 1 MiB limit. Prompt refreshes keep the last accepted value and the embedded release prompt when a source, release tag, include path, or content validation fails. A configurable `models.codex-prompt` source follows the existing catalog source policy.
+
+**Implementation evidence:** `internal/client/codex/models/models.go`, `internal/registry/{codex_prompt.go,catalog_config.go,catalog_sources.go}`, `internal/registry/models/codex_prompt.md`, `scripts/update-codex-prompt.sh`, and the focused catalog and prompt extraction tests.
+
+**Recorded validation:** Focused model and registry tests, `go vet ./...`, and the disposable server build pass. The full suite was run and reported unrelated pre-existing environment and management-panel artifact failures; the touched packages pass independently.
+
+**Last updated:** 2026-12-17
