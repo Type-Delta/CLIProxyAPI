@@ -4196,3 +4196,13 @@ The Codex model catalog keeps the upstream template for catalogued models. An un
 **Recorded validation:** Focused model and registry tests, `go vet ./...`, and the disposable server build pass. The full suite was run and reported unrelated pre-existing environment and management-panel artifact failures; the touched packages pass independently.
 
 **Last updated:** 2026-12-17
+
+### DL095 — Bounded Codex stream recovery and telemetry body reuse
+
+Replayable Codex stream recovery consumes the request-wide retry budget when a positive `request-retry` value is configured. Deployments that disable ordinary retry rounds retain a bounded three-sweep recovery allowance. Telemetry captures reuse one immutable body allocation for identical upstream attempts, so retries do not multiply the request body in the live Go heap while preserving the existing per-attempt record format.
+
+**Implementation evidence:** `sdk/cliproxy/auth/{conductor_execution.go,conductor_codex_stream_retry.go}`, `internal/logging/telemetry_capture.go`, and the focused auth and telemetry regression tests.
+
+**Recorded validation:** Focused Codex outage, stream-overload, telemetry-capture, and executor-helper tests pass. Broader executor-package validation retains a pre-existing `TestMissingAntigravityProjectIDError_PreservesCauseTOSViolationAndMetadata` failure unrelated to this change.
+
+**Last updated:** 2026-12-18

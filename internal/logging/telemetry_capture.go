@@ -2,6 +2,7 @@ package logging
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,13 +17,14 @@ const TelemetryCaptureContextKey = "TELEMETRY_CAPTURE"
 
 // TelemetryCapture holds upstream data until the client request finishes.
 type TelemetryCapture struct {
-	mu        sync.Mutex
-	dir       string
-	attempts  []record.Attempt
-	responses []*FileBodySource
-	timelines []*FileBodySource
-	secrets   []string
-	finished  bool
+	mu         sync.Mutex
+	dir        string
+	attempts   []record.Attempt
+	bodyCopies map[[sha256.Size]byte][][]byte
+	responses  []*FileBodySource
+	timelines  []*FileBodySource
+	secrets    []string
+	finished   bool
 }
 
 func NewTelemetryCapture(dir string) *TelemetryCapture { return &TelemetryCapture{dir: dir} }
@@ -107,7 +109,24 @@ func (c *TelemetryCapture) StartAttempt(a record.Attempt) {
 	a.StartedAt = time.Now()
 	a.URL = MaskURL(a.URL)
 	a.Headers = MaskHeaders(a.Headers)
-	a.Body = bytes.Clone(a.Body)
+	if len(a.Body) > 0 {
+		fingerprint := sha256.Sum256(a.Body)
+		var canonical []byte
+		for _, candidate := range c.bodyCopies[fingerprint] {
+			if bytes.Equal(candidate, a.Body) {
+				canonical = candidate
+				break
+			}
+		}
+		if canonical == nil {
+			canonical = bytes.Clone(a.Body)
+			if c.bodyCopies == nil {
+				c.bodyCopies = make(map[[sha256.Size]byte][][]byte)
+			}
+			c.bodyCopies[fingerprint] = append(c.bodyCopies[fingerprint], canonical)
+		}
+		a.Body = canonical
+	}
 	c.attempts = append(c.attempts, a)
 	c.responses = append(c.responses, nil)
 	c.timelines = append(c.timelines, nil)
@@ -212,6 +231,7 @@ func (c *TelemetryCapture) Finish() []record.Attempt {
 	}
 	c.responses = nil
 	c.timelines = nil
+	c.bodyCopies = nil
 	c.finished = true
 	return c.attempts
 }

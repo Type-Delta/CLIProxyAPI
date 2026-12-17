@@ -1,6 +1,7 @@
 package logging
 
 import (
+	"bytes"
 	"errors"
 	"net/http"
 	"os"
@@ -14,6 +15,29 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 )
+
+func TestTelemetryCaptureReusesIdenticalAttemptBodies(t *testing.T) {
+	capture := NewTelemetryCapture(t.TempDir())
+	bodyA := bytes.Repeat([]byte("a"), 1024)
+	bodyB := bytes.Repeat([]byte("b"), 1024)
+	for _, body := range [][]byte{bodyA, bodyB, bodyA} {
+		capture.StartAttempt(record.Attempt{Body: body})
+	}
+
+	attempts := capture.Finish()
+	if len(attempts) != 3 {
+		t.Fatalf("Finish() returned %d attempts, want 3", len(attempts))
+	}
+	wantBodies := [][]byte{bodyA, bodyB, bodyA}
+	for index := range attempts {
+		if !bytes.Equal(attempts[index].Body, wantBodies[index]) {
+			t.Fatalf("attempt %d body changed", index+1)
+		}
+	}
+	if &attempts[2].Body[0] != &attempts[0].Body[0] {
+		t.Fatal("a repeated body owns a separate allocation")
+	}
+}
 
 func TestTelemetryAttemptSpoolsLazily(t *testing.T) {
 	dir := t.TempDir()

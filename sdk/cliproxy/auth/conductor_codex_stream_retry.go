@@ -11,7 +11,21 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-const codexStreamRetryMinDelay = time.Second
+const (
+	codexStreamRetryMinDelay           = time.Second
+	defaultCodexStreamRecoveryRetryCap = 3
+)
+
+func codexStreamRecoveryRetryCap(requestRetry int) int {
+	if requestRetry > 0 {
+		return requestRetry
+	}
+	return defaultCodexStreamRecoveryRetryCap
+}
+
+func codexStreamRecoveryAllowed(requestRetry, attempt, recoveryAttempts int) bool {
+	return (requestRetry <= 0 || attempt < requestRetry) && recoveryAttempts < codexStreamRecoveryRetryCap(requestRetry)
+}
 
 func canRetryCodexStream(ctx context.Context, req cliproxyexecutor.Request) bool {
 	return ctx != nil && ctx.Done() != nil && !cliproxyexecutor.RequiredUpstreamWebsocket(ctx) &&

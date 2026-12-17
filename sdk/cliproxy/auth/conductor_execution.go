@@ -832,6 +832,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	retryRoundPending := false
 	retryRoundWaited := false
 	retryingCodexStream := false
+	codexStreamRecoveryAttempts := 0
 	defer func() {
 		if retryingCodexStream {
 			cliproxyexecutor.NotifyContinuityWaitEnd(ctx)
@@ -943,7 +944,9 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if !(m.HomeEnabled() && lastErr != nil && !upstreamAttempted && committedAntigravityCredentialID(ctx) != "" && !errors.Is(errStream, context.Canceled) && !errors.Is(errStream, context.DeadlineExceeded)) {
 			lastErr = keepPreferredCandidateError(lastErr, errStream)
 		}
-		if delay, retry := m.codexStreamRetryDelay(ctx, opts, normalized, retryModel, errStream, roundAttempted); retry {
+		if delay, retry := m.codexStreamRetryDelay(ctx, opts, normalized, retryModel, errStream, roundAttempted); retry &&
+			codexStreamRecoveryAllowed(defaultRequestRetry, attempt, codexStreamRecoveryAttempts) {
+			codexStreamRecoveryAttempts++
 			if !retryingCodexStream {
 				retryingCodexStream = true
 				cliproxyexecutor.NotifyContinuityWaitStart(ctx)
@@ -951,8 +954,15 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			if errWait := waitForCooldown(ctx, delay, 0); errWait != nil {
 				return nil, errWait
 			}
-			// Recovery sweeps are independent of the ordinary per-credential retry budget.
-			attempt = 0
+			if defaultRequestRetry > 0 {
+				attempt++
+				if shareStreamAttempts {
+					continuitySession.codexAttemptsUsed++
+				}
+			} else {
+				// Preserve immediate recovery when ordinary retry rounds are disabled.
+				attempt = 0
+			}
 			continue
 		}
 		if retryingCodexStream {

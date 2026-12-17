@@ -228,3 +228,24 @@ func TestExecuteStream_BootstrapOverload_StopsAtCredentialBudget(t *testing.T) {
 	}
 	t.Logf("total upstream attempts across retry sweeps: %d", attempts)
 }
+
+func TestCodexStreamRecoveryRetryCap(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		requestRetry     int
+		attempt          int
+		recoveryAttempts int
+		want             bool
+	}{
+		{name: "positive budget remains", requestRetry: 3, attempt: 2, recoveryAttempts: 2, want: true},
+		{name: "positive budget exhausted", requestRetry: 3, attempt: 3, recoveryAttempts: 2, want: false},
+		{name: "zero budget keeps bounded recovery", requestRetry: 0, attempt: 0, recoveryAttempts: 2, want: true},
+		{name: "zero budget recovery cap", requestRetry: 0, attempt: 0, recoveryAttempts: 3, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := codexStreamRecoveryAllowed(test.requestRetry, test.attempt, test.recoveryAttempts); got != test.want {
+				t.Fatalf("codexStreamRecoveryAllowed(%d, %d, %d) = %t, want %t", test.requestRetry, test.attempt, test.recoveryAttempts, got, test.want)
+			}
+		})
+	}
+}
