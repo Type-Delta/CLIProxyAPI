@@ -3723,16 +3723,18 @@ effective limit and source.
 ### DL089 — Reasoning effort cap and requested-effort telemetry
 
 `requests.payload.cap-reasoning-effort-at-high` is an opt-in experiment.
-The outgoing payload caps `xhigh`, `max`, and equivalent numeric thinking
-budgets at `high`. It caps existing fields, including Codex configuration
-updates and Claude effort directives, at the payload rule barrier.
-Antigravity selects a credential's advertised high variant when the
-model ID encodes effort and returns a retryable unavailable-target error
-if the required variant cannot be selected.
+For Codex, the outgoing payload caps `max` and equivalent numeric thinking
+budgets at `xhigh`. For Claude, it caps `xhigh`, `max`, and equivalent numeric
+budgets at `high`. The cap applies to existing fields, including Codex
+configuration updates and Claude effort directives, at the payload rule
+barrier. Other providers are unchanged.
 
 Analytics records the canonical client setting as
 `requested_reasoning_effort` alongside the existing effective attempt
 `reasoning_effort`. The new field is optional on historical rows.
+
+On 2026-12-22, the active cap was narrowed. Codex now caps only `max` to
+`xhigh`, while Claude continues to cap `xhigh` and `max` to `high`.
 
 ### DL090 — Generated display names for models without catalog labels
 

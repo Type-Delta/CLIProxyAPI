@@ -112,12 +112,30 @@ func HasLevel(levels []string, target string) bool {
 
 // AboveHigh reports whether a named effort exceeds high.
 func AboveHigh(level string) bool {
-	switch strings.ToLower(strings.TrimSpace(level)) {
-	case string(LevelXHigh), string(LevelMax):
-		return true
-	default:
-		return false
+	return ExceedsLevel(level, string(LevelHigh))
+}
+
+// ExceedsLevel reports whether level is above the requested ceiling.
+func ExceedsLevel(level, ceiling string) bool {
+	rank := func(value string) int {
+		switch strings.ToLower(strings.TrimSpace(value)) {
+		case string(LevelMinimal):
+			return 1
+		case string(LevelLow):
+			return 2
+		case string(LevelMedium):
+			return 3
+		case string(LevelHigh):
+			return 4
+		case string(LevelXHigh):
+			return 5
+		case string(LevelMax):
+			return 6
+		default:
+			return 0
+		}
 	}
+	return rank(level) > rank(ceiling)
 }
 
 // MapToClaudeEffort maps a generic thinking level string to a Claude adaptive

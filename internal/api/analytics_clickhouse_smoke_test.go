@@ -83,7 +83,6 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{SDKConfig: sdkconfig.SDKConfig{APIKeys: []config.APIKeyEntry{{Key: "smoke-client"}}, RequestLog: true}, ClickHouse: config.DefaultClickHouseConfig(), Analytics: config.DefaultAnalyticsConfig()}
-	cfg.Payload.CapReasoningEffortAtHigh = true
 	cfg.RemoteManagement = config.RemoteManagement{AllowRemote: true, SecretKey: string(hash)}
 	cfg.ClickHouse.DSN, cfg.ClickHouse.Database = dsn, db.Database()
 	cfg.Analytics.Enabled, cfg.Analytics.Path = true, legacyPath
@@ -227,7 +226,7 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 		t.Logf("%s: %s", endpoint, data)
 	}
 	send := func() {
-		request(live, "POST", "/v1/chat/completions", "smoke-client", map[string]any{"model": "smoke-model", "reasoning_effort": "xhigh", "messages": []map[string]string{{"role": "user", "content": "hello"}}})
+		request(live, "POST", "/v1/chat/completions", "smoke-client", map[string]any{"model": "smoke-model", "reasoning_effort": "high", "messages": []map[string]string{{"role": "user", "content": "hello"}}})
 	}
 	send()
 	wait(func() bool { return summary(2) })
@@ -239,11 +238,11 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 	if len(livePage.Events) != 2 {
 		t.Fatalf("combined events %s", liveEvents)
 	}
-	if got := livePage.Events[0]; got.RequestedReasoningEffort == nil || *got.RequestedReasoningEffort != "xhigh" || got.ReasoningEffort == nil || *got.ReasoningEffort != "high" {
+	if got := livePage.Events[0]; got.RequestedReasoningEffort == nil || *got.RequestedReasoningEffort != "high" || got.ReasoningEffort == nil || *got.ReasoningEffort != "high" {
 		t.Fatalf("missing separate requested and effective effort: %s", liveEvents)
 	}
 	var requestedEffort, appliedEffort string
-	if err := db.Conn().QueryRow(ctx, "SELECT requested_reasoning_effort,reasoning_effort FROM `"+db.Database()+"`.analytics_events FINAL WHERE attempt_id=?", livePage.Events[0].AttemptID).Scan(&requestedEffort, &appliedEffort); err != nil || requestedEffort != "xhigh" || appliedEffort != "high" {
+	if err := db.Conn().QueryRow(ctx, "SELECT requested_reasoning_effort,reasoning_effort FROM `"+db.Database()+"`.analytics_events FINAL WHERE attempt_id=?", livePage.Events[0].AttemptID).Scan(&requestedEffort, &appliedEffort); err != nil || requestedEffort != "high" || appliedEffort != "high" {
 		t.Fatalf("ClickHouse effort = %q/%q, error = %v", requestedEffort, appliedEffort, err)
 	}
 	t.Logf("combined imported/live events: %s", liveEvents)
