@@ -59,7 +59,7 @@ func TestReferenceUpdateAndRollback(t *testing.T) {
 	}
 	credentials := []Credential{{AccessToken: "fail"}, {AccessToken: "fake-success-token", Project: "test-project"}}
 	update := func(force bool) (*Profile, error) {
-		return updateReference(t.Context(), root, credentials, force, lookup, install, probe)
+		return updateReference(t.Context(), root, credentials, force, lookup, install, probe, nil)
 	}
 	if profile, err := update(false); err != nil || profile.Version != version || probes != 2 {
 		t.Fatalf("initial capture: profile=%+v probes=%d error=%v", profile, probes, err)

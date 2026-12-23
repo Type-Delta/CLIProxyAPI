@@ -113,6 +113,11 @@ func (p *Profile) MatchesContentType(headers http.Header) bool {
 // EnsureCurrent installs and probes the official release when its version changes.
 // A failed candidate leaves the last complete reference active.
 func EnsureCurrent(ctx context.Context, credentials []Credential, force bool) (*Profile, error) {
+	return EnsureCurrentWithProgress(ctx, credentials, force, nil)
+}
+
+// EnsureCurrentWithProgress installs and probes the official release while reporting safe stages.
+func EnsureCurrentWithProgress(ctx context.Context, credentials []Credential, force bool, progress func(string)) (*Profile, error) {
 	root, err := defaultRoot()
 	if err != nil {
 		return nil, err
@@ -123,13 +128,14 @@ func EnsureCurrent(ctx context.Context, credentials []Credential, force bool) (*
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return updateReference(ctx, root, credentials, force, fetchRelease, installRelease, capture)
+	return updateReference(ctx, root, credentials, force, fetchRelease, installRelease, capture, progress)
 }
 
 func updateReference(ctx context.Context, root string, credentials []Credential, force bool,
 	lookup func(context.Context) (release, error),
 	install func(context.Context, release, string) error,
 	probe func(context.Context, string, string, Credential) (Profile, error),
+	progress func(string),
 ) (*Profile, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -152,6 +158,7 @@ func updateReference(ctx context.Context, root string, credentials []Credential,
 	if !force && recent && errCurrent == nil && current.Version == state.Version {
 		return &current.Profile, nil
 	}
+	notifyProgress(progress, "Checking the official Antigravity release")
 	if len(credentials) == 0 {
 		return nil, errors.New("Antigravity reference capture needs a current CPA Antigravity OAuth credential")
 	}
@@ -177,6 +184,7 @@ func updateReference(ctx context.Context, root string, credentials []Credential,
 		return nil, err
 	}
 	binary := filepath.Join(candidate, executableName())
+	notifyProgress(progress, fmt.Sprintf("Installing Antigravity %s privately", latest.Version))
 	if err := install(ctx, latest, binary); err != nil {
 		return nil, err
 	}
@@ -185,6 +193,7 @@ func updateReference(ctx context.Context, root string, credentials []Credential,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		notifyProgress(progress, "Capturing the private OAuth request profile")
 		profile, err := probe(ctx, binary, latest.Version, credential)
 		if err != nil {
 			failures = append(failures, err)
@@ -200,6 +209,7 @@ func updateReference(ctx context.Context, root string, credentials []Credential,
 		if err := writePrivateJSON(filepath.Join(root, "active.json"), active); err != nil {
 			return nil, err
 		}
+		notifyProgress(progress, "Validating and activating the captured reference")
 		promoted = true
 		if errCurrent == nil && generationPattern.MatchString(current.PreviousGeneration) && current.PreviousGeneration != current.Generation {
 			_ = os.RemoveAll(filepath.Join(root, current.PreviousGeneration))
@@ -207,6 +217,12 @@ func updateReference(ctx context.Context, root string, credentials []Credential,
 		return &profile, writePrivateJSON(statePath, checkState{Version: latest.Version, CheckedAt: now.UTC()})
 	}
 	return nil, fmt.Errorf("private Antigravity reference capture failed: %w", errors.Join(failures...))
+}
+
+func notifyProgress(progress func(string), message string) {
+	if progress != nil {
+		progress(message)
+	}
 }
 
 func checkPrivateDirectory(path string) error {

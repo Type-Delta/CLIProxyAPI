@@ -50,15 +50,25 @@ func DefaultRoot() (string, error) {
 // installs and captures in private staging before changing the active pointer.
 // Call it from a background task or an explicit management command.
 func EnsureCurrent(ctx context.Context, oauthToken string) (*Profile, error) {
-	return ensureCurrent(ctx, oauthToken, false)
+	return ensureCurrent(ctx, oauthToken, false, nil)
+}
+
+// EnsureCurrentWithProgress is EnsureCurrent with user-safe stage notifications for a management UI.
+func EnsureCurrentWithProgress(ctx context.Context, oauthToken string, progress func(string)) (*Profile, error) {
+	return ensureCurrent(ctx, oauthToken, false, progress)
 }
 
 // UpdateNow forces a release check even if the last check was within 24 hours.
 func UpdateNow(ctx context.Context, oauthToken string) (*Profile, error) {
-	return ensureCurrent(ctx, oauthToken, true)
+	return ensureCurrent(ctx, oauthToken, true, nil)
 }
 
-func ensureCurrent(ctx context.Context, oauthToken string, force bool) (*Profile, error) {
+// UpdateNowWithProgress forces a reference update and reports user-safe stage notifications.
+func UpdateNowWithProgress(ctx context.Context, oauthToken string, progress func(string)) (*Profile, error) {
+	return ensureCurrent(ctx, oauthToken, true, progress)
+}
+
+func ensureCurrent(ctx context.Context, oauthToken string, force bool, progress func(string)) (*Profile, error) {
 	if oauthToken == "" || len(oauthToken) > 8192 || strings.ContainsAny(oauthToken, "\r\n") {
 		return nil, errors.New("Claude OAuth token is missing or invalid")
 	}
@@ -71,6 +81,7 @@ func ensureCurrent(ctx context.Context, oauthToken string, force bool) (*Profile
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, fmt.Errorf("create private Claude reference root: %w", err)
 	}
+	notifyProgress(progress, "Checking the official Claude Code release")
 	defer func() {
 		if err := os.RemoveAll(filepath.Join(root, "npm-cache")); err != nil {
 			log.WithError(err).Warn("failed to remove private Claude npm cache")
@@ -91,7 +102,13 @@ func ensureCurrent(ctx context.Context, oauthToken string, force bool) (*Profile
 	if errCurrent == nil && current.ClaudeVersion == state.Version {
 		return current, nil
 	}
-	return installCapturePromote(ctx, root, state.Version, oauthToken)
+	return installCapturePromote(ctx, root, state.Version, oauthToken, progress)
+}
+
+func notifyProgress(progress func(string), message string) {
+	if progress != nil {
+		progress(message)
+	}
 }
 
 func shouldCheck(now, last time.Time) bool {
@@ -265,10 +282,11 @@ func privateNPMCommand(ctx context.Context, root string, args ...string) (*exec.
 	return command, nil
 }
 
-func installCapturePromote(ctx context.Context, root, version, token string) (*Profile, error) {
+func installCapturePromote(ctx context.Context, root, version, token string, progress func(string)) (*Profile, error) {
 	if !exactVersionPattern.MatchString(version) {
 		return nil, errors.New("cannot install an invalid Claude Code version")
 	}
+	notifyProgress(progress, fmt.Sprintf("Installing Claude Code %s privately", version))
 	previous, _ := activeReference(root)
 	stage, err := os.MkdirTemp(root, ".stage-")
 	if err != nil {
@@ -292,6 +310,7 @@ func installCapturePromote(ctx context.Context, root, version, token string) (*P
 		return nil, errors.New("staged Claude Code executable does not match registry version")
 	}
 	profilePath := filepath.Join(stage, "oauth-profile.json")
+	notifyProgress(progress, "Capturing the private OAuth request profile")
 	if err := CapturePrivate(ctx, CaptureOptions{Executable: cli, OAuthToken: token, OutputPath: profilePath, StateDir: root}); err != nil {
 		return nil, fmt.Errorf("capture staged Claude Code OAuth reference: %w", err)
 	}
@@ -299,6 +318,7 @@ func installCapturePromote(ctx context.Context, root, version, token string) (*P
 	if err != nil {
 		return nil, fmt.Errorf("validate staged Claude Code OAuth reference: %w", err)
 	}
+	notifyProgress(progress, "Validating and activating the captured reference")
 	versions := filepath.Join(root, "versions")
 	if err := os.MkdirAll(versions, 0700); err != nil {
 		return nil, err

@@ -151,7 +151,8 @@ func TestAntigravityOAuthSafeguard(t *testing.T) {
 		withoutProfile.referenceLoader = func() (*antigravitycapture.Profile, error) { return nil, errors.New("missing reference") }
 		_, err := withoutProfile.Execute(t.Context(), auth, req, opts)
 		var unavailable antigravityReferenceUnavailableError
-		if !errors.As(err, &unavailable) || unavailable.StatusCode() != http.StatusServiceUnavailable || !unavailable.IsCredentialScoped() {
+		if !errors.As(err, &unavailable) || unavailable.StatusCode() != http.StatusServiceUnavailable || !unavailable.IsCredentialScoped() ||
+			!strings.Contains(err.Error(), "--antigravity-capture") || !strings.Contains(err.Error(), "then retry") {
 			t.Fatalf("expected credential-scoped 503, got %v", err)
 		}
 	})
@@ -321,4 +322,12 @@ func TestAntigravityOAuthSafeguard(t *testing.T) {
 			t.Fatalf("final filter or guard did not run: %v", err)
 		}
 	})
+}
+
+func TestAntigravityOAuthSafeguardRejectionExplainsHarnessCompatibility(t *testing.T) {
+	err := rejectAntigravityOAuth("incoming User-Agent is not allowed")
+	if err == nil || !strings.Contains(err.Error(), "wrong or outdated harness/client") ||
+		!strings.Contains(err.Error(), "Update it and retry") {
+		t.Fatalf("rejection = %v, want actionable safeguard guidance", err)
+	}
 }

@@ -1135,7 +1135,18 @@ fields and beta values vary across legitimate Claude Code requests, so one
 capture does not define an exhaustive request shape. This guard compares
 observable request properties; a client that copies them can impersonate Claude
 Code. TLS fingerprints are outside its scope. Rejections return a request-scoped
-403 with the reason and log the same non-secret reason.
+403 with the reason and log the same non-secret reason. Public messages explain
+that the guard protects the OAuth credential, identify a wrong or outdated
+harness/client as the common cause, and provide the update next step. Missing
+private captures point operators to the CPAMC action needed to recover.
+CPAMC adds an authenticated `POST /v8/management/claude-reference/capture` action
+under Config → Advanced → Claude OAuth safeguard. It streams capture progress
+through SSE while CPA checks the release, installs the private CLI, probes the
+OAuth profile, validates it, and activates it. Captures are serialized and the
+runtime error directs operators to this CPAMC action instead of requiring a CLI
+command.
+Antigravity uses the matching `POST /v8/management/antigravity-reference/capture`
+action in its own safeguard section, with the same serialized SSE progress flow.
 
 Signature Stabilization (`upstream.claude.header-defaults.signature-stabilization`)
 keeps one coherent client/software tuple and a distinct device ID per credential.
@@ -1227,6 +1238,10 @@ Claude uses native `output_config.format` for structured output and respects nat
 `internal/runtime/executor/helps/{claude_device_profile_test.go,claude_code_user_agent_test.go}`,
 `internal/runtime/executor/{claude_executor_stabilized_billing_test.go,claude_stabilization_integration_test.go,claude_native_fidelity_test.go}`,
 `cmd/server/main.go`, config, and the CPAMC toggle.
+The management stream is implemented by `internal/api/handlers/management/{claude_reference.go,claude_reference_test.go}`,
+`internal/api/server_management_v8.go`, `internal/claudecapture/update.go`,
+`sdk/cliproxy/{service_claude_reference.go,service_lifecycle.go}`, and the
+CPAMC `ClaudeReferenceCapture` component and API service.
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/claude_executor_execute.go` prepares identity/billing and cleanup before final rules; only transport beta lifting/signing/validation follow. Safeguard, native fidelity, coherent snapshot/CAS, billing, schema and fallback barrier tests pass across execute/stream/count paths.
 
@@ -1255,7 +1270,7 @@ one existing credential returned revoked-token 401 and another returned account
 rate-limit 429. Neither credential was refreshed or changed. The full Go suite,
 canonical panel Docker build, and disposable server build pass.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-23
 
 ### DL026 — Hosted images on standard Responses and metadata-only Lite requests
 
@@ -3478,7 +3493,9 @@ identity for those requests.
 The private reference and final outbound Cloud Code checks apply to both
 routes. CPAMC exposes the list under Config → Advanced → Antigravity.
 Local refusals use `antigravity_oauth_safeguard_rejected` and report which
-check failed.
+check failed. Public messages explain the credential-protection purpose, call
+out wrong or outdated harnesses as the common cause, and provide the update next
+step. Missing private references include capture guidance.
 
 A native compact-continuation second leg with `request.continuationToken` and
 no `request.contents` is accepted. All other envelope checks remain strict.
@@ -3540,7 +3557,7 @@ Neon image request and an explicitly allowed Gemini token count passed.
 An unlisted Gemini client received 403. Both clients completed a scripted
 game file write and sent the resulting tool response back through CPA.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-23
 
 ### DL081 — Codex stream outage recovery
 

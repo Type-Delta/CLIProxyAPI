@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"sort"
 	"strings"
@@ -17,6 +18,16 @@ import (
 
 // RefreshAntigravityReference captures the official private CLI using a CPA credential.
 func RefreshAntigravityReference(ctx context.Context, cfg *config.Config, force bool) (*antigravitycapture.Profile, error) {
+	return refreshAntigravityReference(ctx, cfg, force, nil)
+}
+
+// RefreshAntigravityReferenceWithProgress updates the private reference and reports user-safe
+// progress messages for management clients.
+func RefreshAntigravityReferenceWithProgress(ctx context.Context, cfg *config.Config, force bool, progress func(string)) (*antigravitycapture.Profile, error) {
+	return refreshAntigravityReference(ctx, cfg, force, progress)
+}
+
+func refreshAntigravityReference(ctx context.Context, cfg *config.Config, force bool, progress func(string)) (*antigravitycapture.Profile, error) {
 	if cfg == nil || cfg.Home.Enabled {
 		return nil, errors.New("Antigravity reference capture requires local credential routing")
 	}
@@ -28,7 +39,11 @@ func RefreshAntigravityReference(ctx context.Context, cfg *config.Config, force 
 	if err != nil {
 		return nil, err
 	}
-	return antigravitycapture.EnsureCurrent(ctx, antigravityReferenceCredentials(auths, cfg.ProxyURL, time.Now()), force)
+	credentials := antigravityReferenceCredentials(auths, cfg.ProxyURL, time.Now())
+	if progress != nil {
+		progress(fmt.Sprintf("Using one of %d eligible Antigravity OAuth credential(s)", len(credentials)))
+	}
+	return antigravitycapture.EnsureCurrentWithProgress(ctx, credentials, force, progress)
 }
 
 func (s *Service) startAntigravityReferenceUpdater(ctx context.Context) <-chan struct{} {

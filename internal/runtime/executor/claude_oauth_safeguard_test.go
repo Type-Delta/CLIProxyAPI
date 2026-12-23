@@ -192,7 +192,8 @@ func TestClaudeOAuthSafeguardUnavailablePublishesFailedAttempt(t *testing.T) {
 		"execute": func() error { _, err := executor.Execute(ctx, auth, req, opts); return err },
 		"stream":  func() error { _, err := executor.ExecuteStream(ctx, auth, req, opts); return err },
 	} {
-		if err := run(); err == nil || !strings.Contains(err.Error(), "requires a current Claude Code capture") {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "requires a current Claude Code capture") ||
+			!strings.Contains(err.Error(), "Open CPAMC Config") || !strings.Contains(err.Error(), "Re-run capture") {
 			t.Fatalf("%s error = %v, want unavailable capture", name, err)
 		}
 		record := capture.takeOne(t, name)
@@ -248,8 +249,10 @@ func TestClaudeOAuthSafeguardRejectionIncludesReferenceVersion(t *testing.T) {
 	headers := make(http.Header)
 	headers.Set("User-Agent", "not-claude")
 	err := guard.checkIncoming(sdktranslator.FormatClaude, headers, helps.ClaudeCodeRequestDetection{})
-	if err == nil || !strings.Contains(err.Error(), "reference Claude Code 2.1.258") {
-		t.Fatalf("rejection = %v, want reference version", err)
+	if err == nil || !strings.Contains(err.Error(), "reference Claude Code 2.1.258") ||
+		!strings.Contains(err.Error(), "wrong or outdated harness/client") ||
+		!strings.Contains(err.Error(), "Update it and retry") {
+		t.Fatalf("rejection = %v, want reference version and actionable safeguard guidance", err)
 	}
 }
 

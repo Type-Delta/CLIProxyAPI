@@ -35,6 +35,8 @@ import (
 
 type antigravityOAuthSafeguardError struct{ statusErr }
 
+const antigravityOAuthSafeguardGuidance = "OAuth safeguard protects this credential by requiring the supported Antigravity request format. A wrong or outdated harness/client is the usual cause. Update it and retry."
+
 func (antigravityOAuthSafeguardError) IsRequestScoped() bool { return true }
 
 func (antigravityOAuthSafeguardError) ErrorCode() string {
@@ -51,7 +53,7 @@ func (antigravityReferenceUnavailableError) ErrorCode() string {
 
 func rejectAntigravityOAuth(reason string) error {
 	log.WithField("reason", reason).Warn("Antigravity OAuth safeguard rejected request")
-	return antigravityOAuthSafeguardError{statusErr{code: http.StatusForbidden, msg: "Antigravity OAuth safeguard rejected request: " + reason}}
+	return antigravityOAuthSafeguardError{statusErr{code: http.StatusForbidden, msg: "Antigravity OAuth safeguard blocked this request: " + reason + " " + antigravityOAuthSafeguardGuidance}}
 }
 
 func (e *AntigravityExecutor) antigravityOAuthSafeguardEnabled(auth *cliproxyauth.Auth) bool {
@@ -73,7 +75,7 @@ func (e *AntigravityExecutor) loadAntigravityReference(auth *cliproxyauth.Auth) 
 	profile, err := load()
 	if err != nil || profile == nil {
 		return nil, antigravityReferenceUnavailableError{statusErr{code: http.StatusServiceUnavailable,
-			msg: "Antigravity OAuth safeguard requires a valid private reference. Run --antigravity-capture or wait for the background capture."}}
+			msg: "Antigravity OAuth safeguard is enabled, but CPA has no valid private reference. Run --antigravity-capture or wait for the background capture, then retry."}}
 	}
 	return profile, nil
 }

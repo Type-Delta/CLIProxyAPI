@@ -22,6 +22,16 @@ const claudeReferenceFailureRetryInterval = 5 * time.Minute
 // RefreshClaudeReference updates the private Claude Code reference using a CPA
 // OAuth credential. It never consults the user's Claude Code installation.
 func RefreshClaudeReference(ctx context.Context, cfg *config.Config, force bool) (*claudecapture.Profile, error) {
+	return refreshClaudeReference(ctx, cfg, force, nil)
+}
+
+// RefreshClaudeReferenceWithProgress updates the private reference and reports user-safe
+// progress messages for management clients.
+func RefreshClaudeReferenceWithProgress(ctx context.Context, cfg *config.Config, force bool, progress func(string)) (*claudecapture.Profile, error) {
+	return refreshClaudeReference(ctx, cfg, force, progress)
+}
+
+func refreshClaudeReference(ctx context.Context, cfg *config.Config, force bool, progress func(string)) (*claudecapture.Profile, error) {
 	if cfg == nil {
 		return nil, errors.New("Claude reference update requires a CPA config")
 	}
@@ -35,13 +45,16 @@ func RefreshClaudeReference(ctx context.Context, cfg *config.Config, force bool)
 	}
 	tokens := claudeReferenceTokens(auths, time.Now())
 	if len(tokens) == 0 {
-		return nil, errors.New("Claude reference update requires a current CPA Claude OAuth credential; run --claude-login")
+		return nil, errors.New("Claude reference update requires a current CPA Claude OAuth credential. Open CPAMC OAuth Login, add a Claude OAuth account, then re-run capture.")
+	}
+	if progress != nil {
+		progress(fmt.Sprintf("Using one of %d eligible Claude OAuth credential(s)", len(tokens)))
 	}
 	return updateClaudeReference(ctx, tokens, force, func(updateCtx context.Context, token string, updateForce bool) (*claudecapture.Profile, error) {
 		if updateForce {
-			return claudecapture.UpdateNow(updateCtx, token)
+			return claudecapture.UpdateNowWithProgress(updateCtx, token, progress)
 		}
-		return claudecapture.EnsureCurrent(updateCtx, token)
+		return claudecapture.EnsureCurrentWithProgress(updateCtx, token, progress)
 	})
 }
 

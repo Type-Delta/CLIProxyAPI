@@ -146,6 +146,16 @@ func (s *Service) Run(ctx context.Context) error {
 
 	// handlers no longer depend on legacy clients; pass nil slice initially
 	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
+	if s.server != nil {
+		s.server.SetClaudeReferenceCapture(func(captureCtx context.Context, captureCfg *config.Config, progress func(string)) error {
+			_, errCapture := RefreshClaudeReferenceWithProgress(captureCtx, captureCfg, true, progress)
+			return errCapture
+		})
+		s.server.SetAntigravityReferenceCapture(func(captureCtx context.Context, captureCfg *config.Config, progress func(string)) error {
+			_, errCapture := RefreshAntigravityReferenceWithProgress(captureCtx, captureCfg, true, progress)
+			return errCapture
+		})
+	}
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
 		s.configRuntimeMu.Lock()

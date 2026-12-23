@@ -43,6 +43,22 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// SetClaudeReferenceCapture installs the service-owned Claude Code reference capture operation.
+func (s *Server) SetClaudeReferenceCapture(capture managementHandlers.OAuthReferenceCaptureFunc) {
+	if s == nil || s.mgmt == nil {
+		return
+	}
+	s.mgmt.SetClaudeReferenceCapture(capture)
+}
+
+// SetAntigravityReferenceCapture installs the service-owned Antigravity reference capture.
+func (s *Server) SetAntigravityReferenceCapture(capture managementHandlers.OAuthReferenceCaptureFunc) {
+	if s == nil || s.mgmt == nil {
+		return
+	}
+	s.mgmt.SetAntigravityReferenceCapture(capture)
+}
+
 // Server represents the main API server.
 // It encapsulates the Gin engine, HTTP server, handlers, and configuration.
 type Server struct {

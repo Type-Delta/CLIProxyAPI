@@ -19,6 +19,8 @@ type claudeOAuthSafeguardError struct {
 	credentialScoped bool
 }
 
+const claudeOAuthSafeguardGuidance = "OAuth safeguard protects this credential by requiring the supported Claude Code request format. A wrong or outdated harness/client is the usual cause. Update it and retry."
+
 func (e claudeOAuthSafeguardError) IsRequestScoped() bool    { return e.requestScoped }
 func (e claudeOAuthSafeguardError) IsCredentialScoped() bool { return e.credentialScoped }
 
@@ -31,6 +33,7 @@ func newClaudeOAuthSafeguardErrorWithReason(message, reason string) error {
 }
 
 func newClaudeOAuthSafeguardErrorWithReference(message, reason, referenceVersion string) error {
+	message += " " + claudeOAuthSafeguardGuidance
 	if strings.TrimSpace(referenceVersion) == "" {
 		message += " (reference Claude Code version unavailable)"
 	} else {
@@ -73,14 +76,14 @@ func (e *ClaudeExecutor) loadClaudeOAuthSafeguard(baseURL, apiKey string) (*conf
 	profile, errLoad := load()
 	if errLoad != nil {
 		return nil, nil, newClaudeOAuthSafeguardUnavailableError(
-			"Claude OAuth safeguard requires a current Claude Code capture: " + errLoad.Error(),
+			"Claude OAuth safeguard requires a current Claude Code capture, but CPA does not have a private one. Open CPAMC Config → Advanced → Claude OAuth safeguard and choose Re-run capture, then retry. Details: " + errLoad.Error(),
 		)
 	}
 	if profile == nil {
-		return nil, nil, newClaudeOAuthSafeguardUnavailableError("Claude OAuth safeguard requires a current Claude Code capture")
+		return nil, nil, newClaudeOAuthSafeguardUnavailableError("Claude OAuth safeguard requires a current Claude Code capture, but CPA does not have a private one. Open CPAMC Config → Advanced → Claude OAuth safeguard and choose Re-run capture, then retry.")
 	}
 	if profile.Headers["User-Agent"] == "" {
-		return nil, nil, newClaudeOAuthSafeguardUnavailableError("Claude OAuth safeguard capture lacks User-Agent")
+		return nil, nil, newClaudeOAuthSafeguardUnavailableError("Claude OAuth safeguard has an invalid private Claude Code reference because it lacks User-Agent. Open CPAMC Config → Advanced → Claude OAuth safeguard and choose Re-run capture, then retry.")
 	}
 	return e.cfg, &claudeOAuthSafeguard{profile: profile}, nil
 }

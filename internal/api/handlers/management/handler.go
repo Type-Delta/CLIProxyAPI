@@ -49,43 +49,50 @@ type Handler struct {
 	// manualResetClaims holds one *sync.Mutex per credential ID; see lockManualResetClaim.
 	manualResetClaims sync.Map
 	// manualResetPoolLocks holds one *sync.Mutex per provider; see lockManualResetPool.
-	manualResetPoolLocks     sync.Map
-	authStatusMu             sync.Mutex
-	reloadMu                 sync.Mutex
-	reloadGeneration         uint64
-	appliedReloadGeneration  uint64
-	attemptsMu               sync.Mutex
-	failedAttempts           map[string]*attemptInfo // keyed by client IP
-	quotaCacheMu             sync.Mutex
-	quotaCache               *apiCallQuotaCache
-	authManager              *coreauth.Manager
-	managementAvailable      func() bool
-	tokenStore               coreauth.Store
-	localPassword            string
-	allowRemoteOverride      bool
-	envSecret                string
-	logDir                   string
-	storageUsage             storageusage.Meter
-	postAuthHook             coreauth.PostAuthHook
-	postAuthPersistHook      coreauth.PostAuthHook
-	pluginHost               *pluginhost.Host
-	usageLimitTracker        *usagelimit.Tracker
-	analytics                cpauk.Service
-	analyticsResponseCache   *analyticsResponseCache
-	analyticsViewers         *AnalyticsViewerStore
-	analyticsViewerAvailable bool
-	analyticsAdminLimiter    *analyticsAdminRateLimiter
-	configReloadHook         func(context.Context, *config.Config)
-	pluginStoreRegistryURL   string
-	pluginStoreHTTPClient    pluginstore.HTTPDoer
-	pluginStoreRateLimiter   *pluginstore.GitHubRateLimiter
-	pluginReleases           pluginReleaseCache
-	siwcOAuthFactory         func(*config.Config, string) siwcOAuthService
-	siwcCommitMu             sync.Mutex
-	authCache                managementAuthCache
-	v8AuthUploadMu           sync.Mutex
-	pluginLoginSaveMu        sync.Mutex
+	manualResetPoolLocks        sync.Map
+	authStatusMu                sync.Mutex
+	reloadMu                    sync.Mutex
+	reloadGeneration            uint64
+	appliedReloadGeneration     uint64
+	attemptsMu                  sync.Mutex
+	failedAttempts              map[string]*attemptInfo // keyed by client IP
+	quotaCacheMu                sync.Mutex
+	quotaCache                  *apiCallQuotaCache
+	authManager                 *coreauth.Manager
+	managementAvailable         func() bool
+	tokenStore                  coreauth.Store
+	localPassword               string
+	allowRemoteOverride         bool
+	envSecret                   string
+	logDir                      string
+	storageUsage                storageusage.Meter
+	postAuthHook                coreauth.PostAuthHook
+	postAuthPersistHook         coreauth.PostAuthHook
+	pluginHost                  *pluginhost.Host
+	usageLimitTracker           *usagelimit.Tracker
+	analytics                   cpauk.Service
+	analyticsResponseCache      *analyticsResponseCache
+	analyticsViewers            *AnalyticsViewerStore
+	analyticsViewerAvailable    bool
+	analyticsAdminLimiter       *analyticsAdminRateLimiter
+	configReloadHook            func(context.Context, *config.Config)
+	pluginStoreRegistryURL      string
+	pluginStoreHTTPClient       pluginstore.HTTPDoer
+	pluginStoreRateLimiter      *pluginstore.GitHubRateLimiter
+	pluginReleases              pluginReleaseCache
+	siwcOAuthFactory            func(*config.Config, string) siwcOAuthService
+	siwcCommitMu                sync.Mutex
+	authCache                   managementAuthCache
+	v8AuthUploadMu              sync.Mutex
+	pluginLoginSaveMu           sync.Mutex
+	referenceCaptureMu          sync.Mutex
+	claudeReferenceCapture      OAuthReferenceCaptureFunc
+	antigravityReferenceCapture OAuthReferenceCaptureFunc
 }
+
+// OAuthReferenceCaptureFunc runs a forced private provider reference capture and reports
+// user-safe progress messages as the capture advances.
+type OAuthReferenceCaptureFunc func(context.Context, *config.Config, func(string)) error
 
 // getQuotaCache returns the handler-local quota request cache, creating it on
 // first use. The cache intentionally has no background cleanup goroutine;
@@ -355,6 +362,26 @@ func (h *Handler) SetConfigReloadHook(hook func(context.Context, *config.Config)
 	}
 	h.mu.Lock()
 	h.configReloadHook = hook
+	h.mu.Unlock()
+}
+
+// SetClaudeReferenceCapture installs the service-owned Claude reference capture operation.
+func (h *Handler) SetClaudeReferenceCapture(capture OAuthReferenceCaptureFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.claudeReferenceCapture = capture
+	h.mu.Unlock()
+}
+
+// SetAntigravityReferenceCapture installs the service-owned Antigravity reference capture.
+func (h *Handler) SetAntigravityReferenceCapture(capture OAuthReferenceCaptureFunc) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.antigravityReferenceCapture = capture
 	h.mu.Unlock()
 }
 

@@ -150,6 +150,8 @@ ascending.
 | `POST /v8/management/models/refresh` | Refresh model catalogs immediately | Alias of `/routing/model-definitions/refresh` |
 | `GET /v8/management/routing/credentials` | List secret-free routable credentials | Returns `credentials` with `cooldowns`, `observed_at`, `client_types`; covers config API keys and OAuth; IDs are Auth.ID, not analytics HMAC IDs |
 | `POST /v8/management/routing/dry-run` | Simulate routing without changing runtime state | JSON required nonblank `model`, otherwise 400 with `path:"model"`; optional `api_key` (configured label, full key ID, or raw key secret), `client_type`, `headers`, `session_id`, `source_format` (`"openai-image"` simulates the native Images API; invalid values return 400 with `path:"source_format"`), draft `rules`; returns `result`, `trace`, `warnings` |
+| `POST /v8/management/claude-reference/capture` | Force a private Claude Code OAuth reference capture and stream progress | SSE response with `running`, `complete`, or `error` events; only one capture runs at a time |
+| `POST /v8/management/antigravity-reference/capture` | Force a private Antigravity OAuth reference capture and stream progress | SSE response with `running`, `complete`, or `error` events; only one capture runs at a time |
 
 ## Observability
 
