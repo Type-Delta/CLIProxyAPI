@@ -258,6 +258,40 @@ func newArmingHandlerWithStore(t *testing.T, store coreauth.Store, provider stri
 	return &Handler{authManager: manager, cfg: cfg}, auth, upstream
 }
 
+func TestQuotaReserveBypassableHonorsGlobalAllowlist(t *testing.T) {
+	allowedID := config.APIKeyID("allowed-key")
+	otherID := config.APIKeyID("other-key")
+	h, auth, _ := newArmingHandler(t, "claude", map[string]string{
+		coreauth.AttributeQuotaReserve:           `{"weekly":30}`,
+		coreauth.AttributeQuotaReserveBypassKeys: `["` + allowedID + `","` + otherID + `"]`,
+	}, "allowed-key", "other-key")
+	h.cfg.APIKeys[0].Label = "trusted"
+	h.cfg.APIKeys[1].Label = "other"
+
+	for _, test := range []struct {
+		name      string
+		allowlist []string
+		want      bool
+	}{
+		{name: "empty allowlist", want: true},
+		{name: "allowed by key id", allowlist: []string{allowedID}, want: true},
+		{name: "allowed by exact label", allowlist: []string{"trusted"}, want: true},
+		{name: "label case mismatch", allowlist: []string{"TRUSTED"}, want: false},
+		{name: "live bypass keys are all disallowed", allowlist: []string{"missing-label"}, want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := &config.Config{SDKConfig: config.SDKConfig{
+				APIKeys:                       h.cfg.APIKeys,
+				QuotaReserveAllowedBypassKeys: test.allowlist,
+			}}
+			h.authManager.SetConfig(cfg)
+			if got := h.quotaReserveBypassable(auth); got != test.want {
+				t.Fatalf("quotaReserveBypassable() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
 func (h *Handler) armedForTest(t *testing.T, id string) bool {
 	t.Helper()
 	auth, ok := h.authManager.GetByID(id)

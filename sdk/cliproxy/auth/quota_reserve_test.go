@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/routing"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 var quotaReserveBypassID = strings.Repeat("ab", 32)
@@ -171,6 +172,189 @@ func TestQuotaReserveHoldsCredentialUnlessBypassed(t *testing.T) {
 	manager.ApplyQuotaReserveBars(live, []QuotaReserveBar{{ID: "weekly", RemainingPercent: 90}})
 	if got := pick(""); got != held.ID {
 		t.Fatalf("after recovery: picked %s, want %s", got, held.ID)
+	}
+}
+
+func TestQuotaReserveBypassAllowlistGatesCredentialBypassKeys(t *testing.T) {
+	allowedID := internalconfig.APIKeyID("allowed-client")
+	otherID := internalconfig.APIKeyID("other-client")
+	manager := NewManager(nil, nil, nil)
+	auth, errRegister := manager.Register(context.Background(), &Auth{
+		ID:       "quota-reserve-allowlist",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			AttributeQuotaReserve:           `{"weekly":30}`,
+			AttributeQuotaReserveBypassKeys: `["` + allowedID + `","` + otherID + `"]`,
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	manager.ApplyQuotaReserveBars(auth, []QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: time.Now().Add(time.Hour)}})
+
+	apiKeys := []internalconfig.APIKeyEntry{
+		{Key: "allowed-client", Label: "trusted"},
+		{Key: "other-client", Label: "other"},
+	}
+	for _, test := range []struct {
+		name      string
+		allowlist []string
+		keyID     string
+		wantHeld  bool
+	}{
+		{name: "empty allowlist permits any bypass", keyID: otherID, wantHeld: false},
+		{name: "credential key id allowed", allowlist: []string{allowedID}, keyID: allowedID, wantHeld: false},
+		{name: "label allowed exactly", allowlist: []string{"trusted"}, keyID: allowedID, wantHeld: false},
+		{name: "label case mismatch stays held", allowlist: []string{"TRUSTED"}, keyID: allowedID, wantHeld: true},
+		{name: "unlisted bypass key stays held", allowlist: []string{"trusted"}, keyID: otherID, wantHeld: true},
+		{name: "missing allowlist entry stays held", allowlist: []string{"missing-label"}, keyID: allowedID, wantHeld: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager.SetConfig(&internalconfig.Config{SDKConfig: internalconfig.SDKConfig{
+				APIKeys:                       apiKeys,
+				QuotaReserveAllowedBypassKeys: test.allowlist,
+			}})
+			if got := manager.quotaReserveHolds(auth, test.keyID, "claude-sonnet-5"); got != test.wantHeld {
+				t.Fatalf("quotaReserveHolds() = %v, want %v", got, test.wantHeld)
+			}
+		})
+	}
+}
+
+func TestQuotaReservePluginSchedulerFallsBackWhenRequestReserveHeld(t *testing.T) {
+	const model = "quota-reserve-plugin-model"
+	keyID := internalconfig.APIKeyID("plugin-client")
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.RegisterExecutor(&refreshMockExecutor{id: "claude"})
+	held := &Auth{
+		ID:       "quota-reserve-plugin-held",
+		Provider: "claude",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			AttributeQuotaReserve:           `{"weekly":30}`,
+			AttributeQuotaReserveBypassKeys: `["` + keyID + `"]`,
+			"priority":                      "10",
+		},
+	}
+	free := &Auth{ID: "quota-reserve-plugin-free", Provider: "claude", Status: StatusActive}
+	for _, auth := range []*Auth{held, free} {
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	manager.ApplyQuotaReserveBars(held, []QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: time.Now().Add(time.Hour)}})
+	manager.SetConfig(&internalconfig.Config{SDKConfig: internalconfig.SDKConfig{
+		APIKeys:                       []internalconfig.APIKeyEntry{{Key: "plugin-client", Label: "trusted"}},
+		QuotaReserveAllowedBypassKeys: []string{"other-client"},
+	}})
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.ClientKeyIDMetadataKey: keyID}}
+	for _, test := range []struct {
+		name string
+		resp pluginapi.SchedulerPickResponse
+	}{
+		{name: "explicit held auth", resp: pluginapi.SchedulerPickResponse{Handled: true, AuthID: held.ID}},
+		{name: "builtin delegate", resp: pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager.SetPluginScheduler(&fakePluginScheduler{resp: test.resp, handled: true})
+			selected, _, errPick := manager.pickNext(context.Background(), "claude", model, opts, nil)
+			if errPick != nil || selected == nil || selected.ID != free.ID {
+				t.Fatalf("pickNext() = (%v, %v), want %s", selected, errPick, free.ID)
+			}
+		})
+	}
+}
+
+func TestQuotaReservePluginDelegatePreservesBuiltinStrategy(t *testing.T) {
+	const model = "quota-reserve-plugin-strategy-model"
+	keyID := internalconfig.APIKeyID("plugin-strategy-client")
+	for _, heldProvider := range []string{"claude", "gemini"} {
+		t.Run(heldProvider, func(t *testing.T) {
+			manager := NewManager(nil, &RoundRobinSelector{}, nil)
+			manager.RegisterExecutor(&refreshMockExecutor{id: "claude"})
+			manager.RegisterExecutor(&refreshMockExecutor{id: "gemini"})
+			auths := []*Auth{
+				{ID: "plugin-strategy-a", Provider: "claude", Status: StatusActive},
+				{ID: "plugin-strategy-b", Provider: "claude", Status: StatusActive},
+				{ID: "plugin-strategy-held", Provider: heldProvider, Status: StatusActive, Attributes: map[string]string{
+					AttributeQuotaReserve:           `{"weekly":30}`,
+					AttributeQuotaReserveBypassKeys: `["` + keyID + `"]`,
+					"priority":                      "10",
+				}},
+			}
+			for _, auth := range auths {
+				registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+				if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
+					t.Fatal(errRegister)
+				}
+			}
+			manager.ApplyQuotaReserveBars(auths[2], []QuotaReserveBar{{ID: "weekly", RemainingPercent: 20, ResetAt: time.Now().Add(time.Hour)}})
+			manager.SetConfig(&internalconfig.Config{SDKConfig: internalconfig.SDKConfig{
+				APIKeys:                       []internalconfig.APIKeyEntry{{Key: "plugin-strategy-client", Label: "trusted"}},
+				QuotaReserveAllowedBypassKeys: []string{"other-client"},
+			}})
+			manager.SetPluginScheduler(&fakePluginScheduler{
+				resp:    pluginapi.SchedulerPickResponse{Handled: true, DelegateBuiltin: pluginapi.SchedulerBuiltinFillFirst},
+				handled: true,
+			})
+			opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.ClientKeyIDMetadataKey: keyID}}
+			first, _, errFirst := manager.pickNext(context.Background(), "claude", model, opts, nil)
+			second, _, errSecond := manager.pickNext(context.Background(), "claude", model, opts, nil)
+			if errFirst != nil || errSecond != nil || first == nil || second == nil {
+				t.Fatalf("pickNext() = (%v, %v), (%v, %v)", first, errFirst, second, errSecond)
+			}
+			if first.ID == "plugin-strategy-held" || second.ID != first.ID {
+				t.Fatalf("delegated fill-first picks = %s, %s; want one free credential twice", first.ID, second.ID)
+			}
+		})
+	}
+}
+
+func TestAntigravityCreditsCandidatesHonorReserveAllowlist(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	keyID := internalconfig.APIKeyID("credits-client")
+	manager := NewManager(nil, nil, nil)
+	manager.RegisterExecutor(&schedulerTestExecutor{provider: "antigravity"})
+	auth, errRegister := manager.Register(context.Background(), &Auth{
+		ID:       "antigravity-reserve-credits",
+		Provider: "antigravity",
+		Status:   StatusActive,
+		Attributes: map[string]string{
+			AttributeQuotaReserve:           `{"3p-weekly":30}`,
+			AttributeQuotaReserveBypassKeys: `["` + keyID + `"]`,
+		},
+	})
+	if errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(auth.ID)
+		EvictAntigravityCreditsHint(auth.ID)
+	})
+	manager.ApplyQuotaReserveBars(auth, []QuotaReserveBar{{ID: "3p-weekly", RemainingPercent: 20, ResetAt: time.Now().Add(time.Hour)}})
+	SetAntigravityCreditsHintForAuth(auth, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: time.Now()})
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.ClientKeyIDMetadataKey: keyID}}
+
+	manager.SetConfig(&internalconfig.Config{SDKConfig: internalconfig.SDKConfig{
+		APIKeys: []internalconfig.APIKeyEntry{{Key: "credits-client", Label: "credits"}},
+	}})
+	candidates, errCandidates := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+	if errCandidates != nil || len(candidates) != 1 || candidates[0].auth.ID != auth.ID {
+		t.Fatalf("empty allowlist candidates = %+v, error = %v", candidates, errCandidates)
+	}
+
+	manager.SetConfig(&internalconfig.Config{SDKConfig: internalconfig.SDKConfig{
+		APIKeys:                       []internalconfig.APIKeyEntry{{Key: "credits-client", Label: "credits"}},
+		QuotaReserveAllowedBypassKeys: []string{"other-client"},
+	}})
+	candidates, errCandidates = manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, opts)
+	if errCandidates != nil || len(candidates) != 0 {
+		t.Fatalf("disallowed bypass candidates = %+v, error = %v", candidates, errCandidates)
 	}
 }
 

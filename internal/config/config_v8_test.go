@@ -127,6 +127,7 @@ access:
         max-requests: 12
         max-tokens-m: 3.5
         resets: daily
+  quota-reserve-allowed-bypass-keys: [billing team]
 analytics:
   enabled: true
   queue-capacity: 1024
@@ -147,6 +148,9 @@ upstream:
 	if len(cfg.APIKeys) != 1 || cfg.APIKeys[0].Label != "billing team" || cfg.APIKeys[0].Limits == nil || cfg.APIKeys[0].Limits.MaxRequests != 12 || cfg.APIKeys[0].Limits.MaxTokensM != 3.5 || cfg.APIKeys[0].Limits.Resets != "daily" {
 		t.Fatalf("structured access key did not load: %#v", cfg.APIKeys)
 	}
+	if len(cfg.QuotaReserveAllowedBypassKeys) != 1 || cfg.QuotaReserveAllowedBypassKeys[0] != "billing team" {
+		t.Fatalf("quota reserve bypass allowlist did not load: %#v", cfg.QuotaReserveAllowedBypassKeys)
+	}
 	if !cfg.Analytics.Enabled || cfg.Analytics.QueueCapacity != 1024 || cfg.Analytics.StorageTimeZone != "Asia/Bangkok" || !cfg.ClaudeHeaderDefaults.OAuthSafeguard {
 		t.Fatalf("v8 fork fields did not load: analytics=%#v claude=%#v", cfg.Analytics, cfg.ClaudeHeaderDefaults)
 	}
@@ -157,8 +161,8 @@ upstream:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(reloaded.APIKeys) != 1 || reloaded.APIKeys[0].Label != "billing team" || reloaded.APIKeys[0].Limits == nil || reloaded.APIKeys[0].Limits.MaxRequests != 12 || reloaded.Analytics.QueueCapacity != 1024 || !reloaded.ClaudeHeaderDefaults.OAuthSafeguard {
-		t.Fatalf("v8 fork fields did not survive save: %#v analytics=%#v claude=%#v", reloaded.APIKeys, reloaded.Analytics, reloaded.ClaudeHeaderDefaults)
+	if len(reloaded.APIKeys) != 1 || reloaded.APIKeys[0].Label != "billing team" || reloaded.APIKeys[0].Limits == nil || reloaded.APIKeys[0].Limits.MaxRequests != 12 || reloaded.Analytics.QueueCapacity != 1024 || !reloaded.ClaudeHeaderDefaults.OAuthSafeguard || len(reloaded.QuotaReserveAllowedBypassKeys) != 1 || reloaded.QuotaReserveAllowedBypassKeys[0] != "billing team" {
+		t.Fatalf("v8 fork fields did not survive save: %#v analytics=%#v claude=%#v allowlist=%#v", reloaded.APIKeys, reloaded.Analytics, reloaded.ClaudeHeaderDefaults, reloaded.QuotaReserveAllowedBypassKeys)
 	}
 	data, err := os.ReadFile(file)
 	if err != nil {

@@ -99,6 +99,12 @@ type SDKConfig struct {
 	// APIKeys is a list of keys for authenticating clients to this proxy server.
 	APIKeys []APIKeyEntry `yaml:"api-keys" json:"api-keys"`
 
+	// QuotaReserveAllowedBypassKeys restricts which client keys may use a
+	// credential's quota-reserve bypass list. Entries match a client key ID or
+	// label. Labels match exactly. An empty list allows every configured client key to bypass.
+	// Home mode delegates credential scheduling and therefore does not evaluate this local setting.
+	QuotaReserveAllowedBypassKeys []string `yaml:"quota-reserve-allowed-bypass-keys,omitempty" json:"quota-reserve-allowed-bypass-keys,omitempty"`
+
 	// PassthroughHeaders controls whether upstream response headers are forwarded to downstream clients.
 	// Default is false (disabled).
 	PassthroughHeaders bool `yaml:"passthrough-headers" json:"passthrough-headers"`

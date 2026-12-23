@@ -111,7 +111,8 @@ func (h *Handler) quotaReserveBypassable(auth *coreauth.Auth) bool {
 		return false
 	}
 	for _, entry := range h.cfg.APIKeys {
-		if slices.Contains(bypass, config.APIKeyID(entry.Key)) {
+		keyID := config.APIKeyID(entry.Key)
+		if slices.Contains(bypass, keyID) && (h.authManager == nil || h.authManager.QuotaReserveBypassAllowed(keyID)) {
 			return true
 		}
 	}

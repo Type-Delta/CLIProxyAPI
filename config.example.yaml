@@ -184,6 +184,15 @@ access:
     #     max-tokens-m: 20
     #     resets: "weekly"
 
+  # Optional allowlist for client keys named by a credential's
+  # quota-reserve-bypass-keys field. Entries may be client key IDs or key labels.
+  # Labels match exactly, including case and whitespace.
+  # An empty list lets every client key use a bypass it is named by. When non-empty,
+  # only listed keys can use a reserve bypass. Edit this in the raw YAML only; the
+  # TUI and management panel do not edit it. Home mode delegates credential
+  # scheduling to Home, so this local allowlist does not affect Home selections.
+  quota-reserve-allowed-bypass-keys: []
+
 # ClickHouse enables CPA server mode. With a DSN, analytics and request logs go
 # to ClickHouse. With an empty DSN, file request logs remain and analytics is unavailable.
 clickhouse:

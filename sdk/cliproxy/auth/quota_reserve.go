@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
@@ -371,7 +372,7 @@ func (m *Manager) quotaReserveHeldUntil(auth *Auth, keyID string, model ...strin
 		return state.Until, true
 	}
 	for _, bypass := range QuotaReserveBypassKeysForAuth(auth) {
-		if bypass == keyID {
+		if bypass == keyID && m.QuotaReserveBypassAllowed(keyID) {
 			return time.Time{}, false
 		}
 	}
@@ -434,6 +435,75 @@ func quotaReserveKeyIDFromMetadata(meta map[string]any) string {
 	}
 	value, _ := meta[cliproxyexecutor.ClientKeyIDMetadataKey].(string)
 	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// QuotaReserveBypassAllowed reports whether the global raw-config allowlist
+// permits this client key to use a credential's reserve bypass list. An empty
+// allowlist permits every configured client key.
+func (m *Manager) QuotaReserveBypassAllowed(keyID string) bool {
+	if m == nil {
+		return true
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg == nil || cfg.QuotaReserveBypassAllowed(keyID)
+}
+
+// filterQuotaReserveHeldAuths removes credentials held by this request's
+// reserves and reports whether any candidate was removed.
+func (m *Manager) filterQuotaReserveHeldAuths(opts cliproxyexecutor.Options, model string, auths []*Auth) ([]*Auth, bool) {
+	if m == nil || len(auths) == 0 || !m.hasHeldQuotaReserve() {
+		return auths, false
+	}
+	keyID := quotaReserveKeyIDFromMetadata(opts.Metadata)
+	filtered := make([]*Auth, 0, len(auths))
+	removed := false
+	for _, auth := range auths {
+		if auth == nil {
+			continue
+		}
+		if _, held := m.quotaReserveHeldUntil(auth, keyID, model); held {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, auth)
+	}
+	return filtered, removed
+}
+
+// quotaReserveHeldForScheduler reports whether any credential reachable by the
+// requested scheduler providers is held for this client key and model.
+func (m *Manager) quotaReserveHeldForScheduler(opts cliproxyexecutor.Options, model string, providers []string) bool {
+	if m == nil || len(providers) == 0 || !m.hasHeldQuotaReserve() {
+		return false
+	}
+	providerSet := make(map[string]struct{}, len(providers))
+	for _, provider := range providers {
+		if key := canonicalSchedulingProvider(provider); key != "" {
+			providerSet[key] = struct{}{}
+		}
+	}
+	if len(providerSet) == 0 {
+		return false
+	}
+	keyID := quotaReserveKeyIDFromMetadata(opts.Metadata)
+	m.mu.RLock()
+	auths := make([]*Auth, 0, len(m.auths))
+	for _, auth := range m.auths {
+		if auth == nil || isAuthDisabled(auth) {
+			continue
+		}
+		if _, ok := providerSet[canonicalSchedulingProvider(executorKeyFromAuth(auth))]; !ok {
+			continue
+		}
+		auths = append(auths, auth)
+	}
+	m.mu.RUnlock()
+	for _, auth := range auths {
+		if _, held := m.quotaReserveHeldUntil(auth, keyID, model); held {
+			return true
+		}
+	}
+	return false
 }
 
 // scheduleQuotaReserveCheck runs one background usage check for a credential with

@@ -2026,6 +2026,15 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 		clearSchedulerSelectionID(opts.Metadata)
 		return nil, false, nil, nil
 	}
+	var reserveHeld bool
+	candidates, reserveHeld = m.filterQuotaReserveHeldAuths(opts, model, candidates)
+	var ruleReserveHeld bool
+	ruleCandidates, ruleReserveHeld = m.filterQuotaReserveHeldAuths(opts, model, ruleCandidates)
+	reserveHeld = reserveHeld || ruleReserveHeld
+	if len(candidates) == 0 {
+		clearSchedulerSelectionID(opts.Metadata)
+		return nil, false, nil, nil
+	}
 	opts.EnsureMetadata()
 	selectionID := uuid.NewString()
 	opts.Metadata[cliproxyexecutor.SelectionIDMetadataKey] = selectionID
@@ -2086,6 +2095,21 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
 	strategy, okStrategy := builtinSchedulerStrategy(resp.DelegateBuiltin)
 	if !okStrategy {
 		return nil, false, nil, nil
+	}
+	// The builtin scheduler index cannot apply per-request reserve bypass. When
+	// this request has a held candidate, delegate over the already eligible rule
+	// pool so the requested builtin strategy still applies.
+	if reserveHeld || m.quotaReserveHeldForScheduler(opts, model, schedulerProviders(providerKey, providers)) {
+		ruleCandidates = filterAuthsExcluding(ruleCandidates, excluded)
+		if len(ruleCandidates) == 0 {
+			return nil, false, excluded, nil
+		}
+		selected, errDelegated := m.pickDelegatedRulePool(ctx, strategy, providerKey, model, opts, ruleCandidates)
+		if errDelegated != nil || selected == nil {
+			return nil, false, excluded, nil
+		}
+		keepSelectionID = true
+		return selected, true, excluded, nil
 	}
 	tried = mergeTriedAuthIDs(tried, excluded)
 	ruleCandidates = filterAuthsExcluding(ruleCandidates, excluded)
