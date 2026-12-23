@@ -159,6 +159,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	retryBeforeOutput := cliproxyexecutor.CodexStreamRetryEnabled(ctx)
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		// A downstream websocket can interrupt after response.created. Holding that
+		// handshake behind the automatic HTTP recovery buffer makes the interrupt
+		// impossible, so keep interactive turns unbuffered.
+		retryBeforeOutput = false
+	}
 	buffering := retryBeforeOutput || e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time

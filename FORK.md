@@ -1842,7 +1842,11 @@ build pass. With the web stack, a Claude Code request sent right after `--force-
 about 2 s after container start; recreating from the stack without the volume reproduced the
 missing-`active.json` safeguard error, and the same request took 70 s.
 
-**Last updated:** 2026-11-17
+On 2026-12-23, the reference update fixture explicitly applies the owner-only directory mode
+before exercising capture. Go 1.26 creates `t.TempDir()` directories with group-readable
+permissions, which the safeguard correctly rejects.
+
+**Last updated:** 2026-12-23
 
 ### DL046 — Streaming telemetry and same-format Claude streams
 
@@ -1978,9 +1982,9 @@ The PR workflow builds the canonical panel bundle before the server and keeps th
 `.github/workflows/{release.yaml,pr-test-build.yml,docker-image.yml}`, `nginx-web.conf`,
 `docs/management-center.md`, and `docs/analytics-operations.md`.
 
-**Recorded validation:** On 2026-11-18, `internal/api/server_management.go` retains missing-bundle 503 and gated embedded GET/HEAD assets. Canonical builder, Docker/release asset flow and gitignore remain; asset/traversal/safe-mode/missing-bundle tests pass. Bundle revision validation is excluded as requested.
+**Recorded validation:** On 2026-12-23, the canonical builder regenerated the bundle from CPAMC `76fc94e7991c2651d6c8861a086aaf4050d313f1`; `TestBundledArtifactIsValid` and the asset/traversal/safe-mode/missing-bundle tests pass. The generated bundle remains local build output and is not committed.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-23
 
 ### DL051 — Freeze closed days in overview activity
 
@@ -2500,7 +2504,9 @@ Codex request capture still runs for each HTTP dispatch, including the plaintext
 `internal/cpauk/{backend,chstore}`, `internal/cpauk/service.go`, `docker-compose.clickhouse.yml`,
 `config.example.yaml`, and `docs/clickhouse.md`. `internal/api/{server_management_v8.go,server_telemetry_routes_test.go,server_agentdocs_test.go,telemetry_disconnect_test.go,telemetry_smoke_test.go}` and `internal/agentdocs/{management.md,sql.md,llms.txt}` cover conditional registration and the documented route inventory.
 
-**Recorded validation:** On 2026-11-18, `internal/telemetry/legacylog/legacylog.go` now accepts upstream's labeled response layout without fabricating upstream errors. DSN/file-log mode, SQL authorization, startup handles, capture/outbox/import/shutdown and compression-retry wiring remain; real ClickHouse and HTTP fixture suites pass.
+**Recorded validation:** On 2026-12-23, `internal/telemetry/legacylog/legacylog.go` still accepts upstream's labeled response layout without fabricating upstream errors. The gzip-rotation regression uses a retention-safe timestamp, so its one-row assertion remains valid as wall-clock time advances. DSN/file-log mode, SQL authorization, startup handles, capture/outbox/import/shutdown and compression-retry wiring remain; real ClickHouse and HTTP fixture suites pass.
+
+**Last updated:** 2026-12-23
 
 - Claude Code and Codex CLI sessions through CPA produce one transcript entry per executed tool
   call and result. The shipped monthly skill query counts exactly the real content loads.
@@ -3575,11 +3581,16 @@ Managed SSE turns buffer the upstream handshake up to the existing bootstrap lim
 WebSockets can recover until their first response event is forwarded, including
 `response.created`. WebSocket continuations tied to an existing upstream connection retain
 their session-specific loss handling. Genuine quota failures still use ordinary quota policy.
+When a downstream WebSocket falls back to an HTTP Codex upstream, the automatic pre-output
+retry buffer is disabled so `response.created` reaches the client immediately and
+`response.interrupt` can cancel the turn. Explicit `stream-bootstrap-buffering` configuration
+is still honored.
 
 **Implementation evidence:** `sdk/cliproxy/auth/conductor_codex_stream_retry.go`, the Codex
 HTTP and WebSocket executors, and `test/codex_outage_retry_test.go`.
 
-**Recorded validation:** A Dockerized server completed a single Responses SSE request after
+**Recorded validation:** On 2026-12-23, the late-interrupt and pre-`response.created` loss
+recovery regressions pass together under the downstream-WebSocket HTTP fallback path. A Dockerized server completed a single Responses SSE request after
 two upstream failures with the ordinary retry budget set to zero. Integration tests cover
 the same client connection surviving repeated overload and EOF, and SSE keep-alives
 while the upstream retry hint exceeds the ordinary wait limit. The Codex SSE reader stops
@@ -3587,7 +3598,7 @@ reading ahead at the terminal event so closing the response body can finish with
 for another transport read. WebSocket tests cover a reset immediately after upgrade and
 preserve close-code handling when the upstream close arrives behind queued output.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-23
 
 ### DL083 — Absolute session affinity (ASA)
 
@@ -4224,6 +4235,10 @@ Replayable Codex stream recovery consumes the request-wide retry budget when a p
 
 **Implementation evidence:** `sdk/cliproxy/auth/{conductor_execution.go,conductor_codex_stream_retry.go}`, `internal/logging/telemetry_capture.go`, and the focused auth and telemetry regression tests.
 
-**Recorded validation:** Focused Codex outage, stream-overload, telemetry-capture, and executor-helper tests pass. Broader executor-package validation retains a pre-existing `TestMissingAntigravityProjectIDError_PreservesCauseTOSViolationAndMetadata` failure unrelated to this change.
+**Recorded validation:** On 2026-12-23, focused Codex outage, stream-overload, telemetry-capture,
+and executor-helper tests pass. The formerly failing
+`TestMissingAntigravityProjectIDError_PreservesCauseTOSViolationAndMetadata` fixture now uses the
+pointer error as its `errors.Is` target because `statusErr` contains non-comparable fields. The
+complete executor package passes.
 
-**Last updated:** 2026-12-18
+**Last updated:** 2026-12-23

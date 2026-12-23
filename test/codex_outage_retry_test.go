@@ -201,7 +201,10 @@ func codexOutageProxyWithConfig(t *testing.T, cfg *config.Config, upstreamWebsoc
 
 func codexOutageRequest(t *testing.T, proxy *httptest.Server) (*http.Response, context.CancelFunc) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	// Four attempts include three recovery delays plus upstream work. Keep the
+	// test bounded without assuming that the machine completes the retry chain
+	// inside the old eight-second window.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/responses",
 		strings.NewReader(`{"model":"gpt-5.4","input":"hello","stream":true}`))
 	if errReq != nil {

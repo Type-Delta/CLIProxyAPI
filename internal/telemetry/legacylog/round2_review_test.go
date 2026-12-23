@@ -31,7 +31,7 @@ func TestR2GzipRotationDoesNotDuplicateCheckpointedRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	ing := ingest.New(st, dir, 0, 30)
-	at := time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC)
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	path := makeLog(t, dir, "abcdefab", at)
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -36,6 +36,9 @@ func TestReferenceRejectsSharedDirectory(t *testing.T) {
 
 func TestReferenceUpdateAndRollback(t *testing.T) {
 	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
 	var checks, installs, probes int
 	version := "1.5.16"
 	lookup := func(context.Context) (release, error) {

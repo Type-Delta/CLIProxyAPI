@@ -132,6 +132,9 @@ func TestResponsesLateInterruptDoesNotPoisonNextCreate(t *testing.T) {
 	}
 	expect := func(event, id string) {
 		t.Helper()
+		if errDeadline := client.SetReadDeadline(time.Now().Add(5 * time.Second)); errDeadline != nil {
+			t.Fatal(errDeadline)
+		}
 		_, payload, errRead := client.ReadMessage()
 		if errRead != nil {
 			t.Fatal(errRead)

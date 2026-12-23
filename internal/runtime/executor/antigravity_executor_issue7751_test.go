@@ -88,7 +88,7 @@ func TestMissingAntigravityProjectIDError_TransportErrorPreservesUnwrapAndTransi
 }
 
 func TestMissingAntigravityProjectIDError_PreservesCauseTOSViolationAndMetadata(t *testing.T) {
-	cause := statusErr{
+	cause := &statusErr{
 		code:             http.StatusForbidden,
 		msg:              "upstream TOS_VIOLATION",
 		credentialScoped: true,
