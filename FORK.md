@@ -22,7 +22,7 @@ The rules:
 
 Inbound client API keys may be configured as structured entries with optional request and token caps while bare-string keys remain compatible and unlimited. A key can use a lifetime window or a UTC hourly, daily, weekly, or monthly reset cadence; request and token limits share that window.
 
-The proxy enforces limits across the OpenAI-, Anthropic-, and Gemini-compatible API surfaces, including the direct OpenAI Realtime routes. The `/v1`, `/openai/v1`, and `/backend-api/codex` groups use the OpenAI HTTP `429` envelope, while `/v1beta` uses the Gemini envelope; all include rate-limit headers. Model discovery, including Gemini model-detail GETs, token counting, and asynchronous video status or content routes do not consume quota. Gemini `countTokens` is exempt; `generateContent` and `streamGenerateContent` remain charged. Requests count when admitted, while tokens are recorded from normalized response usage after completion.
+The proxy enforces limits across the OpenAI-, Anthropic-, and Gemini-compatible API surfaces, including the direct OpenAI Realtime routes. The `/v1`, `/openai/v1`, and `/backend-api/codex` groups use the OpenAI HTTP `429` envelope, while `/v1beta` uses the Gemini envelope; all include rate-limit headers. Model discovery, including Gemini model-detail GETs, token counting, and asynchronous video status or content routes do not consume quota. Gemini `countTokens` is exempt; `generateContent` and `streamGenerateContent` remain charged. `POST /v1/files` is charged, but `DELETE /v1/files/:file_id` is exempt so a key at its limit can still remove its own uploads. Requests count when admitted, while tokens are recorded from normalized response usage after completion.
 
 Usage counters persist under the authentication directory at `state/usage-limits.json`. Persisted entries identify keys only by SHA-256 hash, survive restarts, and remain local to each proxy instance. Configuration hot reload applies limit changes immediately, preserves counters unless the reset cadence changes, and removes counters for deleted or unlimited keys.
 
@@ -46,7 +46,7 @@ The `/muse-code` group shares request admission: model/config discovery GETs are
 
 **Recorded validation:** On 2026-11-18, `internal/api/server_routes.go` attaches admission to inference, Realtime and new Muse actions; discovery stays exempt, trusted token accounting and state/KV exclusions remain; usage-limit, structured-key/TUI HTTP, runtime-state and Muse limit tests pass.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 ### DL002 — Two-service web-console Docker deployment
 

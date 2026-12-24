@@ -316,3 +316,29 @@ func TestUsageLimitMiddlewareCountsGeminiGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestUsageLimitMiddlewareLetsLimitedKeyDeleteFiles(t *testing.T) {
+	tracker := newUsageLimitTestTracker()
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("userApiKey", usageLimitTestKey) })
+	engine.Use(UsageLimitMiddleware(tracker, ProtocolOpenAI))
+	noContent := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	engine.POST("/v1/files", noContent)
+	engine.DELETE("/v1/files/:file_id", noContent)
+
+	for _, step := range []struct {
+		method, path string
+		want         int
+	}{
+		{http.MethodPost, "/v1/files", http.StatusNoContent},
+		{http.MethodPost, "/v1/files", http.StatusTooManyRequests},
+		{http.MethodDelete, "/v1/files/file-1", http.StatusNoContent},
+	} {
+		if response := serveUsageLimitTestRequest(engine, step.method, step.path); response.Code != step.want {
+			t.Fatalf("%s %s status = %d, want %d", step.method, step.path, response.Code, step.want)
+		}
+	}
+	if snapshot := tracker.Snapshot(usageLimitTestKey, time.Now()); snapshot == nil || snapshot.RequestsUsed != 1 {
+		t.Fatalf("usage = %#v, want only the upload counted", snapshot)
+	}
+}

@@ -104,6 +104,7 @@ The following endpoints never consume quota:
 - `GET /v1/models`
 - `GET /v1beta/models`
 - `POST /v1/messages/count_tokens`
+- `DELETE /v1/files/:file_id`
 - `GET /v1/videos/:request_id`
 - `GET /openai/v1/videos/:video_id`
 - `GET /openai/v1/videos/:video_id/content`
