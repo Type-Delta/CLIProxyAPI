@@ -108,6 +108,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/cpauk/chstore/store.go":                               {1, "copies the private identity key into a fresh fixed-size return array under the store read lock"},
 	"internal/cpauk/chstore/legacy.go":                              {1, "initializes integer count entries in a new map; no JSON byte buffer is mutated"},
 	"internal/cpauk/store/store.go":                                 {1, "copies the private identity key into a new fixed-size return value while holding the store read lock"},
+	"sdk/cliproxy/session/identity.go":                              {1, "copies string bytes into the hasher's private scratch array; no payload buffer is mutated"},
 	"internal/kvstore/bolt_store.go":                                {1, "copies into a freshly allocated envelope before publication; no no-copy JSON result can alias the destination"},
 	"internal/translator/common/apply_patch_responses.go":           {1, "shifts [][]byte item references in a private output slice; no byte of any JSON payload is rewritten"},
 	"internal/translator/common/gemini.go":                          {1, "copies [][]byte content references into a freshly allocated output slice; no byte of any JSON payload is rewritten"},

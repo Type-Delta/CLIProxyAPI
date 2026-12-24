@@ -266,7 +266,7 @@ func TestApplyPatchRepairXAIWebsocketPersistentFailureRetry(t *testing.T) {
 							}
 							return codexresponses.ConvertCodexResponseToOpenAIResponses(ctx, model, original, effective, event, param)
 						}})
-						defer sdktranslator.Register(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, nil, sdktranslator.ResponseTransform{Stream: codexresponses.ConvertCodexResponseToOpenAIResponses, NonStream: codexresponses.ConvertCodexResponseToOpenAIResponsesNonStream})
+						defer sdktranslator.Default().RegisterModelOnlyResponse(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, nil, sdktranslator.ResponseTransform{Stream: codexresponses.ConvertCodexResponseToOpenAIResponses, NonStream: codexresponses.ConvertCodexResponseToOpenAIResponsesNonStream})
 					}
 					oldClosed := make(chan struct{})
 					freshRequest := make(chan struct{})
@@ -531,6 +531,7 @@ func TestApplyPatchRepairXAIWebsocketCompactionUsage(t *testing.T) {
 			exec.idStore = &xaiWebsocketIDStateStore{sessions: make(map[string]*xaiWebsocketIDState)}
 			auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "xai", Attributes: map[string]string{"api_key": "test", "base_url": server.URL}}
 			capture := &task6UsageCapture{id: auth.ID, records: make(chan usage.Record, 32)}
+			t.Cleanup(func() { releaseUsagePlugin("task6-patch-failure") })
 			usage.RegisterNamedPlugin("task6-patch-failure", capture)
 			req := cliproxyexecutor.Request{Model: "grok-4.3", Payload: []byte(`{"model":"grok-4.3","input":[{"type":"message","role":"user","content":"history"},{"type":"compaction_trigger"}]}`)}
 			if tc.emptyInput {

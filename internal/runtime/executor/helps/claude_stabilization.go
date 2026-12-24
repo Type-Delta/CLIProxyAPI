@@ -20,6 +20,11 @@ func PrepareClaudeDeviceProfile(ctx context.Context, auth *cliproxyauth.Auth, ap
 	if errProfile != nil {
 		return ctx, errProfile
 	}
+	// A fallback profile keeps the caller's entrypoint. Fix it in the snapshot so
+	// the User-Agent and the billing header cannot disagree.
+	if caller, ok := parseClaudeCodeUserAgent(headerValue(headers, "User-Agent")); ok && profile.fallback && caller.entrypoint != "" {
+		profile.UserAgent = ClaudeUserAgentWithEntrypoint(profile.UserAgent, caller.entrypoint)
+	}
 	return context.WithValue(ctx, claudeDeviceProfileContextKey{}, profile), nil
 }
 

@@ -23,7 +23,7 @@ func runAntigravityStreamDisconnectCase(t *testing.T, ssePayload string, marker 
 	capture := &antigravityUsageCapture{authID: authID, records: make(chan usage.Record, 4)}
 	usage.RegisterNamedPlugin(t.Name(), capture)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name(), antigravityUsageNoop{})
+		releaseUsagePlugin(t.Name())
 	})
 
 	upstreamClosed := make(chan struct{})
@@ -239,7 +239,7 @@ func TestAntigravityStreamIssue8756_OpenAIIntermediateUnspecifiedWithUsageIsNonT
 			capture := &antigravityUsageCapture{authID: authID, records: make(chan usage.Record, 4)}
 			usage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() {
-				usage.RegisterNamedPlugin(t.Name(), antigravityUsageNoop{})
+				releaseUsagePlugin(t.Name())
 			})
 
 			ssePayload := `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"partial-openai"}]},"finishReason":"` + tc.finishReason + `"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15},"modelVersion":"gemini-3.8-flash","responseId":"resp-8756-p1"}}`
@@ -328,7 +328,7 @@ func TestAntigravityStreamIssue8756_OpenAIEmptyDownstreamTerminalFrameNotMarkedD
 	capture := &antigravityUsageCapture{authID: authID, records: make(chan usage.Record, 4)}
 	usage.RegisterNamedPlugin(t.Name(), capture)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name(), antigravityUsageNoop{})
+		releaseUsagePlugin(t.Name())
 	})
 
 	upstreamClosed := make(chan struct{})

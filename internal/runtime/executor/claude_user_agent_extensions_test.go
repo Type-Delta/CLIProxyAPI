@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -54,6 +55,10 @@ func testClaudeExecutorUserAgentFields(t *testing.T, stabilize bool) {
 				{userAgent: "claude-cli/2.1.353 (external, cli, request-phase/background, agent-sdk/0.2.133, workload/cron)", stabilizedUserAgent: "claude-cli/2.1.353 (external, cli, agent-sdk/0.2.133, request-phase/background, workload/cron)", xApp: "cli"},
 			} {
 				t.Run(testCase.userAgent+"/"+testCase.xApp, func(t *testing.T) {
+					helps.ResetClaudeDiagnosticsForTest()
+					helps.ResetClaudeDeviceProfileCache()
+					t.Cleanup(helps.ResetClaudeDiagnosticsForTest)
+					t.Cleanup(helps.ResetClaudeDeviceProfileCache)
 					var upstreamBody []byte
 					var upstreamHeaders http.Header
 					transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
@@ -81,7 +86,7 @@ func testClaudeExecutorUserAgentFields(t *testing.T, stabilize bool) {
 					headers.Set("Anthropic-Beta", "claude-code-20250219,oauth-2025-04-20,extended-cache-ttl-2025-04-11")
 					metadata := claudeOAuthTestMetadata()
 					metadata["account_uuid"] = accountID
-					auth := &cliproxyauth.Auth{ID: "ua-fields-" + t.Name(), Metadata: metadata, Attributes: map[string]string{"api_key": "sk-ant-oat-ua-fields"}}
+					auth := &cliproxyauth.Auth{ID: "ua-fields-" + path, Metadata: metadata, Attributes: map[string]string{"api_key": "sk-ant-oat-ua-fields"}}
 					executor := NewClaudeExecutor(&config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
 						UserAgent: "claude-cli/2.1.353 (external, cli)", StabilizeDeviceProfile: &stabilize,
 					}})

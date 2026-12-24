@@ -132,7 +132,7 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 		if kind == "api-key" {
 			name = authAttribute(auth, "name")
 		}
-		weight, hasWeight := authWeightValue(auth)
+		weight, hasWeight := auth.RoutingWeight()
 		if !hasWeight {
 			weight = credentialweight.Default
 		}

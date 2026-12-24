@@ -127,7 +127,7 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			eligibility.setRejectedGate(&c, a, model)
 		case weighted && authWeight(a) <= 0:
 			c.Gate = routing.GateWeight
-		case trace.RetryRound > 0 && effectiveRequestRetryLimit(a, defaultRetry) < trace.RetryRound:
+		case trace.RetryRound > 0 && EffectiveRequestRetryLimit(a, defaultRetry) < trace.RetryRound:
 			c.Gate = routing.GateRetryLimit
 		case wasTried:
 			c.Gate = routing.GateTried

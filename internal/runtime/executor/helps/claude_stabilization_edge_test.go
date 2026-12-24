@@ -61,7 +61,7 @@ func TestClaudeStableFallbackConfigUpgradesWithoutDowngrades(t *testing.T) {
 		t.Run(map[bool]string{false: "memory", true: "persistent"}[persistent], func(t *testing.T) {
 			profileStore(t, persistent)
 			initial := resolveProfile(t, nil, nil)
-			cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.322 (external, cli)", PackageVersion: "0.128.0", RuntimeVersion: "v26.12.1", OS: "Linux", Arch: "x64"}}
+			cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "claude-cli/2.1.355 (external, cli)", PackageVersion: "0.128.0", RuntimeVersion: "v26.12.1", OS: "Linux", Arch: "x64"}}
 			upgraded := resolveProfile(t, nil, cfg)
 			if upgraded.UserAgent != cfg.ClaudeHeaderDefaults.UserAgent || upgraded.PackageVersion != "0.128.0" || upgraded.RuntimeVersion != "v26.12.1" || upgraded.OS != initial.OS || upgraded.Arch != initial.Arch {
 				t.Fatalf("fallback config upgrade not coherent/device-pinned: %+v", upgraded)

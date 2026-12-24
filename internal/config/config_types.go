@@ -128,7 +128,8 @@ type ClaudeConfig struct {
 	// claude-fable-5-1 -> claude-opus-5) when the request body does not already
 	// specify fallbacks. Default false leaves cross-model fallbacks omitted unless
 	// explicitly configured by the caller or payload rules.
-	ServerSideFallback bool `yaml:"server-side-fallback" json:"server-side-fallback"`
+	ServerSideFallback         bool `yaml:"server-side-fallback" json:"server-side-fallback"`
+	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
 	// SessionDatePinDays retains the cloaked currentDate pin per session for
 	// this many days in in-memory mode (server.kv-store.disabled: true without
 	// Home), independently of continuity expiry and credential switches. A nil
@@ -161,7 +162,8 @@ type ClaudeCloakDefaults struct {
 	SystemPromptPrefixFile string `yaml:"system-prompt-prefix-file,omitempty" json:"system-prompt-prefix-file,omitempty"`
 	// CacheTTL selects the default prompt cache TTL for cloaked requests: "5m", "1h", or empty (default).
 	// Mirrors native CLAUDE_CODE_PROMPT_CACHE_TTL.
-	CacheTTL string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+	CacheTTL               string `yaml:"cache-ttl,omitempty" json:"cache-ttl,omitempty"`
+	CallerSystemAsReminder bool   `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 }
 
 // OAuthIncludeCreateAPIKeyEnabled reports whether Claude OAuth authorization
@@ -203,14 +205,15 @@ func (c ClaudeConfig) SessionDatePinRetention() time.Duration {
 // to the final Anthropic-Beta set; InjectDiagnostics and ClientRequestID tune the
 // first-party Claude Code CLI request shape.
 type ClaudeHeaderDefaults struct {
-	OAuthSafeguard bool   `yaml:"oauth-safeguard" json:"oauth-safeguard"`
-	UserAgent      string `yaml:"user-agent" json:"user-agent"`
-	PackageVersion string `yaml:"package-version" json:"package-version"`
-	RuntimeVersion string `yaml:"runtime-version" json:"runtime-version"`
-	OS             string `yaml:"os" json:"os"`
-	Arch           string `yaml:"arch" json:"arch"`
-	Timeout        string `yaml:"timeout" json:"timeout"`
-	Timezone       string `yaml:"timezone" json:"timezone"`
+	OAuthSafeguardClientIdentities []string `yaml:"oauth-safeguard-client-identities,omitempty" json:"oauth-safeguard-client-identities,omitempty"`
+	OAuthSafeguard                 bool     `yaml:"oauth-safeguard" json:"oauth-safeguard"`
+	UserAgent                      string   `yaml:"user-agent" json:"user-agent"`
+	PackageVersion                 string   `yaml:"package-version" json:"package-version"`
+	RuntimeVersion                 string   `yaml:"runtime-version" json:"runtime-version"`
+	OS                             string   `yaml:"os" json:"os"`
+	Arch                           string   `yaml:"arch" json:"arch"`
+	Timeout                        string   `yaml:"timeout" json:"timeout"`
+	Timezone                       string   `yaml:"timezone" json:"timezone"`
 	// StabilizeDeviceProfile retains its Go name for SDK source compatibility.
 	// Its canonical configuration name is signature-stabilization.
 	StabilizeDeviceProfile *bool    `yaml:"signature-stabilization,omitempty" json:"signature-stabilization,omitempty"`
@@ -221,7 +224,6 @@ type ClaudeHeaderDefaults struct {
 	ClientRequestID        string   `yaml:"client-request-id,omitempty" json:"client-request-id,omitempty"`
 
 	// OAuthSafeguardClientIdentities extends the native entrypoint allowlist only while the safeguard is active.
-	OAuthSafeguardClientIdentities []string `yaml:"oauth-safeguard-client-identities,omitempty" json:"oauth-safeguard-client-identities,omitempty"`
 }
 
 // Supported ClaudeHeaderDefaults.ClientRequestID values. An empty value means
@@ -324,14 +326,14 @@ const (
 
 // AntigravityConfig configures provider-wide Antigravity request behavior.
 type AntigravityConfig struct {
+	OAuthSafeguard                 bool     `yaml:"oauth-safeguard,omitempty" json:"oauth-safeguard,omitempty"`
+	OAuthSafeguardClientIdentities []string `yaml:"oauth-safeguard-client-identities,omitempty" json:"oauth-safeguard-client-identities,omitempty"`
+	OAuthSafeguardAllowGeminiSDK   *bool    `yaml:"oauth-safeguard-allow-gemini-sdk,omitempty" json:"oauth-safeguard-allow-gemini-sdk,omitempty"`
 	// OAuthSafeguard restricts direct Google OAuth inference to native requests.
-	OAuthSafeguard bool `yaml:"oauth-safeguard,omitempty" json:"oauth-safeguard,omitempty"`
 
 	// OAuthSafeguardClientIdentities allows additional incoming User-Agent products.
-	OAuthSafeguardClientIdentities []string `yaml:"oauth-safeguard-client-identities,omitempty" json:"oauth-safeguard-client-identities,omitempty"`
 
 	// OAuthSafeguardAllowGeminiSDK permits the Gemini SDK on Gemini routes when unset or true.
-	OAuthSafeguardAllowGeminiSDK *bool `yaml:"oauth-safeguard-allow-gemini-sdk,omitempty" json:"oauth-safeguard-allow-gemini-sdk,omitempty"`
 
 	RefreshMode                 string `yaml:"refresh-mode,omitempty" json:"refresh-mode,omitempty"`
 	RefreshLead                 string `yaml:"refresh-lead,omitempty" json:"refresh-lead,omitempty"`
@@ -371,6 +373,15 @@ type AntigravityConfig struct {
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
+type MetaConfig struct {
+	ConnectionPool MetaConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+}
+type MetaConnectionPoolConfig struct {
+	Enabled             *bool  `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	IdleConnTimeout     string `yaml:"idle-conn-timeout,omitempty" json:"idle-conn-timeout,omitempty"`
+	MaxIdleConnsPerHost *int   `yaml:"max-idle-conns-per-host,omitempty" json:"max-idle-conns-per-host,omitempty"`
+}
+
 type AntigravityConnectionPoolConfig struct {
 	ReuseWithinTurn bool `yaml:"reuse-within-turn,omitempty" json:"reuse-within-turn,omitempty"`
 	ShareWithProbes bool `yaml:"share-with-probes,omitempty" json:"share-with-probes,omitempty"`
@@ -1090,6 +1101,7 @@ type PayloadModelRule struct {
 // CloakConfig configures request cloaking for non-Claude-Code clients.
 // Cloaking disguises API requests to appear as originating from the official Claude Code CLI.
 type CloakConfig struct {
+	CallerSystemAsReminder *bool `yaml:"caller-system-as-reminder,omitempty" json:"caller-system-as-reminder,omitempty"`
 	// Mode controls cloaking behavior: "auto" (default), "always", "never", or "uncloak".
 	// Supplying this CloakConfig explicitly enables cloaking for an unprofiled API key.
 	// - "auto": cloak unless strong request signals identify a verified native entrypoint
@@ -1137,7 +1149,8 @@ type CloakConfig struct {
 // including the API key itself and an optional base URL for the API endpoint.
 type ClaudeKey struct {
 	// APIKey is the authentication key for accessing Claude API services.
-	APIKey string `yaml:"api-key" json:"api-key"`
+	APIKey    string `yaml:"api-key" json:"api-key"`
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1277,7 +1290,8 @@ func (m ClaudeModel) GetThinking() *registry.ThinkingSupport { return m.Thinking
 // including the API key itself and an optional base URL for the API endpoint.
 type CodexKey struct {
 	// APIKey is the authentication key for accessing Codex API services.
-	APIKey string `yaml:"api-key" json:"api-key"`
+	APIKey    string `yaml:"api-key" json:"api-key"`
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1296,7 +1310,8 @@ type CodexKey struct {
 	BaseURL string `yaml:"base-url" json:"base-url"`
 
 	// Websockets enables the Responses API websocket transport for this credential.
-	Websockets bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+	Websockets       bool `yaml:"websockets,omitempty" json:"websockets,omitempty"`
+	HTTPToWebsockets bool `yaml:"http-to-websockets,omitempty" json:"http-to-websockets,omitempty"`
 
 	// AlphaSearch allows this Codex API key to serve the Alpha Search endpoint.
 	AlphaSearch bool `yaml:"alpha-search,omitempty" json:"alpha-search,omitempty"`
@@ -1420,7 +1435,8 @@ type MetaModel = CodexModel
 // including optional overrides for upstream base URL, proxy routing, and headers.
 type GeminiKey struct {
 	// APIKey is the authentication key for accessing Gemini API services.
-	APIKey string `yaml:"api-key" json:"api-key"`
+	APIKey    string `yaml:"api-key" json:"api-key"`
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1533,7 +1549,8 @@ func (m GeminiModel) GetThinking() *registry.ThinkingSupport { return m.Thinking
 // with external providers, allowing model aliases to be routed through OpenAI API format.
 type OpenAICompatibility struct {
 	// Name is the identifier for this OpenAI compatibility configuration.
-	Name string `yaml:"name" json:"name"`
+	Name      string `yaml:"name" json:"name"`
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Priority controls selection preference when multiple providers or credentials match.
 	// Higher values are preferred; defaults to 0.
@@ -1578,6 +1595,7 @@ type OpenAICompatibility struct {
 
 	// RequestScopedErrors configures custom classification rules for upstream errors.
 	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
 	// PricingCatalog optionally names the models.dev provider id whose prices apply to this provider (e.g. "zai-coding-plan").
 	PricingCatalog string `yaml:"pricing-catalog,omitempty" json:"pricing-catalog,omitempty"`
 
@@ -1587,6 +1605,11 @@ type OpenAICompatibility struct {
 	// QuotaReserve keeps a reserve on this credential's usage bars (bar ID -> minimum
 	// remaining percent) and lists client key IDs allowed to bypass it.
 	QuotaReserveConfig `yaml:",inline"`
+}
+
+// CompatibilityIdentity returns the fields used to select a provider group.
+func (c OpenAICompatibility) CompatibilityIdentity() (string, string, bool) {
+	return c.Name, c.BaseURL, c.Disabled
 }
 
 // QuotaReserveConfig is shared by provider API-key entries. Reserves map a usage bar ID
@@ -1609,7 +1632,8 @@ type LoadLimitConfig struct {
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.
 type OpenAICompatibilityAPIKey struct {
 	// APIKey is the authentication key for accessing the external API services.
-	APIKey string `yaml:"api-key" json:"api-key"`
+	APIKey    string `yaml:"api-key" json:"api-key"`
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
 
 	// Weight controls proportional selection under weighted-round-robin and is added to GSR weights.
 	// An omitted value defaults to 1; maximum 1,000,000. Non-positive values exclude

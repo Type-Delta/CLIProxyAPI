@@ -74,6 +74,9 @@ func TestCodexCompressionRetryCapturesEveryHTTPAttempt(t *testing.T) {
 			if !strings.Contains(string(attempts[0].Response), "compression rejected") {
 				t.Errorf("rejection body lost: %s", attempts[0].Response)
 			}
+			if len(attempts[0].Body) == 0 {
+				t.Error("capture lost the streamed request body")
+			}
 			if string(attempts[0].Body) != string(attempts[1].Body) {
 				t.Error("retry changed the final business payload")
 			}

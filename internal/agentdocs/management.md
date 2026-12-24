@@ -206,6 +206,12 @@ Credential rows include `load_limit` when explicitly configured, `load_pool` (em
 | `GET /v8/management/plugins/:id/quota` | Read cached plugin credential quota | Path `id`; query `auth_index` |
 | `POST /v8/management/plugins/:id/quota` | Fetch plugin credential quota | Path `id`; JSON `auth_index` |
 | `DELETE /v8/management/plugins/:id/quota` | Reset plugin quota cache/state | Path `id`; query `auth_index` |
+| `GET /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
+| `HEAD /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
+| `POST /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
+| `PUT /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
+| `PATCH /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
+| `DELETE /v8/management/plugin-routes/:id/*subpath` | Call a route the plugin owns | Path `id`, `subpath`; header `X-CPA-Plugin-Generation` required, `X-CPA-Plugin-SHA256` optional |
 
 ## Task recipes
 

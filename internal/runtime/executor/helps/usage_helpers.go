@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type UsageReporter struct {
 	alias                string
 	authID               string
 	authIndex            string
+	accountID            string
 	authMu               sync.RWMutex
 	accessTokenHash      string
 	requestScopedCfg     *internalconfig.Config
@@ -63,6 +65,7 @@ type UsageReporter struct {
 	reasoning            string
 	attemptEffort        string
 	requestedEffort      string
+	reasoningUpdated     bool
 	serviceTier          string
 	generate             bool
 	stream               bool
@@ -257,6 +260,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 	if auth != nil {
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
+		reporter.accountID = auth.ConfiguredAccountID()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, requestScopedCfg)
 	}
@@ -567,18 +571,58 @@ func (r *UsageReporter) SetTranslatedRequestMetadata(payload []byte, format stri
 	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
 }
 
+// SetCodexWebsocketMetadata keeps the source of the final effort for continuations.
+func (r *UsageReporter) SetCodexWebsocketMetadata(payload []byte) {
+	r.reasoning, r.reasoningUpdated = thinking.ExtractCodexUsageEffort(payload)
+	r.effectiveServiceTier = extractEffectiveServiceTier(payload)
+}
+
+// InheritCodexEffort applies and returns only an explicit update, never a baseline.
+func (r *UsageReporter) InheritCodexEffort(parentUpdate string) string {
+	if r.reasoningUpdated {
+		return r.reasoning
+	}
+	if parentUpdate != "" {
+		r.reasoning = parentUpdate
+	}
+	return parentUpdate
+}
+
 // SetTranslatedReasoningEffort is retained for existing executor call sites.
 // It captures all post-translation request metadata used by usage records.
 func (r *UsageReporter) SetTranslatedReasoningEffort(payload []byte, format string) {
 	r.SetTranslatedRequestMetadata(payload, format)
 }
 
+// SetTranslatedCodexRequestMetadataDoc captures post-finalization Codex usage
+// metadata directly from doc without materializing a contiguous byte slice.
+func (r *UsageReporter) SetTranslatedCodexRequestMetadataDoc(doc *ojson.Doc, inputItems []ojson.Result, format string) {
+	if r == nil {
+		return
+	}
+	r.reasoning = thinking.ExtractCodexTranslatedReasoningEffortDoc(doc, inputItems, format, docExtractLastConfigurationUpdateEffort)
+	r.effectiveServiceTier = extractEffectiveServiceTierDoc(doc)
+}
+
 func extractEffectiveServiceTier(payload []byte) string {
 	if len(payload) == 0 || !ojson.ValidBytes(payload) {
 		return ""
 	}
+	return extractEffectiveServiceTierFromGetter(func(path string) ojson.Result {
+		return ojson.GetBytesNoCopy(payload, path)
+	})
+}
+
+func extractEffectiveServiceTierDoc(doc *ojson.Doc) string {
+	if doc == nil || doc.Len() == 0 {
+		return ""
+	}
+	return extractEffectiveServiceTierFromGetter(doc.Get)
+}
+
+func extractEffectiveServiceTierFromGetter(get func(string) ojson.Result) string {
 	for _, path := range []string{"service_tier", "request.service_tier", "interaction.service_tier"} {
-		if node := ojson.GetBytesNoCopy(payload, path); node.Type == ojson.String {
+		if node := get(path); node.Type == ojson.String {
 			if tier := strings.TrimSpace(node.String()); tier != "" {
 				return strings.Clone(tier)
 			}
@@ -627,6 +671,9 @@ func (r *UsageReporter) ObserveResponse(resp *http.Response) {
 		mark: func() {
 			r.MarkFirstResponseByte()
 		},
+		markAt: func(at time.Time) {
+			r.markFirstResponseByteAt(at)
+		},
 	}
 }
 
@@ -639,6 +686,9 @@ func (r *UsageReporter) ObserveResponsePacketOnly(resp *http.Response) {
 		ReadCloser: resp.Body,
 		mark: func() {
 			r.RecordFirstPacket()
+		},
+		markAt: func(at time.Time) {
+			r.recordFirstPacketAt(at)
 		},
 	}
 }
@@ -719,8 +769,15 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 }
 
 func (r *UsageReporter) MarkFirstResponseByte() {
+	r.markFirstResponseByteAt(time.Now())
+}
+
+func (r *UsageReporter) markFirstResponseByteAt(at time.Time) {
 	if r == nil {
 		return
+	}
+	if at.IsZero() {
+		at = time.Now()
 	}
 	r.ttftMu.Lock()
 	if r.ttftSet {
@@ -733,7 +790,27 @@ func (r *UsageReporter) MarkFirstResponseByte() {
 	if start.IsZero() {
 		return
 	}
-	r.setTTFT(time.Since(start))
+	r.setTTFT(at.Sub(start))
+}
+
+func (r *UsageReporter) recordFirstPacketAt(at time.Time) {
+	if r == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	r.ttftMu.Lock()
+	defer r.ttftMu.Unlock()
+	if r.ttftSet || r.firstPacketSet || r.ttftStart.IsZero() {
+		return
+	}
+	d := at.Sub(r.ttftStart)
+	if d < 0 {
+		d = 0
+	}
+	r.firstPacketDuration = d
+	r.firstPacketSet = true
 }
 
 func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.Detail) (usage.Record, bool) {
@@ -774,6 +851,15 @@ func (r *UsageReporter) PublishFailureWithDetail(ctx context.Context, detail usa
 func PublishAttemptFailure(ctx context.Context, executor usageExecutor, model string, auth *cliproxyauth.Auth, err error) error {
 	NewExecutorUsageReporter(ctx, executor, thinking.ParseSuffix(model).ModelName, auth).PublishFailure(ctx, err)
 	return err
+}
+
+// AbandonLiveAttempt closes the live attempt without a usage record when another
+// transport replaces it and reports the outcome for the same credential attempt.
+func (r *UsageReporter) AbandonLiveAttempt(status int) {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() { r.liveAttempt.Finish("failed", status, 0, 0) })
 }
 
 func (r *UsageReporter) TrackFailure(ctx context.Context, errPtr *error) {
@@ -963,6 +1049,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ParentSessionID:      r.parentSessionID,
 		AuthID:               r.authID,
 		AuthIndex:            r.authIndex,
+		AccountID:            r.accountID,
 		AccessTokenSHA256:    r.accessTokenFingerprint(),
 		AuthType:             r.authType,
 		ReasoningEffort:      r.reasoningEffort(),
@@ -991,14 +1078,6 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 }
 
 func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
-	return failFromErrorsWithRules(r.requestScopedErrorRules(), errs...)
-}
-
-func failFromErrors(errs ...error) usage.Failure {
-	return failFromErrorsWithRules(nil, errs...)
-}
-
-func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs ...error) usage.Failure {
 	// A retained provider/CPA error takes precedence over cancellation cleanup.
 	for _, err := range errs {
 		if err != nil && !errors.Is(err, context.Canceled) && strings.TrimSpace(err.Error()) != "http2: response body closed" {
@@ -1006,9 +1085,15 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 			break
 		}
 	}
+	rules := r.requestScopedErrorRules()
 	for _, err := range errs {
 		if err == nil {
 			continue
+		}
+		if r != nil && r.homeSelection != nil {
+			failure := cliproxyauth.UsageFailureFromError(r.provider, err, rules)
+			failure.Canceled = errors.Is(err, context.Canceled)
+			return failure
 		}
 		body := strings.TrimSpace(err.Error())
 		type responseBodyProvider interface {
@@ -1028,11 +1113,7 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
 		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
-			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {
-				fail.Code = usage.FailureRequestScopedCode
-			} else if action == cliproxyauth.RequestScopedActionStopAndCooldown || action == cliproxyauth.RequestScopedActionContinueAndCooldown {
-				fail.Code = usage.FailureForceCooldownCode
-			}
+			fail.Code = cliproxyauth.RequestScopedActionCode(action)
 		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
 			fail.Code = usage.FailureRequestScopedCode
 		}
@@ -1116,8 +1197,22 @@ func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 
 type usageTTFTReadCloser struct {
 	io.ReadCloser
-	once sync.Once
-	mark func()
+	once   sync.Once
+	mark   func()
+	markAt func(time.Time)
+}
+
+func (r *usageTTFTReadCloser) commitAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.once.Do(func() {
+		if r.markAt != nil {
+			r.markAt(at)
+		} else if r.mark != nil {
+			r.mark()
+		}
+	})
 }
 
 func (r *usageTTFTReadCloser) Read(p []byte) (int, error) {
@@ -1183,8 +1278,115 @@ func AccessProviderFromContext(ctx context.Context) string {
 	return ""
 }
 
+func isFileBackedAPIKeyUsageAuth(auth *cliproxyauth.Auth) bool {
+	if auth == nil || auth.AuthKind() != cliproxyauth.AuthKindAPIKey || cliproxyauth.IsConfigAPIKeyAuth(auth) {
+		return false
+	}
+	if strings.TrimSpace(auth.FileName) != "" {
+		return true
+	}
+	if auth.Attributes != nil {
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes[cliproxyauth.AttributeSourceBackend]), cliproxyauth.AuthSourceFile) {
+			return true
+		}
+		if strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isUsageSecretKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	switch lower {
+	case "api_key", "apikey", "access_token", "accesstoken", "token",
+		"session_token", "sessiontoken", "refresh_token", "refreshtoken",
+		"id_token", "idtoken", "dca_token", "dcatoken", "cookie", "secret", "password":
+		return true
+	default:
+		return strings.HasSuffix(lower, "_token") || strings.HasSuffix(lower, "_key") || strings.HasSuffix(lower, "_secret")
+	}
+}
+
+func containsSecretInMap(candidate string, m map[string]any, depth int) bool {
+	if depth > 4 || len(m) == 0 {
+		return false
+	}
+	for k, v := range m {
+		switch typed := v.(type) {
+		case string:
+			if isUsageSecretKey(k) {
+				if secret := strings.TrimSpace(typed); secret != "" && strings.Contains(candidate, secret) {
+					return true
+				}
+			}
+		case map[string]any:
+			if containsSecretInMap(candidate, typed, depth+1) {
+				return true
+			}
+		case map[string]string:
+			for subK, subV := range typed {
+				if isUsageSecretKey(subK) {
+					if secret := strings.TrimSpace(subV); secret != "" && strings.Contains(candidate, secret) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func containsFileAPIKeySecret(candidate string, auth *cliproxyauth.Auth) bool {
+	if candidate == "" || auth == nil {
+		return false
+	}
+	for k, v := range auth.Attributes {
+		if isUsageSecretKey(k) {
+			if secret := strings.TrimSpace(v); secret != "" && strings.Contains(candidate, secret) {
+				return true
+			}
+		}
+	}
+	return containsSecretInMap(candidate, auth.Metadata, 0)
+}
+
+func safeFileAPIKeyUsageSource(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	var candidates []string
+	if auth.Metadata != nil {
+		if email, ok := auth.Metadata["email"].(string); ok {
+			candidates = append(candidates, email)
+		}
+	}
+	candidates = append(candidates, auth.FileName)
+	if auth.Attributes != nil {
+		if path := strings.TrimSpace(auth.Attributes[cliproxyauth.AttributePath]); path != "" {
+			candidates = append(candidates, filepath.Base(path))
+		}
+	}
+	candidates = append(candidates, auth.ID, auth.Index, auth.Label)
+	for _, candidate := range candidates {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" && !containsFileAPIKeySecret(trimmed, auth) {
+			return trimmed
+		}
+	}
+	if provider := strings.TrimSpace(auth.Provider); provider != "" {
+		return provider + ":apikey"
+	}
+	return "file:apikey"
+}
+
 func resolveUsageSource(auth *cliproxyauth.Auth, ctxAPIKey string) string {
 	if auth != nil {
+		if isFileBackedAPIKeyUsageAuth(auth) {
+			return safeFileAPIKeyUsageSource(auth)
+		}
+		if accountID := auth.ConfiguredAccountID(); accountID != "" {
+			return accountID
+		}
 		provider := strings.TrimSpace(auth.Provider)
 		if strings.EqualFold(provider, "vertex") {
 			if auth.Metadata != nil {
@@ -2782,9 +2984,22 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		return nil
 	}
 	root := util.ParseGJSONBytesNoCopy(requestPayload)
+	return parseRequestImageDetailsFromGetter(root.Get)
+}
+
+// ParseRequestImageDetailsDoc extracts requested image parameters directly from a
+// finalized doc without materializing a contiguous byte slice.
+func ParseRequestImageDetailsDoc(doc *ojson.Doc) *usage.ImageDetails {
+	if doc == nil || doc.Len() == 0 {
+		return nil
+	}
+	return parseRequestImageDetailsFromGetter(doc.Get)
+}
+
+func parseRequestImageDetailsFromGetter(get func(string) ojson.Result) *usage.ImageDetails {
 	pick := func(paths ...string) string {
 		for _, p := range paths {
-			if v := root.Get(p); v.Type == ojson.String {
+			if v := get(p); v.Type == ojson.String {
 				if s := cloneTrimmedString(v.String()); s != "" {
 					return s
 				}
@@ -2798,14 +3013,14 @@ func ParseRequestImageDetails(requestPayload []byte, contentType ...string) *usa
 		ImageSize:      pick("image_size", "imageSize", "image_config.image_size", "image_config.imageSize", "generationConfig.imageConfig.imageSize", "generation_config.image_config.image_size", "request.generationConfig.imageConfig.imageSize", "request.generation_config.image_config.image_size", "parameters.sampleImageSize"),
 		AspectRatio:    pick("aspect_ratio", "aspectRatio", "image_config.aspect_ratio", "image_config.aspectRatio", "generationConfig.imageConfig.aspectRatio", "generation_config.image_config.aspect_ratio", "request.generationConfig.imageConfig.aspectRatio", "request.generation_config.image_config.aspect_ratio", "parameters.aspectRatio"),
 		Quality:        pick("quality"),
-		Background:     pick("background"),
-		OutputFormat:   pick("output_format"),
+		Background:     pick("background", "image_config.background", "generationConfig.imageConfig.background", "generation_config.image_config.background", "request.generationConfig.imageConfig.background", "request.generation_config.image_config.background"),
+		OutputFormat:   pick("output_format", "image_config.output_format"),
 		ResponseFormat: pick("response_format"),
-		MimeType:       pick("mime_type", "mimeType", "parameters.outputOptions.mimeType"),
+		MimeType:       pick("mime_type", "mimeType", "image_config.output_mime_type", "image_config.image_output_options.mime_type", "generationConfig.imageConfig.imageOutputOptions.mimeType", "generation_config.image_config.image_output_options.mime_type", "request.generationConfig.imageConfig.imageOutputOptions.mimeType", "request.generation_config.image_config.image_output_options.mime_type", "parameters.outputOptions.mimeType"),
 		InputFidelity:  pick("input_fidelity"),
 	}
 	if isEmptyImageDetails(out) {
-		for _, tool := range root.Get("tools").Array() {
+		for _, tool := range get("tools").Array() {
 			if strings.TrimSpace(tool.Get("type").String()) != "image_generation" {
 				continue
 			}

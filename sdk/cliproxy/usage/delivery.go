@@ -173,6 +173,7 @@ type Manager struct {
 
 	lanes      map[uint64]*observerLane
 	namedLanes map[string]*observerLane
+	queueSink  *observerLane
 	accounting map[string]registration
 	taps       map[string]registration
 
@@ -199,6 +200,7 @@ func NewManager(buffer int) *Manager {
 		namedLanes:   make(map[string]*observerLane),
 		accounting:   make(map[string]registration),
 		taps:         make(map[string]registration),
+		closeDone:    make(chan struct{}),
 	}
 }
 
@@ -236,6 +238,44 @@ func (m *Manager) startLocked() {
 	for _, lane := range m.lanes {
 		m.startLaneLocked(lane)
 	}
+	if m.queueSink != nil {
+		m.startLaneLocked(m.queueSink)
+	}
+}
+
+// Done closes after Stop or Close drains the current generation.
+func (m *Manager) Done() <-chan struct{} {
+	if m == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	m.mu.Lock()
+	if m.closeDone == nil {
+		m.closeDone = make(chan struct{})
+	}
+	done := m.closeDone
+	m.mu.Unlock()
+	return done
+}
+
+// SetQueueSink installs the bounded sink that receives every accepted record.
+func (m *Manager) SetQueueSink(sink Plugin) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.queueSink == nil && sink != nil {
+		m.nextID++
+		m.queueSink = &observerLane{id: m.nextID, name: "queue-sink", version: 1, plugin: sink, reserved: int64(m.capacity) * int64(unsafe.Sizeof((*queueItem)(nil)))}
+		m.reservedBytes += m.queueSink.reserved
+		if m.state == managerRunning {
+			m.startLaneLocked(m.queueSink)
+		}
+	} else if m.queueSink != nil {
+		m.queueSink.plugin = sink
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) startLaneLocked(lane *observerLane) {
@@ -274,34 +314,57 @@ func (m *Manager) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	if drain := m.beginClose(); drain != nil {
+		return drain(ctx)
+	}
 	m.mu.Lock()
-	switch m.state {
-	case managerIdle, managerStopped:
-		m.mu.Unlock()
+	stopped, done := m.state == managerStopped, m.closeDone
+	m.mu.Unlock()
+	if stopped {
 		return nil
-	case managerClosing:
-		done := m.closeDone
-		m.mu.Unlock()
-		select {
-		case <-done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// beginClose stops accepting records and returns the drain for the closed
+// generation, or nil when the manager is already closing or stopped.
+func (m *Manager) beginClose() func(context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch m.state {
+	case managerIdle:
+		m.state = managerStopped
+		m.closeDoneLocked()
+		return nil
+	case managerStopped, managerClosing:
+		return nil
 	}
 	m.state = managerClosing
 	generation := m.generation
 	done := m.closeDone
 	publishersDone := m.publishersDone
-	runs := make([]*laneRun, 0, len(m.lanes))
+	runs := make([]*laneRun, 0, len(m.lanes)+1)
+	if m.queueSink != nil && m.queueSink.current != nil {
+		runs = append(runs, m.queueSink.current)
+		m.queueSink.current = nil
+	}
 	for _, lane := range m.lanes {
 		if lane.current != nil {
 			runs = append(runs, lane.current)
 			lane.current = nil
 		}
 	}
-	m.mu.Unlock()
+	return func(ctx context.Context) error {
+		return m.drainGeneration(ctx, generation, done, publishersDone, runs)
+	}
+}
 
+func (m *Manager) drainGeneration(ctx context.Context, generation uint64, done chan struct{}, publishersDone <-chan struct{}, runs []*laneRun) error {
 	errClose := waitPublishers(ctx, publishersDone)
 
 	for _, run := range runs {
@@ -338,16 +401,14 @@ func waitPublishers(ctx context.Context, done <-chan struct{}) error {
 	}
 }
 
-// Stop drains with the documented default deadline. Use Close when the caller
-// already owns a shutdown deadline.
+// Stop rejects new records at once and drains accepted ones in the background.
+// Wait on Done or Close to bound the drain with the caller's own deadline.
 func (m *Manager) Stop() {
 	if m == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultObserverDrainTimeout)
-	defer cancel()
-	if errClose := m.Close(ctx); errClose != nil {
-		log.WithError(errClose).Warn("usage: observer drain deadline expired")
+	if drain := m.beginClose(); drain != nil {
+		go func() { _ = drain(context.Background()) }()
 	}
 }
 
@@ -642,13 +703,22 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	}
 	accounting := copyRegistrations(m.accounting)
 	taps := copyRegistrations(m.taps)
+	stateOnly := record.Fail.StateOnly
 	deliveries := make([]struct {
 		lane   *observerLane
 		run    *laneRun
 		plugin Plugin
-	}, 0, len(m.lanes))
+	}, 0, len(m.lanes)+1)
+	if m.queueSink != nil && m.queueSink.current != nil && m.queueSink.plugin != nil {
+		deliveries = append(deliveries, struct {
+			lane   *observerLane
+			run    *laneRun
+			plugin Plugin
+		}{m.queueSink, m.queueSink.current, m.queueSink.plugin})
+	}
 	for _, lane := range m.lanes {
-		if lane.removed || lane.current == nil || lane.plugin == nil {
+		// Late credential feedback goes only to the queue sink.
+		if stateOnly || lane.removed || lane.current == nil || lane.plugin == nil {
 			continue
 		}
 		deliveries = append(deliveries, struct {
@@ -661,17 +731,19 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	defer m.finishPublish()
 
 	m.published.Add(1)
-	for _, entry := range accounting {
-		m.accountingCalls.Add(1)
-		if !invokeInline(entry.plugin, ctx, record) {
-			m.accountingPanic.Add(1)
+	if !stateOnly {
+		for _, entry := range accounting {
+			m.accountingCalls.Add(1)
+			if !invokeInline(entry.plugin, ctx, record) {
+				m.accountingPanic.Add(1)
+			}
 		}
-	}
-	for _, entry := range taps {
-		m.tapCalls.Add(1)
-		if !invokeInline(entry.plugin, ctx, record) {
-			m.tapPanics.Add(1)
-			m.tapDropped.Add(1)
+		for _, entry := range taps {
+			m.tapCalls.Add(1)
+			if !invokeInline(entry.plugin, ctx, record) {
+				m.tapPanics.Add(1)
+				m.tapDropped.Add(1)
+			}
 		}
 	}
 	if len(deliveries) == 0 {
@@ -841,9 +913,9 @@ func (m *Manager) Stats() ManagerStats {
 		TapDropped:       m.tapDropped.Load(),
 		TapPanics:        m.tapPanics.Load(),
 		ActivePublishers: m.activePublishers,
-		Lanes:            make([]LaneStats, 0, len(m.lanes)),
+		Lanes:            make([]LaneStats, 0, len(m.lanes)+1),
 	}
-	for _, lane := range m.lanes {
+	addLane := func(lane *observerLane) {
 		depth := 0
 		if lane.current != nil {
 			depth = len(lane.current.queue)
@@ -858,6 +930,12 @@ func (m *Manager) Stats() ManagerStats {
 			Panics:     lane.panics.Load(),
 			Registered: !lane.removed,
 		})
+	}
+	if m.queueSink != nil {
+		addLane(m.queueSink)
+	}
+	for _, lane := range m.lanes {
+		addLane(lane)
 	}
 	sort.Slice(stats.Lanes, func(left, right int) bool {
 		return stats.Lanes[left].ID < stats.Lanes[right].ID
@@ -966,7 +1044,7 @@ func freezeObserverSnapshot(ctx context.Context, record Record) (Record, context
 		value.Coverage = copyString(value.Coverage)
 		record.OutputTiming = &value
 	}
-	for _, field := range []**time.Duration{&record.GenerationTime, &record.FirstTokenLatency, &record.ProviderLatency, &record.RoutingTime} {
+	for _, field := range []**time.Duration{&record.Fail.RetryAfter, &record.GenerationTime, &record.FirstTokenLatency, &record.ProviderLatency, &record.RoutingTime} {
 		if *field != nil {
 			value := **field
 			*field = &value
@@ -1058,7 +1136,7 @@ func cloneRecord(record Record) Record {
 		value := *record.OutputTiming
 		record.OutputTiming = &value
 	}
-	for _, field := range []**time.Duration{&record.GenerationTime, &record.FirstTokenLatency, &record.ProviderLatency, &record.RoutingTime} {
+	for _, field := range []**time.Duration{&record.Fail.RetryAfter, &record.GenerationTime, &record.FirstTokenLatency, &record.ProviderLatency, &record.RoutingTime} {
 		if *field != nil {
 			value := **field
 			*field = &value

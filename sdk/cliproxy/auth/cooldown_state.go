@@ -28,9 +28,20 @@ type CooldownStateRecord struct {
 	Quota          QuotaState `json:"quota,omitempty"`
 	LastError      *Error     `json:"last_error,omitempty"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+	// UpdatedAt dates the record for legacy stores. A wrapped record can have
+	// an account event without any execution of this model.
+	ModelExecutedAt time.Time                `json:"model_executed_at,omitzero"`
+	AccountEventAt  time.Time                `json:"account_event_at,omitzero"`
+	LastObservedAt  time.Time                `json:"last_observed_at,omitzero"`
+	QuotaResetAt    time.Time                `json:"quota_reset_at,omitzero"`
+	NonQuota        *ModelFailureObservation `json:"non_quota_failure,omitempty"`
+	// IndependentState preserves a model's own cooldown beneath an
+	// auth-level credential-quota layer so a restart cannot lose the
+	// distinction and quota restoration keeps reinstate-exactly semantics.
 	// IndependentState preserves a model's own cooldown beneath shared quota.
 	// On auth-level records, it preserves a model-less independent cause
 	// separately from quota and model aggregates.
+
 	IndependentState *ModelState `json:"independent_state,omitempty"`
 	// CredentialQuotaPropagated preserves wrap provenance for models that
 	// carry no independent layer (e.g. the reporting model itself).

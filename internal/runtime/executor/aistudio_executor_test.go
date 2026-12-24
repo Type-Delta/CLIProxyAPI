@@ -961,7 +961,7 @@ func runAIStudioRelayFailureUsageCase(t *testing.T, model, body, end string, sta
 	plugin := &captureAIStudioUsagePlugin{records: make(chan usage.Record, 16)}
 	usage.RegisterNamedPlugin(t.Name(), plugin)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+		releaseUsagePlugin(t.Name())
 	})
 
 	exec := NewAIStudioExecutor(&config.Config{}, "aistudio", relay)

@@ -104,7 +104,7 @@ func TestClaudeDeviceProfileFallbackAndIncompleteObservation(t *testing.T) {
 	if got := resolveProfile(t, older, nil); got != fallback {
 		t.Fatalf("fallback downgraded: %+v", got)
 	}
-	first := claudeDeviceHeaders("claude-cli/2.1.322 (external, sdk-ts)")
+	first := claudeDeviceHeaders("claude-cli/2.1.355 (external, sdk-ts)")
 	first.Del("X-Stainless-Package-Version")
 	if got := resolveProfile(t, first, nil); got != fallback {
 		t.Fatal("partial tuple learned")
@@ -346,7 +346,7 @@ func TestResolveClaudeDeviceProfileNewerSubclientSharesCredentialIdentity(t *tes
 			profileStore(t, homeMode)
 			auth := &cliproxyauth.Auth{ID: "auth-subclient-newer-" + name}
 
-			cliAgentSDKUA := "claude-cli/2.1.321 (external, cli, agent-sdk/0.3.220)"
+			cliAgentSDKUA := "claude-cli/2.1.354 (external, cli, agent-sdk/0.3.220)"
 			cliProfile, errCLI := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "api-key", claudeDeviceHeaders(cliAgentSDKUA), nil)
 			if errCLI != nil {
 				t.Fatalf("ResolveClaudeDeviceProfileRequired(cli) error = %v", errCLI)
@@ -393,5 +393,42 @@ func TestResolveClaudeDeviceProfileNewerSubclientSharesCredentialIdentity(t *tes
 				t.Fatalf("newer subclient changed shared credential profile: %+v, want %+v", got, cliProfile)
 			}
 		})
+	}
+}
+
+func TestExplicit351BaselinePreserves321CompatibilityFloor(t *testing.T) {
+	cfg := &config.Config{
+		ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+			UserAgent: "claude-cli/2.1.351 (external, cli)",
+		},
+	}
+
+	nativeHeaders := http.Header{
+		"User-Agent":     {"claude-cli/2.1.331 (external, cli)"},
+		"X-App":          {"cli"},
+		"Anthropic-Beta": {"claude-code-20250219"},
+	}
+	nativePayload := []byte(`{"model":"claude-sonnet-5-5","messages":[{"role":"user","content":"hi"}],"metadata":{"user_id":"{\"device_id\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"account_uuid\":\"\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"}}`)
+	if det := DetectClaudeCodeRequest(nativeHeaders, nativePayload, false, cfg); !det.Confirmed {
+		t.Fatalf("DetectClaudeCodeRequest(2.1.331 with explicit 2.1.351 baseline) confirmed = false, want true")
+	}
+}
+
+func TestClaudeDeviceProfileStabilizationAcceptsCompatibilityFloor(t *testing.T) {
+	profileStore(t, false)
+	stabilize := true
+	cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{
+		UserAgent:              "claude-cli/2.1.354 (external, cli)",
+		StabilizeDeviceProfile: &stabilize,
+	}}
+	for _, version := range []string{"2.1.321", "2.1.351", "2.1.354"} {
+		auth := &cliproxyauth.Auth{ID: "floor-" + version}
+		got, errResolve := ResolveClaudeDeviceProfileRequired(context.Background(), auth, "key-"+version, claudeDeviceHeaders("claude-cli/"+version+" (external, cli)"), cfg)
+		if errResolve != nil {
+			t.Fatalf("version %s: resolve error = %v", version, errResolve)
+		}
+		if got.Version() != version {
+			t.Fatalf("version %s: learned profile = %+v, want caller version retained", version, got)
+		}
 	}
 }

@@ -111,6 +111,9 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	if !equalStringMap(oldEntry.Headers, newEntry.Headers) {
 		details = append(details, "headers updated")
 	}
+	if openAICompatAccountIDChanged(oldEntry, newEntry) {
+		details = append(details, "account-id updated")
+	}
 	if openAICompatConnectionPoolChanged(oldEntry, newEntry) {
 		details = append(details, "connection-pool updated")
 	}
@@ -142,6 +145,31 @@ func openAICompatLabelsEqual(oldEntries, newEntries []config.OpenAICompatibility
 		}
 	}
 	return true
+}
+
+func openAICompatAccountIDChanged(oldEntry, newEntry config.OpenAICompatibility) bool {
+	if strings.TrimSpace(oldEntry.AccountID) != strings.TrimSpace(newEntry.AccountID) {
+		return true
+	}
+	if len(oldEntry.APIKeyEntries) != len(newEntry.APIKeyEntries) {
+		for _, item := range oldEntry.APIKeyEntries {
+			if strings.TrimSpace(item.AccountID) != "" {
+				return true
+			}
+		}
+		for _, item := range newEntry.APIKeyEntries {
+			if strings.TrimSpace(item.AccountID) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range oldEntry.APIKeyEntries {
+		if strings.TrimSpace(oldEntry.APIKeyEntries[i].AccountID) != strings.TrimSpace(newEntry.APIKeyEntries[i].AccountID) {
+			return true
+		}
+	}
+	return false
 }
 
 func openAICompatConnectionPoolChanged(oldEntry, newEntry config.OpenAICompatibility) bool {

@@ -325,10 +325,9 @@ func kiroRequestPayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Opti
 	}
 	payload := req.Payload
 	if opts.SourceFormat != "" && opts.SourceFormat != sdktranslator.FormatClaude {
-		ctx := context.Background()
-		if opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
-			ctx = responsesclaude.WithTopLevelSystemItems(ctx, true)
-		}
+		// Kiro has no in-history system role, so late instructions from every
+		// client protocol must be pinned to the system prompt.
+		ctx := responsesclaude.WithTopLevelSystemItems(context.Background(), true)
 		payload = sdktranslator.TranslateRequestEnvelope(ctx, opts.SourceFormat, sdktranslator.FormatClaude, sdktranslator.RequestEnvelope{
 			Model: req.Model, Body: req.Payload, Stream: opts.Stream,
 		}).Body

@@ -129,7 +129,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		reqPayload := issue7513RequestPayload(sdktranslator.FormatOpenAI, "gemini-4-hydrogen", true)
@@ -234,7 +234,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		reqPayload := issue7513RequestPayload(sdktranslator.FormatOpenAI, "gemini-4-hydrogen", true)
@@ -371,7 +371,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 			capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 			usage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() {
-				usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+				releaseUsagePlugin(t.Name())
 			})
 
 			cfg := &config.Config{
@@ -461,7 +461,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		exec := NewAntigravityExecutor(&config.Config{})
@@ -532,7 +532,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		exec := NewAntigravityExecutor(&config.Config{})
@@ -606,7 +606,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		exec := NewAntigravityExecutor(&config.Config{})
@@ -683,7 +683,7 @@ func TestIssue8865_FinalizeSyntheticMaxTokensRespectsZeroOutputAndAbnormalGuards
 		capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 		usage.RegisterNamedPlugin(t.Name(), capture)
 		t.Cleanup(func() {
-			usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+			releaseUsagePlugin(t.Name())
 		})
 
 		keepalivePayload := []byte(`{"model":"gemini-4-hydrogen","stream":true,"labels":{"prompt_cache_keep_alive":"true"},"messages":[{"role":"user","content":"ping"}]}`)
@@ -799,7 +799,7 @@ func TestIssue8865_CompactionValidationPreservesCreditsFailureAndPublishesFailur
 					usageCap := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 2)}
 					usage.RegisterNamedPlugin(t.Name(), usageCap)
 					t.Cleanup(func() {
-						usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+						releaseUsagePlugin(t.Name())
 					})
 
 					apiCap := logging.NewDeferredAPICapture()
@@ -897,7 +897,7 @@ func TestIssue8865_CompactionValidationPreservesCreditsFailureAndPublishesFailur
 			usageCap := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 2)}
 			usage.RegisterNamedPlugin(t.Name(), usageCap)
 			t.Cleanup(func() {
-				usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+				releaseUsagePlugin(t.Name())
 			})
 
 			ctx := cliproxyauth.WithAntigravityCredits(context.Background())

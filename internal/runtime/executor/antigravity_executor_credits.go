@@ -27,6 +27,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
@@ -806,14 +807,7 @@ func (t *antigravityCreditsRefreshTask) isActive() bool {
 	return t.ctx != nil && t.ctx.Err() == nil
 }
 
-type antigravityTokenRefreshData struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	requestedAt  time.Time
-}
+type antigravityTokenRefreshData = sdkauth.AntigravityGrant
 
 func antigravityAuthHasCredits(auth *cliproxyauth.Auth) bool {
 	ok, err := antigravityAuthHasCreditsRequired(context.Background(), auth)
@@ -1536,7 +1530,7 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.tosAppealURL = violation.AppealURL
 			err.tosAppealURLText = violation.AppealURLText
 			return err
-		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) {
+		} else if cliproxyauth.IsAntigravityValidationRequiredError(err) && !antigravityBodyHasNonValidationStrictDenial(body) {
 			err.validationRequired = true
 			err.credentialScoped = true
 		}
@@ -1749,7 +1743,7 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	}
 	if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, statusCode, body); errClear != nil {
 		// Report the upstream failure rather than the cleanup failure.
-		logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+		logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 	}
 	var cfg *config.Config
 	if e != nil {
@@ -2542,7 +2536,7 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	}
 	expiry, expiryKnown := auth.ExpirationTime()
 	needsTokenRefresh := token == ""
-	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(antigravityTokenRefreshWindow(e.cfg))) {
+	if !needsTokenRefresh && expiryKnown && !expiry.IsZero() && !expiry.After(antigravityNow().Add(cliproxyauth.RefreshPolicyForConfig(e.cfg).AntigravityRequestWindow())) {
 		needsTokenRefresh = true
 	}
 	if needsTokenRefresh {
@@ -2578,6 +2572,9 @@ func (e *AntigravityExecutor) updateAntigravityCreditsBalanceForTaskWithShadow(c
 	httpReq.Header.Set("Authorization", "Bearer "+token)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("User-Agent", userAgent)
+	if auth != nil {
+		antigravity.ApplyAccountTrackHeader(httpReq.Header, antigravity.AccountTrackForMetadata(auth.Metadata))
+	}
 	if host := resolveHost(baseURL); host != "" {
 		httpReq.Host = host
 	}

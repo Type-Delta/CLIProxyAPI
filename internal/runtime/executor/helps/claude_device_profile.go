@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.321 (external, cli)"
+	defaultClaudeFingerprintUserAgent      = "claude-cli/2.1.354 (external, cli)"
 	defaultClaudeFingerprintPackageVersion = "0.128.0"
 	defaultClaudeFingerprintRuntimeVersion = "v26.12.1"
 	defaultClaudeFingerprintOS             = "MacOS"
@@ -88,7 +88,22 @@ type ClaudeDeviceProfile struct {
 	fallback       bool
 }
 
-// Version returns the semantic version string (e.g. "2.1.321") from the profile's User-Agent.
+// Entrypoint returns the Claude Code entrypoint represented by the profile.
+func (p ClaudeDeviceProfile) Entrypoint() string {
+	entrypoint, _ := parseClaudeCodeUserAgentDetails(p.UserAgent)
+	return entrypoint
+}
+
+// ParseClaudeCodeVersion returns the patch number of a Claude Code 2.1.x User-Agent.
+func ParseClaudeCodeVersion(userAgent string) (int, bool) {
+	version, ok := parseClaudeCodeUserAgent(userAgent)
+	if !ok || version.version.major != 2 || version.version.minor != 1 {
+		return 0, false
+	}
+	return version.version.patch, true
+}
+
+// Version returns the semantic version string (e.g. "2.1.354") from the profile's User-Agent.
 func (p ClaudeDeviceProfile) Version() string {
 	if p.hasVersion {
 		return strconv.Itoa(p.version.major) + "." + strconv.Itoa(p.version.minor) + "." + strconv.Itoa(p.version.patch)
@@ -651,14 +666,14 @@ func ApplyClaudeDeviceProfileHeaders(r *http.Request, profile ClaudeDeviceProfil
 	r.Header.Set("X-Stainless-Arch", profile.Arch)
 }
 
-// DefaultClaudeVersion returns the version string (e.g. "2.1.321") from the
+// DefaultClaudeVersion returns the version string (e.g. "2.1.354") from the
 // current baseline device profile. It extracts the version from the User-Agent.
 func DefaultClaudeVersion(cfg *config.Config) string {
 	profile := defaultClaudeDeviceProfile(cfg)
 	if version, ok := parseClaudeCLIVersion(profile.UserAgent); ok {
 		return strconv.Itoa(version.major) + "." + strconv.Itoa(version.minor) + "." + strconv.Itoa(version.patch)
 	}
-	return "2.1.321"
+	return "2.1.354"
 }
 
 func ApplyClaudeDefaultDeviceProfileHeaders(r *http.Request, cfg *config.Config, body []byte) {

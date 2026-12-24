@@ -201,7 +201,7 @@ func TestIssue8699_AntigravityPreserveStreamUsageMetadataZeroOutputEOFFails502(t
 			capture := &malformedFunctionCallUsageCapture{authID: auth.ID, records: make(chan usage.Record, 1)}
 			usage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() {
-				usage.RegisterNamedPlugin(t.Name(), malformedFunctionCallUsageNoop{})
+				releaseUsagePlugin(t.Name())
 			})
 
 			cfg := &config.Config{}

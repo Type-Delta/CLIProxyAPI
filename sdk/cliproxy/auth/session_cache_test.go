@@ -1294,3 +1294,19 @@ func TestSessionCache_MarkSessionCrossAccountForScopeAndAuth(t *testing.T) {
 		t.Fatalf("callerB isolated group after unscoped mark = (xa=%v, ok=%v), want (false, true)", xa, ok)
 	}
 }
+
+func TestSessionCacheNoTTLZeroExpiryRemainsLiveAcrossTouch(t *testing.T) {
+	cache := newSessionCacheWithPrefix(time.Hour, 16, false, true, "test:no-ttl:")
+	defer cache.Stop()
+
+	cache.Set("session-no-ttl", "auth-no-ttl")
+	if got, ok := cache.Get("session-no-ttl"); !ok || got != "auth-no-ttl" {
+		t.Fatalf("Get() = (%q, %t), want (auth-no-ttl, true)", got, ok)
+	}
+	if !cache.Touch("session-no-ttl", "auth-no-ttl") {
+		t.Fatal("Touch() rejected a zero-expiry no-TTL binding")
+	}
+	if got, ok := cache.Get("session-no-ttl"); !ok || got != "auth-no-ttl" {
+		t.Fatalf("Get() after Touch = (%q, %t), want (auth-no-ttl, true)", got, ok)
+	}
+}

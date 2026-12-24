@@ -44,6 +44,7 @@ func NormalizeV8ConfigAliases(root *yaml.Node) error {
 	if err := validateConfigYAMLShape(root, true); err != nil {
 		return err
 	}
+	normalizeClaudeSignatureAliases(root)
 	*root = *expandConfigAliases(root)
 	// A null historical container resets its fields. Represent the reset as
 	// null leaves so merging a root PATCH cannot turn it into an empty-map no-op.
@@ -89,4 +90,32 @@ func NormalizeV8ConfigAliases(root *yaml.Node) error {
 		deleteYAMLPath(root, alias.old)
 	}
 	return nil
+}
+
+func normalizeClaudeSignatureAliases(root *yaml.Node) {
+	paths := []string{"claude-header-defaults", "oauth.providers.claude.header-defaults", "upstream.claude.header-defaults"}
+	var canonicalValue *yaml.Node
+	for _, path := range paths {
+		if section := yamlPath(root, path); section != nil && section.Kind == yaml.MappingNode {
+			if index := findMapKeyIndex(section, "signature-stabilization"); index >= 0 {
+				canonicalValue = section.Content[index+1]
+			}
+		}
+	}
+	for _, path := range paths {
+		section := yamlPath(root, path)
+		if section == nil || section.Kind != yaml.MappingNode {
+			continue
+		}
+		legacy := findMapKeyIndex(section, "stabilize-device-profile")
+		canonical := findMapKeyIndex(section, "signature-stabilization")
+		if legacy >= 0 {
+			if canonical < 0 && canonicalValue != nil {
+				setYAMLPath(section, "signature-stabilization", canonicalValue)
+			} else if canonical < 0 {
+				setYAMLPath(section, "signature-stabilization", section.Content[legacy+1])
+			}
+			deleteYAMLPath(section, "stabilize-device-profile")
+		}
+	}
 }

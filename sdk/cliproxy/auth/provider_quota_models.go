@@ -8,7 +8,7 @@ func (m *Manager) ProviderQuotaModel(auth *Auth, route string) (string, []string
 	if m == nil || auth == nil {
 		return "", nil
 	}
-	requested := rewriteModelForAuth(route, auth)
+	requested := RewriteModelForAuth(route, auth)
 	routing := m.loadAPIKeyModelRouting()
 	alias := m.resolveExecutionAliasResultForRequestedWithRouting(routing, auth, requested)
 	upstream := executionAliasPoolModel(auth, requested, alias)

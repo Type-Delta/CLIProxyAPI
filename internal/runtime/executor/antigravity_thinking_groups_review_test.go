@@ -703,8 +703,8 @@ func TestAntigravityThinkingGroupsReviewHomeCooldownAndUsage(t *testing.T) {
 	usage.RegisterNamedPlugin(t.Name()+"-blocked", blockedCapture)
 	usage.RegisterNamedPlugin(t.Name()+"-next", nextCapture)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name()+"-blocked", antigravityUsageNoop{})
-		usage.RegisterNamedPlugin(t.Name()+"-next", antigravityUsageNoop{})
+		releaseUsagePlugin(t.Name() + "-blocked")
+		releaseUsagePlugin(t.Name() + "-next")
 	})
 	req := cliproxyexecutor.Request{Model: reviewHigh, Payload: []byte(`{"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)}
 	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: "public-alias"}}

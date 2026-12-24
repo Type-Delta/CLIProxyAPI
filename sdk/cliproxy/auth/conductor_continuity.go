@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -194,8 +195,29 @@ func (s *continuitySession) setLastStreamContext(providers []string, model strin
 	s.streamProviderMu.Lock()
 	s.lastStreamProviders = append([]string(nil), providers...)
 	s.lastStreamModel = model
+	// The pre-output quota gate needs routing metadata and the session identity,
+	// not the replay body.
+	opts.OriginalRequest = sessionIdentityBody(opts.OriginalRequest)
 	s.lastStreamOpts = opts
 	s.streamProviderMu.Unlock()
+}
+
+// sessionIdentityBody keeps small top-level fields, which include every session
+// identifier, and drops large conversation content.
+func sessionIdentityBody(body []byte) []byte {
+	const maxFieldBytes = 4 << 10
+	root := util.ParseGJSONBytesNoCopy(body)
+	if !root.IsObject() {
+		return nil
+	}
+	doc := ojson.NewDocString("{}")
+	root.ForEach(func(key, value ojson.Result) bool {
+		if name := strings.Clone(key.String()); len(value.Raw) <= maxFieldBytes && !strings.ContainsAny(name, `.*?|#@!{}[]()\\:`) {
+			_ = doc.SetRaw(name, strings.Clone(value.Raw))
+		}
+		return true
+	})
+	return doc.Bytes()
 }
 
 func (s *continuitySession) getLastStreamContext() ([]string, string, cliproxyexecutor.Options) {
@@ -753,7 +775,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 		if weightedSelection && authWeight(candidate) <= 0 {
 			continue
 		}
-		if applyRetryRoundExclusions && retryRound > 0 && effectiveRequestRetryLimit(candidate, defaultRequestRetry) < retryRound {
+		if applyRetryRoundExclusions && !RequestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
@@ -780,7 +802,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 			Priority:   authPriority(candidate),
 			Status:     string(candidate.Status),
 			InCooldown: blocked && reason == blockReasonCooldown,
-			Attributes: schedulerSafeAttributes(candidate.Attributes),
+			Attributes: SchedulerSafeAttributes(candidate.Attributes),
 		}
 		if item.InCooldown {
 			item.CooldownReason = continuityCooldownReason(candidate, checkModel)
@@ -937,7 +959,7 @@ func (m *Manager) evaluatePreOutputStreamQuotaGate(
 		}
 	}
 	if unpin {
-		clonedMeta := cloneMetadataMap(opts.Metadata)
+		clonedMeta := CloneMetadata(opts.Metadata)
 		delete(clonedMeta, cliproxyexecutor.PinnedAuthMetadataKey)
 		opts.Metadata = clonedMeta
 		if strings.TrimSpace(failedAuthID) != "" {

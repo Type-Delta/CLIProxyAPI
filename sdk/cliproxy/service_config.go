@@ -103,7 +103,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		return state
 	}
 
-	if strategy, ok := internalconfig.NormalizeRoutingStrategy(cfg.Routing.Strategy); ok {
+	if strategy, ok := config.NormalizeRoutingStrategy(cfg.Routing.Strategy); ok {
 		state.strategy = strategy
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity

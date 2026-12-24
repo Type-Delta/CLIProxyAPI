@@ -39,6 +39,7 @@ func (r *UsageReporter) TrackGenerationBody(ctx context.Context, body io.ReadClo
 	completed := false
 	observe := r.generationSSEObserver(protocol, func(payload []byte) {
 		if protocol == "claude" && ojson.GetBytes(payload, "type").String() == "message_stop" ||
+			protocol == "chat" && bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) ||
 			len(terminal) > 0 && terminal[0](payload) {
 			completed = true
 		}

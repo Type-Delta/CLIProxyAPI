@@ -80,6 +80,7 @@ func TestCopilotAutoPlanFormatPayloadAndUsage(t *testing.T) {
 	}
 	records := make(chan usage.Record, 1)
 	sink := t.Name()
+	t.Cleanup(func() { releaseUsagePlugin(sink) })
 	usage.RegisterNamedPlugin(sink, copilotAutoUsageSink(func(rec usage.Record) {
 		if rec.AuthID == auth.ID {
 			records <- rec

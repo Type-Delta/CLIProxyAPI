@@ -743,7 +743,7 @@ are no longer misread as missing failover.
 
 `TestCredentialRetryKeepsSiblingModelsListed` checks the failing and sibling routes after 429, 503, and 403. It also overlaps a model-only 503 with a credential-wide 403 and verifies list visibility, blocked scheduling, and projection expiry.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 ### DL018 — OpenAI-compatible providers receive downstream request headers
 
@@ -1066,8 +1066,8 @@ are unchanged. This lets Codex select plaintext inter-agent delivery before it
 constructs an encrypted child message.
 
 Optimization eligibility uses the request payload rather than the HTTP
-`User-Agent`. CPA recognizes the exact encrypted `collaboration.spawn_agent`
-tool schema, plaintext or encrypted `agent_message` input, the boundary-prepared
+`User-Agent`. CPA recognizes encrypted `spawn_agent`, `send_message` and
+`followup_task` tools in the `collaboration` namespace, with or without `spawn_agent`, plaintext or encrypted `agent_message` input, the boundary-prepared
 request marker, or its reserved optimized namespace. Same-named top-level
 functions and functions in other namespaces remain untouched. This supports
 Codex app-server embedders whose client name becomes a custom `User-Agent`,
@@ -1082,7 +1082,7 @@ tests pass for custom client identities, GPT and DeepSeek-compatible parent mode
 names, plaintext child task delivery, unrelated same-named tools, and
 preservation of existing encrypted-function metadata.
 
-**Last updated:** 2026-09-24
+**Last updated:** 2026-12-24
 
 ### DL025 — Captured Claude Code OAuth request safeguard
 
@@ -1126,7 +1126,9 @@ Names match the identity in `claude-cli/X.X.X (external, <identity>)` without
 case sensitivity and extend the built-in list only while the direct OAuth
 safeguard is active. All other header, beta, format, and session checks remain
 required. Stabilized header cache entries distinguish each custom entrypoint
-so one identity cannot reuse another identity's cached User-Agent. CPAMC can
+so one identity cannot reuse another identity's cached User-Agent. An unlearned
+fallback profile takes the caller's entrypoint once per request, so the
+User-Agent and billing header always agree. CPAMC can
 add, edit, and remove multiple identities in Claude Header Defaults. Package,
 runtime, OS, and architecture headers are not compared to the capture. The
 captured profile does not replace configured `Claude Header Defaults`;
@@ -1270,7 +1272,7 @@ one existing credential returned revoked-token 401 and another returned account
 rate-limit 429. Neither credential was refreshed or changed. The full Go suite,
 canonical panel Docker build, and disposable server build pass.
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 ### DL026 — Hosted images on standard Responses and metadata-only Lite requests
 
@@ -1278,7 +1280,7 @@ Eligible native Codex Responses requests receive an automatic `image_generation`
 
 An effective explicit `X-OpenAI-Internal-Codex-Responses-Lite: true` header takes precedence after client, credential and model-header resolution. Otherwise a true metadata marker permits the fork exception; without it, reasoning and model-derived Lite restrictions apply. False hints do not bypass those restrictions. HTTP and WebSocket execute/stream paths share injection, configured-payload policy and read-only final validation. Forced image tools on an incompatible Lite route produce a request-scoped 400 directing the caller to the Images API; optional tools retain upstream policy.
 
-Existing caller tools and tool choices, `image_gen` namespace tools, Spark/free credentials, disabled image generation and compact requests retain their exclusions. API-key, SIWC, passthrough and standalone Images paths retain their own contracts. The user-approved Codex automatic-image exception in AGENTS.md applies only to requests carrying an automatically injected image tool. Rules evaluate once against a private prepared projection, so conditions and queries may observe the automatic tool even if compatibility cleanup removes it before sending. Conditional effects and encoded values are retained, cleanup runs before those operations commit once, and final filters preserve an explicit empty tools array. Configured values remain authoritative and no business mutation follows that commit. Caller-supplied image tools and other executors keep the general ordering contract.
+Existing caller tools and tool choices, `image_gen` namespace tools, free credentials, Muse models, disabled image generation and compact requests retain their exclusions. API-key, SIWC, passthrough and standalone Images paths retain their own contracts. The user-approved Codex automatic-image exception in AGENTS.md applies only to requests carrying an automatically injected image tool. Rules evaluate once against a private prepared projection, so conditions and queries may observe the automatic tool even if compatibility cleanup removes it before sending. Conditional effects and encoded values are retained, cleanup runs before those operations commit once, and final filters preserve an explicit empty tools array. Configured values remain authoritative and no business mutation follows that commit. Caller-supplied image tools and other executors keep the general ordering contract.
 
 Ordered literal/RE2 replacements read and write the same private effects document as defaults and overrides, before final filters. They join the retained operation plan, including role and explicit-path targets, so automatic-image cleanup precedes the single final commit without reevaluating rules or restoring filtered tools.
 
@@ -1288,7 +1290,7 @@ Supported SIWC and API-key Responses targets preserve upstream’s expanded `inc
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/helps/payload_helpers.go` evaluates automatic-image effects privately, retracts only an unclaimed automatic tool, then commits retained operations once. Replacement is inside that plan; HTTP/WS image, Lite precedence, empty-tools and one-evaluation tests pass.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 
 ### DL027 — Quota report persistence releases the manager lock during store I/O
@@ -1413,7 +1415,7 @@ Kiro upstream requests are recorded like every other provider's: request logs an
 
 The CPAMC Kiro quota body uses the redesigned quota row layout and contributes its plan and request windows to the quota summary strip. DL033 supplies the Kiro GSR recovery probe. Missing or unusable recovery data keeps eligible credentials in DL036's round-robin fallback.
 
-Kiro explicitly pins Responses system/developer items to the top-level Claude system field before translation. This adapts upstream's in-place placement default to Kiro's builder, so late instructions remain system content rather than joining the active user message. Buffered execution, streaming, and local token counting share `kiroRequestPayload`; `TestKiroResponsesLateSystemItemsRemainSeparate` exercises the buffered and streaming wire payloads; counting uses the same conversion helper.
+Kiro explicitly pins system/developer items from every translated client format to the top-level Claude system field before translation; Chat Completions needs it as well since upstream began leaving late instructions in place there. This adapts upstream's in-place placement default to Kiro's builder, so late instructions remain system content rather than joining the active user message. Buffered execution, streaming, and local token counting share `kiroRequestPayload`; `TestKiroResponsesLateSystemItemsRemainSeparate` exercises the buffered and streaming wire payloads; counting uses the same conversion helper. `TestKiroChatLateInstructionsStaySystemContent` covers Chat input.
 
 Shared Claude translators produce native structured-output schemas, but Kiro folds `output_config.format` JSON schemas into system prompt guidance before wire translation and local token estimation. Chat, Responses and native Messages inputs share that preparation in both stream modes. Ordinary and forced Kiro registration use the executor-wrapper helper. Shared media translation does not expand Kiro adapter media support.
 
@@ -1423,7 +1425,7 @@ Kiro still shares Claude Messages translation for OpenAI, Responses, Gemini and 
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/kiro_executor.go` restores schema prompt guidance before Kiro translation; shared Responses top-level system conversion remains, and service registration wraps Kiro executors. OAuth/auth, real wire schema/system-item and wrapper-registration tests pass.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 ### DL031 — Single-pass CPAUK model timeseries aggregation
 
@@ -2064,6 +2066,10 @@ Substantive source observations occur before Antigravity zero-output buffering, 
 
 Vertex’s Imagen stream path keeps the upstream single-response framing and tracks source reads before the Imagen conversion, for both API-key and service-account credentials.
 
+The source reader stops at a Chat Completions `[DONE]` frame, as it already does at Claude's
+`message_stop`. With Go 1.27, a read still waiting when the body closes never returns and would
+hold the client stream open.
+
 **Implementation evidence:** `internal/runtime/executor/helps/output_observation.go`. `sdk/cliproxy/usage/output_timing.go`,
 `internal/runtime/executor/helps/output_observation.go`,
 `internal/runtime/executor/helps/kiro_generation_body.go`,
@@ -2072,7 +2078,7 @@ Vertex’s Imagen stream path keeps the upstream single-response framing and tra
 
 **Recorded validation:** On 2026-11-18, `internal/runtime/executor/helps/output_observation.go` and Kiro/source-reader observers retain matched first-batch exclusion and bounded arrival evidence before new Antigravity buffering. Model qualification, accounting/export/viewer and observer tests remain and pass; timing contract files are unchanged.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 ### DL053 — Guarded historical arrival-rate estimates
 
@@ -2302,6 +2308,11 @@ Usage records are deep-cloned before they fan out to consumers. The clone covers
 `Detail.Measurements`, including each `Measurement.Value`, so a consumer cannot
 mutate another consumer's view or the caller's original record.
 
+Usage records reach the Redis queue through one dedicated bounded sink. Late credential feedback
+(`StateOnly`) goes only to that sink, never to accounting, taps or other observers. Observers
+receive their own copy of the failure retry hint. `Stop` rejects new records at once and drains
+accepted ones in the background, so service shutdown keeps its full budget.
+
 **Implementation evidence:** `internal/runtime/executor/helps/usage_helpers.go`. `internal/cpauk/store/migrations/019_event_outcomes.sql`,
 `internal/cpauk/model/event_outcome.go`, `internal/cpauk/collector/{adapter.go,sanitizer.go}`,
 `sdk/cliproxy/usage/{manager.go,client_context.go}`, `sdk/api/handlers/handlers.go`,
@@ -2314,7 +2325,7 @@ OpenAI-compatible stream executors. `internal/runtime/executor/{gemini_vertex_ex
 
 After delivering a translated Claude SSE error, the conductor retains the corresponding provider failure even when the downstream client closes in response to that frame. AI Studio's HTTP and relay stream fixtures exercise the ordering. Antigravity queues an in-band failure and its buffered usage before the conductor receives the error, including during bootstrap. The test holds downstream acknowledgement until after a usage queue fence.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-24
 
 ### DL059 — Quota window history and hourly collection
 
@@ -2597,6 +2608,10 @@ Embedded routing docs describe the input.
 
 Codex continuity candidates use reserve-aware eligibility, pins, exclusions, zero-weight gates and retry limits. Existing eligible affinity wins before rule narrowing; rules use ready-pool fall-through, or the recoverable quota pool when none is ready, and mixed-provider targets cannot become invalid Codex candidates.
 
+Failover of a binding found through a fallback session key uses the same rule-aware pick as every
+other new or failed-over binding. Plugin session-binding advisors choose within the pool that the
+rules allow.
+
 **Implementation evidence:** `sdk/cliproxy/auth/conductor_continuity.go`. `internal/config/{config_types.go,routing_rules.go}`,
 `sdk/cliproxy/routing/{contract.go,engine.go}`,
 `sdk/cliproxy/auth/{routing_selection.go,routing_trace.go,routing_dry_run.go,conductor_selection.go,selector.go,quota_reserve.go}`,
@@ -2629,7 +2644,7 @@ with only those two tests skipped, including the cooldown/reserve regression cas
 
 Routing credential details: `TestGetRoutingCredentialsIsSecretFreeAndComplete` proves the account, error code and status, and sanitized messages are returned while a Bearer token, a `token=` value, `base_url` userinfo and query secrets, API keys, and access tokens are not, and that API-key credentials carry no account; restoring the raw `base_url` makes it fail.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-24
 
 ### DL062 — Embedded agent documentation and API discovery
 
@@ -2732,13 +2747,13 @@ Kiro registration passes through the executor-wrapper helper on ordinary and for
 
 The fork's plugin examples use `/v8` module names, require `CLIProxyAPI/v8 v8.0.0`, and replace that dependency with the repository root. Each builds against the checkout it ships in rather than downloading a published SDK. The example generator writes the same module path. Upstream supplies matching v8 paths in two examples; the remaining examples still need the fork correction. The `claude-web-search-router` and `codex-service-tier` module graphs combine upstream's moego dependency with local root and moego replacements.
 
-The nested module graphs retain their local v8 replacements and reconcile dependencies and sums with moego `v0.1.0-alpha.5`. All 22 plugin modules and the realtime example build.
+The nested module graphs retain their local v8 replacements and reconcile dependencies and sums with moego `v0.1.0-alpha.6`. All 22 plugin modules and the realtime example build.
 
 **Implementation evidence:** `examples/plugin/claude-web-search-router/go/go.mod`. `examples/plugin/*/go/go.mod` and the reconciled `claude-web-search-router` and `codex-service-tier` `go.sum` files, `examples/realtime-openai-go/go.mod`, `examples/plugin/scripts/generate_examples.py`, and `examples/plugin/README.md`.
 
 **Recorded validation:** On 2026-11-18, `examples/plugin/claude-web-search-router/go/go.mod` and the other nested module graphs retain local v8 replacements and reconciled moego dependencies/sums; generator/docs still agree. All 22 plugin modules plus realtime compile with go test -mod=readonly -run '^$' ./....
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-24
 
 ### DL065 — ClickHouse query, ingest, and storage efficiency
 
@@ -3239,6 +3254,10 @@ reasoning portable across organizations or prevent intentional failover.
 
 The config-applied hook follows executor registration; standalone KV-backed affinity persistence retains restore bounds, provenance, TTL and writer fencing, and remains disabled in Home mode.
 
+Bindings chosen by a plugin session-binding advisor follow the same rules: they are durable when
+the pick returns, keep the ID of the request that created them, and keep the `mixed` alias for
+Antigravity.
+
 **Implementation evidence:** `sdk/cliproxy/auth/session_cache_persistence.go`. `internal/kvstore/persistent_map.go`,
 `sdk/cliproxy/auth/{session_cache.go,session_cache_persistence.go,session_cache_persistence_test.go,routing_merge_qa_test.go}`,
 `sdk/cliproxy/session/lcp_persistence.go`, and `sdk/cliproxy/service_config.go`.
@@ -3255,7 +3274,7 @@ legacy unscoped binding adoption and rekeying, restart/reopen/reload behavior,
 restore bounds, durable invalidation, and writer fencing. Local persistence remains
 enabled only outside Home, after executor registration.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2026-12-24
 
 ### DL076 — Locally refused credential attempts appear in analytics
 
@@ -3422,7 +3441,7 @@ These tests fail when their guard is removed:
 
 A further test checks that the armed check waits while a panel claim holds the credential. A local CPA built from this change, running with copies of real Claude and Codex credentials, armed and disarmed a credential through the panel and persisted the flag to its auth file. Its first live tick read the armed Claude account and logged `waiting` without claiming. The listing reported `quota_reserve_bypassable: false` for a credential held by a reserve with no bypass keys, and for one whose only bypass key ID was not configured locally. Arming through the v0 route returned 400.
 
-**Last updated:** 2026-11-20
+**Last updated:** 2026-12-24
 
 ### DL079 — Antigravity model IDs and thinking effort
 
@@ -3888,6 +3907,31 @@ Project-specific checks every upstream sync runs, in addition to the full test s
 ## Merge History
 
 This is an append-only decision record, newest first, with one entry per upstream sync. It explains past integrations but does not by itself establish a current divergence; use the Divergence Log for that. Sync with upstream only when the user explicitly asks. Do not edit past entries.
+
+### 2026-12-24 - Merge upstream `main` at `8dbe34fb5`
+
+Target: `upstream/main` at `8dbe34fb595ef135f4b025807eb35d9c857e0dba`.
+Parents: fork `1d6b5e2070f4700a524f8bafc8fc0ab6c60fb421` and upstream `8dbe34fb595ef135f4b025807eb35d9c857e0dba`. Merged 199 upstream commits since the previous merge base `8aaf875c8dddf577d47f57b01206bdffa255ddbb`, without rebasing or squashing. The panel pin advances from CPAMC `76fc94e7991c2651d6c8861a086aaf4050d313f1` to `86dce77c8b283407a6de508463b951361317eb33`, its two-parent sync through upstream `98adea3111c90721ad458d7c9b547376e2829b9e`, 6 incoming commits.
+
+User decisions: none were needed; no divergence was retired.
+
+Other decisions: adopt upstream's Codex video input with `/v1/files`, HTTP-to-WebSocket routing, `-check-config`, plugin management routes, session-binding advisors, logical account IDs, default login manager and Meta connection pool, each composed with the fork paths that DL entries own. Follow upstream in optimizing `collaboration` tools without `spawn_agent` (DL024) and in dropping the Spark image exclusion; Muse stays excluded (DL026). Follow upstream's narrower secret check on config saves, which looks only at management settings; scoped keys are still hashed (DL066). Keep models listed during temporary failures (DL017) and the short overload backoff that ignores long provider hints (DL041); three upstream test expectations follow those rules. `POST` and `DELETE` on `/v1/files` count toward per-key request limits (DL001).
+
+Integration repairs: upstream moved result handling into a pure function that Home hosts share; the fork's quota layers, independent cooldowns, overload backoff, reset fences and reserve checks are threaded through it, and recovery watermarks survive layer changes. New and failed-over session bindings keep going through routing rules, recovery-aware picks and plugin delegation (DL061). Releasing a session also clears its absolute binding (DL083). Arming a manual reset still decides whether it waits for the pool, although upstream's field patch now runs first (DL078). Codex continuity keeps the session identity when it drops the request body. Kiro pins late instructions from Chat requests too (DL030), and an unlearned Claude profile uses the caller's entrypoint in both the User-Agent and the billing header (DL025). The fork's field sync no longer overwrites upstream's prefix clean-up, and internal quota probes refresh Unified Antigravity credentials with their own OAuth client. A shared Antigravity helper moved to `internal/translator/common`, because Interactions translators may not import Gemini ones. Chat streams stop reading at `[DONE]` (DL052); this older defect left OpenAI-compatible streams open in builds with Go 1.27.
+
+Validation:
+
+- Three independent audits checked the DL entries and every changed request path against both parents. The twelve confirmed findings are fixed with regressions; the last audit compared 508 HTTP, 231 Codex WebSocket and 162 Codex image or compact scenarios with the pre-merge fork and found exactly one usage record per attempt.
+- The full test suite passes 145 packages, and `go vet ./...`, the server build and all nested example modules pass. Two ClickHouse-backed tests, `TestAnalyticsClickHouseRealServer` and `TestC4bBulkRetentionDropsMonthsAndKeepsReceipts`, failed in the parallel run and pass in repeated isolated runs on both the merge and the pre-merge fork; the second reuses one query ID, which ClickHouse can reject under load.
+- The race detector is clean for credential routing, usage delivery, the usage queue, executor helpers and the Codex stream paths.
+- Paid live checks on the merged binary pass Chat Completions and Claude Messages, buffered and streaming, through Claude OAuth (`claude-haiku-4-5`), Codex OAuth (`gpt-6.1-sol`) and an OpenAI-compatible route served by a second merged instance, plus Codex Responses. The DL026 metadata-only Lite request returns a PNG; the explicit header-Lite control sends no image tool. Plain mode serves no telemetry routes.
+- A ClickHouse-mode server against a disposable ClickHouse applies its 12 migration rows, restarts as a no-op, and records 55 requests as 55 analytics events. No CPAUK or ClickHouse migration arrived.
+- The runtime and web images build, and the disposable web Compose stack serves the panel, the proxy and a live inference. Browser QA of the panel is recorded in the CPAMC Merge History.
+
+Limits:
+
+- The Z.ai provider was not exercised live, because the available key had no balance. Antigravity, Kiro, xAI, Vertex, Home mode and Codex video have fixture or code-reading evidence only. Firefox and WebKit were not checked, and CLIProxyAPIHome was not checked for matching changes.
+- Older fork issues left alone: usage events in the first seconds of a brand-new ClickHouse database can be lost without a counter; the quota history collector races when the service stops during startup; `TestGeminiStream_TerminalDisconnectUsage` and `TestCollectorWorkerPanicRestartsThenOpensCircuit` are flaky.
 
 ### 2026-12-11 - Merge upstream `main` at `8aaf875c8`
 

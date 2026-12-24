@@ -49,7 +49,7 @@ func registerKimiUsageCapture(t *testing.T) *kimiStreamUsageCapture {
 	}
 	usage.RegisterNamedPlugin(t.Name(), capture)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name(), kimiStreamUsageNoop{})
+		releaseUsagePlugin(t.Name())
 	})
 	return capture
 }

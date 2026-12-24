@@ -53,6 +53,8 @@ type Record struct {
 	ParentSessionID string
 	AuthID          string
 	AuthIndex       string
+	// AccountID stores the optional operator-configured logical account identifier for configured API keys.
+	AccountID string
 	// AccessTokenSHA256 identifies the OAuth token version without exposing the token.
 	AccessTokenSHA256 string
 	AuthType          string
@@ -133,16 +135,18 @@ const FailureRequestScopedCode = "request_scoped"
 // configured with a cooldown action (stop-and-cooldown or continue-and-cooldown).
 const FailureForceCooldownCode = "force_cooldown"
 
-// Failure holds HTTP failure metadata for an upstream request attempt.
+// Failure carries one execution outcome from the provider to usage sinks and Home.
 type Failure struct {
 	// Canceled preserves typed error identity before diagnostic serialization.
-	Canceled   bool
-	StatusCode int
-	Body       string
-	// Code carries structured failure classification (e.g. FailureStreamTruncatedCode)
-	// across usage sinks so downstream schedulers do not treat locally
-	// synthesized statuses as received upstream refusals.
-	Code string
+	Canceled   bool   `json:"canceled,omitempty"`
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body"`
+	// Code carries structured failure classification across usage sinks.
+	Code            string `json:"code,omitempty"`
+	CredentialScope bool   `json:"credential_scope,omitempty"`
+	// StateOnly updates credential health after the execution was already counted.
+	StateOnly  bool           `json:"state_only,omitempty"`
+	RetryAfter *time.Duration `json:"retry_after_ns,omitempty"`
 }
 
 // Detail holds the token and structured usage breakdown captured from an upstream response.
@@ -802,4 +806,20 @@ func EndpointClassFromContext(ctx context.Context) string {
 	endpointClass, _ := ctx.Value(endpointClassContextKey{}).(string)
 	endpointClass = strings.TrimSpace(endpointClass)
 	return truncateUTF8(endpointClass, 256)
+}
+
+// closeDoneLocked closes the bounded delivery completion channel once.
+// Callers hold Manager.mu.
+func (m *Manager) closeDoneLocked() {
+	if m == nil {
+		return
+	}
+	if m.closeDone == nil {
+		m.closeDone = make(chan struct{})
+	}
+	select {
+	case <-m.closeDone:
+	default:
+		close(m.closeDone)
+	}
 }

@@ -255,27 +255,10 @@ func setSourceAuthFileDisabled(path string, disabled bool) error {
 }
 
 func applyAuthDisabledState(auth *coreauth.Auth, disabled bool) {
-	if auth == nil {
-		return
+	if auth != nil {
+		sdkAuth.SetCredentialDisabled(auth, disabled)
+		auth.UpdatedAt = time.Now()
 	}
-	wasDisabled := auth.Disabled || auth.Status == coreauth.StatusDisabled
-	auth.Disabled = disabled
-	if disabled {
-		auth.Status = coreauth.StatusDisabled
-		auth.StatusMessage = "disabled via management API"
-	} else if wasDisabled {
-		auth.Status = coreauth.StatusActive
-		auth.StatusMessage = ""
-		auth.Unavailable = false
-		auth.LastError = nil
-	} else if auth.Status == "" {
-		auth.Status = coreauth.StatusActive
-	}
-	auth.UpdatedAt = time.Now()
-	if auth.Metadata == nil {
-		auth.Metadata = make(map[string]any)
-	}
-	auth.Metadata["disabled"] = disabled
 }
 
 // PatchAuthFileFields updates arbitrary metadata fields of an auth file.
@@ -309,21 +292,21 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 		return
 	}
 	delete(req, "name")
-	var errNormalize error
-	req, errNormalize = normalizeAuthFilePatchFields(req)
+	patch, errPatch := sdkAuth.ParseCredentialFieldPatch(req)
+	if errPatch != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errPatch.Error()})
+		return
+	}
+	normalizedReq, errNormalize := normalizeAuthFilePatchFields(req)
 	if errNormalize != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errNormalize.Error()})
 		return
 	}
+	req = normalizedReq
 	requestRetryPatch, errRequestRetry := decodeAuthFileRequestRetryPatch(req)
 	if errRequestRetry != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errRequestRetry.Error()})
 		return
-	}
-	for key := range req {
-		if strings.TrimSpace(key) == "request_retry" {
-			delete(req, key)
-		}
 	}
 
 	if raw, ok := req[manualResetArmedKey]; ok && strings.TrimSpace(string(raw)) == "true" {
@@ -378,6 +361,12 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 	}
 
 	updatedAuth, committed, errModify := h.authManager.Modify(ctx, targetAuth.ID, targetAuth.RegistrationEpoch, func(current *coreauth.Auth) error {
+		wasArmed := manualResetArmed(current)
+		patch.Apply(current)
+		if !wasArmed {
+			// Arming below also decides whether this reset waits for the pool.
+			delete(current.Metadata, manualResetArmedKey)
+		}
 		return applyAuthFileFieldsPatch(current, req, requestRetryPatch, waitForPool)
 	})
 	if errModify != nil {
@@ -815,11 +804,6 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 	if auth == nil || len(touchedRoots) == 0 {
 		return
 	}
-	if _, ok := touchedRoots["prefix"]; ok {
-		if prefix, okString := auth.Metadata["prefix"].(string); okString {
-			auth.Prefix = strings.TrimSpace(prefix)
-		}
-	}
 	if _, ok := touchedRoots["proxy_url"]; ok {
 		if proxyURL, okString := auth.Metadata["proxy_url"].(string); okString {
 			auth.ProxyURL = strings.TrimSpace(proxyURL)
@@ -873,7 +857,7 @@ func syncAuthFileModelAliasesAttribute(auth *coreauth.Auth) {
 	if auth == nil {
 		return
 	}
-	aliases := synthesizer.ExtractOAuthModelAliasesFromMetadata(auth.Metadata)
+	aliases := sdkAuth.ExtractOAuthModelAliasesFromMetadata(auth.Metadata)
 	if len(aliases) == 0 {
 		aliases = coreauth.PluginOAuthModelAliasesFromAttributes(auth.Attributes)
 	}

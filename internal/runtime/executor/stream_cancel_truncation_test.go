@@ -46,7 +46,7 @@ func registerIssue8223UsageCapture(t *testing.T, authID string) *issue8223UsageC
 	}
 	usage.RegisterNamedPlugin(t.Name(), capture)
 	t.Cleanup(func() {
-		usage.RegisterNamedPlugin(t.Name(), issue8223NoopUsagePlugin{})
+		releaseUsagePlugin(t.Name())
 	})
 	return capture
 }

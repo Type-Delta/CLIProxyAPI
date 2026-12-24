@@ -199,12 +199,12 @@ func TestDetectClaudeCodeRequestUserAgentFieldsKeepNativeGuards(t *testing.T) {
 
 func TestApplyClaudeDeviceProfileHeadersKeepsCurrentUserAgentFields(t *testing.T) {
 	profile := defaultClaudeDeviceProfile(nil)
-	profile.UserAgent = "claude-cli/2.1.321 (external, cli, agent-sdk/0.3.220)"
+	profile.UserAgent = "claude-cli/2.1.351 (external, cli, agent-sdk/0.3.220)"
 	for _, testCase := range []struct {
 		name, userAgent, want string
 	}{
-		{name: "current fields", userAgent: "claude-cli/2.1.353 (external, cli, workload/cron, agent-sdk/0.2.133, future-feature/value)", want: "claude-cli/2.1.321 (external, cli, agent-sdk/0.3.220, workload/cron, future-feature/value)"},
-		{name: "next request fields", userAgent: "claude-cli/2.1.353 (external, cli, future-feature/next)", want: "claude-cli/2.1.321 (external, cli, agent-sdk/0.3.220, future-feature/next)"},
+		{name: "current fields", userAgent: "claude-cli/2.1.353 (external, cli, workload/cron, agent-sdk/0.2.133, future-feature/value)", want: "claude-cli/2.1.351 (external, cli, agent-sdk/0.3.220, workload/cron, future-feature/value)"},
+		{name: "next request fields", userAgent: "claude-cli/2.1.353 (external, cli, future-feature/next)", want: "claude-cli/2.1.351 (external, cli, agent-sdk/0.3.220, future-feature/next)"},
 		{name: "ordinary request", userAgent: "claude-cli/2.1.353 (external, cli)", want: profile.UserAgent},
 		{name: "malformed request", userAgent: "claude-cli/2.1.353 (external, cli, foo)", want: profile.UserAgent},
 		{name: "no request", want: profile.UserAgent},
@@ -231,24 +231,24 @@ func TestApplyClaudeDeviceProfileHeadersKeepsCurrentUserAgentFields(t *testing.T
 
 func TestApplyClaudeDeviceProfileHeadersPreservesCurrentEntrypoint(t *testing.T) {
 	profile := defaultClaudeDeviceProfile(nil)
-	profile.UserAgent = "claude-cli/2.1.321 (external, cli)"
+	profile.UserAgent = "claude-cli/2.1.351 (external, cli)"
 	for _, testCase := range []struct {
 		name, userAgent, want string
 	}{
 		{
 			name:      "sdk-cli entrypoint preserved on baseline fallback",
 			userAgent: "claude-cli/2.1.331 (external, sdk-cli)",
-			want:      "claude-cli/2.1.321 (external, sdk-cli)",
+			want:      "claude-cli/2.1.351 (external, sdk-cli)",
 		},
 		{
 			name:      "sdk-cli entrypoint and request fields preserved",
 			userAgent: "claude-cli/2.1.331 (external, sdk-cli, workload/cron)",
-			want:      "claude-cli/2.1.321 (external, sdk-cli, workload/cron)",
+			want:      "claude-cli/2.1.351 (external, sdk-cli, workload/cron)",
 		},
 		{
 			name:      "claude-vscode entrypoint preserved without adopting unmeasured agent-sdk",
 			userAgent: "claude-cli/2.1.331 (external, claude-vscode, agent-sdk/0.3.299)",
-			want:      "claude-cli/2.1.321 (external, claude-vscode)",
+			want:      "claude-cli/2.1.351 (external, claude-vscode)",
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

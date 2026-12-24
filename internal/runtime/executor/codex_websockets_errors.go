@@ -116,7 +116,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		_ = doc.Set("status", status)
 		out = doc.Bytes()
 	}
-	if isAccountQuota {
+	if isUsageLimit || isAccountQuota || isCodexModelCooldownError(out) {
 		errCode = http.StatusTooManyRequests
 	}
 	statusError := statusErr{

@@ -4,10 +4,94 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
+
+type codexClientModelsPayload struct {
+	Models []map[string]any `json:"models"`
+}
+
+func TestCodexEffortUpdatesFollowClientCatalog(t *testing.T) {
+	const id = "test-effort"
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(func() {
+		if _, err := codexCatalogUpdater.publish(original); err != nil {
+			t.Error(err)
+		}
+		if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// Legacy plan flags must not override the client template in either direction.
+	general := ojson.NewDoc(slices.Clone(embeddedModelsJSON))
+	for plan, models := range map[string]string{
+		"codex-free": `[{"id":"test-effort","support_configuration_update":true}]`,
+		"codex-team": `[{"id":"test-effort","support_configuration_update":false}]`,
+		"codex-plus": `[{"id":"test-effort"}]`,
+		"codex-pro":  `[{"id":"test-effort"}]`,
+	} {
+		if err := general.SetRaw(plan, models); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := general.Bytes()
+	if _, err := publishCatalogBytes(raw); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		name, slug string
+		flag       *bool
+		want       bool
+	}{
+		{"enabled", id, new(true), true},
+		{"metadata only", id, new(true), true},
+		{"disabled", id, new(false), false},
+		{"reenabled", id, new(true), true},
+		{"missing flag", id, nil, false},
+		{"different slug", id + "-other", new(true), false},
+		{"different case", "TEST-EFFORT", new(true), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := getModels()
+			previous := before.CodexPro[0].SupportConfigurationUpdate
+			// Vary priority to advance the template revision even when support is unchanged.
+			client := ojson.NewDoc(testCodexClientCatalog(t, testCodexClientModel(tc.slug, i)))
+			if tc.flag != nil {
+				if err := client.Set("models.0.supports_reasoning_effort_updates", *tc.flag); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revision := GetCodexClientModelsRevision()
+			providers, err := codexCatalogUpdater.publish(client.Bytes())
+			if err != nil || slices.Contains(providers, "codex") != (previous != tc.want) {
+				t.Fatalf("client refresh = (%v, %v), want codex change %t", providers, err, previous != tc.want)
+			}
+			if GetCodexClientModelsRevision() != revision+1 || before.CodexPro[0].SupportConfigurationUpdate != previous {
+				t.Fatal("client refresh lost a revision or changed the previous snapshot")
+			}
+			if info := LookupStaticModelInfoByChannel(id, "codex"); info == nil || info.SupportConfigurationUpdate != tc.want {
+				t.Fatalf("static model after refresh = %+v, want support %t", info, tc.want)
+			}
+			if providers, err = publishCatalogBytes(raw); err != nil || slices.Contains(providers, "codex") {
+				t.Fatalf("reloading the same plan definitions changed support: %v, %v", providers, err)
+			}
+			for plan, models := range map[string][]*ModelInfo{
+				"free": GetCodexFreeModels(), "team": GetCodexTeamModels(),
+				"plus": GetCodexPlusModels(), "pro": GetCodexProModels(),
+			} {
+				if info := findStaticModel(models, id); info == nil || info.SupportConfigurationUpdate != tc.want {
+					t.Fatalf("%s model = %+v, want support %t", plan, info, tc.want)
+				}
+			}
+		})
+	}
+}
 
 func TestFetchCodexClientPromptResolvesIncludeStrFromPinnedRelease(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -307,4 +391,45 @@ func testCodexClientCatalog(t *testing.T, models ...map[string]any) []byte {
 		t.Fatalf("marshal test Codex client catalog: %v", err)
 	}
 	return data
+}
+
+func TestCodexClientPersistentTemplateRefresh(t *testing.T) {
+	original, _ := GetCodexClientModelsSnapshot()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	template, ok := CodexClientPersistentTemplate("GPT-6.3-ASTRA")
+	if !ok || template.Instructions == "" || template.BudgetInstructions == "" || template.DeadlineTemplate == "" {
+		t.Fatal("missing embedded persistent prompts")
+	}
+	model := testCodexClientModel("new-model", 1)
+	budget := map[string]any{"instructions": "budget", "deadline_template": "Due {{ deadline }}"}
+	model["model_messages"] = map[string]any{"persistent_instructions": "work", "persistent_turn_budget": budget}
+	load := func() {
+		t.Helper()
+		if _, err := loadCodexClientModelsFromBytes(testCodexClientCatalog(t, model), "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load()
+	if _, ok = CodexClientPersistentTemplate("gpt-6.3-astra"); ok {
+		t.Fatal("stale template survived catalog refresh")
+	}
+	template, ok = CodexClientPersistentTemplate("new-model")
+	if !ok || template.Instructions != "work" || template.BudgetInstructions != "budget" || template.DeadlineTemplate != "Due {{ deadline }}" {
+		t.Fatalf("unexpected template: %+v", template)
+	}
+	for key, value := range map[string]any{
+		"instructions": " ", "deadline_template": "missing placeholder",
+	} {
+		old := budget[key]
+		budget[key] = value
+		load()
+		if _, ok = CodexClientPersistentTemplate("new-model"); ok {
+			t.Errorf("invalid %s accepted", key)
+		}
+		budget[key] = old
+	}
 }

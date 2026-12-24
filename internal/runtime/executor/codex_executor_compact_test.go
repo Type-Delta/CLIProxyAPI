@@ -1282,7 +1282,7 @@ func TestCodexExecutor_IsCompatCompactionValidationAndUsage_Issue7406(t *testing
 			capture := &codexResponseModelUsageCapture{alias: alias, records: make(chan coreusage.Record, 4)}
 			coreusage.RegisterNamedPlugin(t.Name(), capture)
 			t.Cleanup(func() {
-				coreusage.RegisterNamedPlugin(t.Name(), codexResponseModelNoopUsagePlugin{})
+				releaseUsagePlugin(t.Name())
 			})
 			callCtx := coreusage.WithRequestedModelAlias(context.Background(), alias)
 			if tc.cancelCtx {
