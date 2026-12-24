@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/routing"
 )
@@ -28,6 +29,16 @@ type RoutingDryRunCredential struct {
 	Label string `json:"label"`
 }
 
+// RoutingDryRunSourceFormat returns the protocol a dry run simulates. Callers pass the requested
+// format before selecting. When it is omitted, image-only models use the Images API, the only
+// endpoint that serves them; other models keep the text route.
+func RoutingDryRunSourceFormat(sourceFormat, model string) string {
+	if strings.TrimSpace(sourceFormat) == "" && isOpenAIImageOnlyModel(thinking.ParseSuffix(model).ModelName) {
+		return "openai-image"
+	}
+	return sourceFormat
+}
+
 // ProjectRoutingDryRunResult formats a local projection as an OpenAI-compatible
 // inference response. Candidate labels should be resolved before calling it.
 func (h *BaseAPIHandler) ProjectRoutingDryRunResult(req routing.DryRunRequest, projection *coreauth.DryRunProjection) RoutingDryRunResult {
@@ -36,7 +47,9 @@ func (h *BaseAPIHandler) ProjectRoutingDryRunResult(req routing.DryRunRequest, p
 		return RoutingDryRunResult{}
 	}
 	allowImageModel := strings.EqualFold(strings.TrimSpace(req.SourceFormat), "openai-image")
-	_, _, requestError := h.getRequestDetailsWithOptions(strings.TrimSpace(req.Model), allowImageModel, false)
+	// No source format identifies the speech endpoints, so only an explicit one rejects speech models.
+	allowSpeechModel := strings.TrimSpace(req.SourceFormat) == ""
+	_, _, requestError := h.getRequestDetailsWithOptions(strings.TrimSpace(req.Model), allowImageModel, allowSpeechModel)
 	msg := requestError
 	class := ""
 	if msg == nil && projection.Error != nil {

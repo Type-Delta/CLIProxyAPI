@@ -261,7 +261,7 @@ func (h *Handler) PostRoutingDryRun(c *gin.Context) {
 		headers.Add(name, value)
 	}
 	req := routing.DryRunRequest{
-		SourceFormat:        input.SourceFormat,
+		SourceFormat:        handlers.RoutingDryRunSourceFormat(input.SourceFormat, input.Model),
 		DownstreamWebsocket: input.DownstreamWebsocket,
 		Model:               input.Model,
 		KeyID:               keyID,

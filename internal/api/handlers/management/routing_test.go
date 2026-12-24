@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -337,6 +338,54 @@ func TestPostRoutingDryRunWarnsForUnknownDraftAndLiveTargets(t *testing.T) {
 			}
 			if len(result.Warnings) != 2 || result.Warnings[1] != `routing.rules[1].route-to[0]: unknown credential "zai-x"` {
 				t.Fatalf("warnings=%v", result.Warnings)
+			}
+		})
+	}
+}
+
+func TestPostRoutingDryRunSimulatesMediaOnlyEndpointByDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const provider, authID = "codex", "routing-media-only-auth"
+	const image, prefixed, speech, text = "gpt-image-2.6", "team/gpt-image-2.6", "grok-tts", "routing-media-text"
+	registry.GetGlobalRegistry().RegisterClient(authID, provider, []*registry.ModelInfo{{ID: image}, {ID: prefixed}, {ID: speech}, {ID: text}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+	for _, tc := range []struct {
+		name, model, format string
+		disableImages, want bool
+	}{
+		{name: "image", model: image, want: true},
+		{name: "prefixed image", model: prefixed, want: true},
+		{name: "image on an explicit text route", model: image, format: "openai"},
+		{name: "image generation disabled on the credential", model: image, disableImages: true},
+		{name: "speech", model: speech, want: true},
+		{name: "speech on an explicit text route", model: speech, format: "openai"},
+		{name: "text is not treated as an image request", model: text, disableImages: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := coreauth.NewManager(nil, &coreauth.FillFirstSelector{}, nil)
+			manager.RegisterExecutor(&refreshRecordExecutor{provider: provider})
+			if _, err := manager.Register(coreauth.WithSkipPersist(t.Context()), &coreauth.Auth{
+				ID: authID, Provider: provider, Status: coreauth.StatusActive,
+				Attributes: map[string]string{coreauth.AttributeCodexDisableImageGeneration: strconv.FormatBool(tc.disableImages)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			body := `{"model":"` + tc.model + `","source_format":"` + tc.format + `"}`
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/dry-run", strings.NewReader(body))
+			(&Handler{authManager: manager, cfg: &config.Config{}}).PostRoutingDryRun(ctx)
+			var result struct {
+				Result struct {
+					Success *bool `json:"success"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Result.Success == nil || *result.Result.Success != tc.want {
+				t.Fatalf("body=%s, want success=%v", response.Body.String(), tc.want)
 			}
 		})
 	}

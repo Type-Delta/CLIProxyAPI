@@ -2592,7 +2592,10 @@ image-generation eligibility rules, including credential and global
 `disable-image-generation` policy, instead of inferring the track from the model
 or User-Agent. `openai-decisions` applies the live protocol eligibility check and
 can select only credentials whose published route supports decisions. Omitted
-input preserves text-route behavior, and an invalid format returns HTTP 400 with
+input preserves text-route behavior, except that models served only by the image or
+speech endpoints are simulated on that endpoint, because a text request for them
+always fails. An explicit text format still reports that failure
+(`TestPostRoutingDryRunSimulatesMediaOnlyEndpointByDefault`). An invalid format returns HTTP 400 with
 `path: "source_format"`. Dry-run affinity applies the same per-model rebind policy
 as live selection: Antigravity bindings can follow the session across model names
 but only to eligible providers, and held or refused bindings use the live rules.

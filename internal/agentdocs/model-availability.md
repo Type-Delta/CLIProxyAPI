@@ -117,7 +117,10 @@ and client detection. Session IDs must retain their source prefix and any
 request.
 
 For native Images API requests, add `"source_format":"openai-image"` to select
-the image credential track. Omit it for ordinary text-route checks. Optional
+the image credential track. Omit it for ordinary text-route checks. When it is
+omitted, a model that only works on the image or speech endpoints is checked as a
+request to that endpoint. An explicit text format reports the error a text
+request would get. Optional
 `rules` replaces saved routing rules for this simulation only; omit it when
 checking current production rules.
 
