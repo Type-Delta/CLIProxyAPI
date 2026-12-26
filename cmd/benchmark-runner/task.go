@@ -36,8 +36,6 @@ type task struct {
 	cliVersion string
 	key        string
 	cpaURL     string
-	// noWebSearch turns off Codex's hosted search for a model that lacks it.
-	noWebSearch bool
 }
 
 // execute runs one task in its own container and reads the graded result.
@@ -58,13 +56,17 @@ func (t *tools) execute(ctx context.Context, item task) report {
 		t.pruneRuns()
 	}()
 	if item.assignment.Harness == benchmark.HarnessCodex {
-		item.noWebSearch, err = codexLacksWebSearch(ctx, item)
+		err = checkCodexCatalog(ctx, item)
+	}
+	var sealed sealedCase
+	if err == nil {
+		sealed, err = t.seal(ctx, item.assignment.Case)
 	}
 	// A task that ignores its own time limit is killed a little later.
 	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+5*time.Minute)
 	defer cancel()
 	if err == nil {
-		err = t.run(limited, item, id, directory, secrets)
+		err = t.run(limited, item, sealed, id, directory, secrets)
 	}
 	if errors.Is(limited.Err(), context.DeadlineExceeded) {
 		result.Reason = benchmark.ReasonTimeout
@@ -78,7 +80,7 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	return result
 }
 
-func (t *tools) run(ctx context.Context, item task, id, directory, secrets string) error {
+func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, directory, secrets string) error {
 	assignment := item.assignment
 	if assignment.Case != filepath.Base(assignment.Case) || strings.HasPrefix(assignment.Case, ".") {
 		return fmt.Errorf("invalid task name %q", assignment.Case)
@@ -89,6 +91,9 @@ func (t *tools) run(ctx context.Context, item task, id, directory, secrets strin
 	suite := filepath.Join(directory, "suite")
 	if err := os.CopyFS(filepath.Join(suite, "cases", assignment.Case), os.DirFS(filepath.Join(t.suite, "cases", assignment.Case))); err != nil {
 		return fmt.Errorf("copy task: %w", err)
+	}
+	if err := sealed.useHiddenTests(filepath.Join(suite, "cases", assignment.Case, "tests")); err != nil {
+		return fmt.Errorf("prepare the hidden tests: %w", err)
 	}
 	preamble, err := os.ReadFile(filepath.Join(t.suite, "preamble-prompt.md"))
 	if err != nil {
@@ -136,7 +141,8 @@ func (t *tools) run(ctx context.Context, item task, id, directory, secrets strin
 	command.Stdout, command.Stderr = logFile, logFile
 	command.Dir = directory
 	command.Env = []string{"HOME=" + filepath.Join(t.workDir, "home"), "PATH=" + os.Getenv("PATH"),
-		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile}
+		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile,
+		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image}
 	for _, name := range []string{"DOCKER_HOST", "DOCKER_DEFAULT_PLATFORM"} {
 		if value := os.Getenv(name); value != "" {
 			command.Env = append(command.Env, name+"="+value)
@@ -148,45 +154,45 @@ func (t *tools) run(ctx context.Context, item task, id, directory, secrets strin
 	return command.Run()
 }
 
-// codexLacksWebSearch reads the model's row in the catalog Codex loads from CPA. A
-// missing row is an error: Codex would fall back to generic instructions and limits
+// checkCodexCatalog makes sure the catalog Codex loads from CPA lists the model.
+// Without its row, Codex would fall back to generic instructions and limits
 // without saying so, and the score would not reflect the model.
-func codexLacksWebSearch(ctx context.Context, item task) (bool, error) {
+func checkCodexCatalog(ctx context.Context, item task) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	address := item.cpaURL + "/v1/models?client_version=" + url.QueryEscape(item.cliVersion)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return false, err
+		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+item.key)
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
-		return false, fmt.Errorf("read CPA's Codex catalog: %w", err)
+		return fmt.Errorf("read CPA's Codex catalog: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("read CPA's Codex catalog: HTTP %d", response.StatusCode)
+		return fmt.Errorf("read CPA's Codex catalog: HTTP %d", response.StatusCode)
 	}
 	var catalog struct {
 		Models []struct {
-			Slug               string `json:"slug"`
-			SupportsSearchTool *bool  `json:"supports_search_tool"`
+			Slug string `json:"slug"`
 		} `json:"models"`
 	}
 	if err = json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(&catalog); err != nil {
-		return false, fmt.Errorf("decode CPA's Codex catalog: %w", err)
+		return fmt.Errorf("decode CPA's Codex catalog: %w", err)
 	}
 	for _, model := range catalog.Models {
 		if model.Slug == item.assignment.Model {
-			return model.SupportsSearchTool != nil && !*model.SupportsSearchTool, nil
+			return nil
 		}
 	}
-	return false, fmt.Errorf("CPA's Codex catalog does not list %q", item.assignment.Model)
+	return fmt.Errorf("CPA's Codex catalog does not list %q", item.assignment.Model)
 }
 
-// agentConfig points each official CLI at CPA. Names and versions are quoted, so
-// values from CPA cannot add settings.
+// agentConfig points each official CLI at CPA and turns off its web tools, which could
+// find a task's published fix. Antigravity can only be stopped from opening pages, not
+// from searching. Names and versions are quoted, so values from CPA cannot add settings.
 func agentConfig(item task, definition string) (string, error) {
 	assignment := item.assignment
 	model, effort := assignment.Model, assignment.Effort
@@ -194,17 +200,13 @@ func agentConfig(item task, definition string) (string, error) {
 	version := tomlString(item.cliVersion)
 	switch assignment.Harness {
 	case benchmark.HarnessCodex:
-		search := ""
-		if item.noWebSearch {
-			search = `web_search = "disabled"`
-		}
 		config := strings.Join([]string{
 			"model = " + tomlString(model),
 			"model_reasoning_effort = " + tomlString(effort),
 			`approval_policy = "never"`,
 			`sandbox_mode = "workspace-write"`,
 			`model_provider = "cpa"`,
-			search,
+			`web_search = "disabled"`,
 			"",
 			"[model_providers.cpa]",
 			`name = "CLIProxyAPI"`,
@@ -218,7 +220,8 @@ func agentConfig(item task, definition string) (string, error) {
 		return header + "codex_version = " + version + "\nstartup_args = []\nrun_args = []\nconfig_toml = " + tomlString(config) + "\n", nil
 	case benchmark.HarnessClaude:
 		settings, err := json.Marshal(map[string]any{"model": model, "effortLevel": effort, "permissionMode": "acceptEdits",
-			"env": map[string]string{"ANTHROPIC_BASE_URL": item.cpaURL}})
+			"permissions": map[string]any{"deny": []string{"WebSearch", "WebFetch"}},
+			"env":         map[string]string{"ANTHROPIC_BASE_URL": item.cpaURL}})
 		if err != nil {
 			return "", err
 		}
@@ -230,7 +233,7 @@ func agentConfig(item task, definition string) (string, error) {
 			model = strings.TrimSuffix(model, "-"+level)
 		}
 		model += "-" + effort
-		return header + "agy_version = " + version + "\nstartup_args = []\nrun_args = []\nmodel = " + tomlString(model) + "\nsettings_json = \"{}\"\n", nil
+		return header + "agy_version = " + version + "\nstartup_args = []\nrun_args = []\nmodel = " + tomlString(model) + "\nsettings_json = " + tomlString(`{"permissions":{"deny":["read_url(*)"]}}`) + "\n", nil
 	default:
 		return "", fmt.Errorf("unsupported harness %q", assignment.Harness)
 	}

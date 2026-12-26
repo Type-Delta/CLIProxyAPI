@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -51,10 +52,11 @@ type tools struct {
 	suite   string
 	cases   []string
 	titles  map[string]string
+	sealing sync.Mutex
 }
 
 func (t *tools) suiteRevision() string {
-	return fmt.Sprintf("%s@%.12s+evals@%.12s+margin@%s", suiteName, suitesCommit, evalsCommit, marginVersion)
+	return fmt.Sprintf("%s@%.12s+evals@%.12s+margin@%s+sealed@%s", suiteName, suitesCommit, evalsCommit, marginVersion, sealVersion)
 }
 
 // secretsDir holds the benchmark key for running tasks only.
@@ -129,9 +131,14 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 }
 
 // dockerWrapper labels task containers so leftovers can be removed, limits their
-// memory, and replaces the placeholder key with the real one from a private file.
-// The key therefore never appears in a process list.
+// memory, runs the sealed image instead of the published one, and replaces the
+// placeholder key with the real one from a private file. The key therefore never
+// appears in a process list.
 func dockerWrapper(workDir, memory string) string {
+	blocked := ""
+	for _, host := range answerHosts {
+		blocked += " --add-host " + host + ":0.0.0.0"
+	}
 	return `#!/bin/sh
 set -eu
 [ "${1:-}" = run ] || exec docker "$@"
@@ -139,17 +146,20 @@ shift
 CPA_TASK_KEY=$(cat "$CPA_TASK_KEY_FILE")
 export ` + strings.Join(keyVariables, `="$CPA_TASK_KEY" `) + `="$CPA_TASK_KEY"
 unset CPA_TASK_KEY
+sealed=
 count=$#
 while [ "$count" -gt 0 ]; do
   argument=$1
   shift
   case "$argument" in
     ` + strings.Join(keyVariables, "="+keyPlaceholder+"|") + "=" + keyPlaceholder + `) argument=${argument%%=*} ;;
+    "$CPA_TASK_SOURCE_IMAGE") argument=$CPA_TASK_IMAGE sealed=1 ;;
   esac
   set -- "$@" "$argument"
   count=$((count - 1))
 done
-exec docker run --label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID" --memory ` + shellQuote(memory) + ` "$@"
+[ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
+exec docker run --label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID" --memory ` + shellQuote(memory) + blocked + ` "$@"
 `
 }
 
@@ -287,6 +297,7 @@ func checkout(ctx context.Context, repository, commit, target, directory string)
 
 var suiteCasePattern = regexp.MustCompile(`(?m)^\s*"([A-Za-z0-9._-]+)",?\s*$`)
 
+// readSuiteCases lists the suite's tasks in order, without the unfair ones.
 func readSuiteCases(path string) ([]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -294,7 +305,9 @@ func readSuiteCases(path string) ([]string, error) {
 	}
 	var cases []string
 	for _, match := range suiteCasePattern.FindAllStringSubmatch(string(data), -1) {
-		cases = append(cases, match[1])
+		if _, unfair := unfairCases[match[1]]; !unfair {
+			cases = append(cases, match[1])
+		}
 	}
 	if len(cases) == 0 {
 		return nil, fmt.Errorf("the suite lists no tasks")

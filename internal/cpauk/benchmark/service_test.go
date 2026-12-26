@@ -589,3 +589,23 @@ func TestModelWithoutCredentialIsSkippedAtEveryEffort(t *testing.T) {
 		t.Errorf("logs = %+v", logs)
 	}
 }
+
+func TestSuiteChangeEndsTheRun(t *testing.T) {
+	service, _, _ := newTestService(t, goodUsage)
+	poll(t, service, "", nil, 0)
+	if err := service.Start(nil); err != nil {
+		t.Fatal(err)
+	}
+	first := poll(t, service, "", nil, 1)
+	response, err := service.Poll(context.Background(), PollRequest{Host: "box", SuiteRevision: "rev+new", Cases: []string{"b", "c"},
+		SetID: first.SetID, Running: leases(first), FreeSlots: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Assignments) != 0 || len(response.Cancel) != 1 || service.KeyValid(first.Key) {
+		t.Errorf("the old run went on: %+v", response)
+	}
+	if set := service.Results().Sets[0]; set.State != SetCancelled || set.Reason != "suite_changed" {
+		t.Errorf("set = %+v", set)
+	}
+}

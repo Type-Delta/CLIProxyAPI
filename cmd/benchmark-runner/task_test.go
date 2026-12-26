@@ -31,17 +31,26 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 	}
 	write("docker", "#!/bin/sh\nprintf '%s\\n' \"$@\"\necho \"env=$OPENAI_API_KEY\"\n", 0o700)
 	wrapper := write("wrapper", dockerWrapper("/work dir", "6g"), 0o700)
-	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "image", "-lc", "sleep; done")
-	command.Env = []string{"PATH=" + directory + ":" + os.Getenv("PATH"), "CPA_TASK_ID=t1", "CPA_TASK_KEY_FILE=" + write("key", "sk-secret", 0o600)}
+	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "published", "-lc", "sleep; done")
+	command.Env = []string{"PATH=" + directory + ":" + os.Getenv("PATH"), "CPA_TASK_ID=t1", "CPA_TASK_KEY_FILE=" + write("key", "sk-secret", 0o600),
+		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed"}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
-		"-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "image", "-lc", "sleep; done", "env=sk-secret"}
+	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g"}
+	for _, host := range answerHosts {
+		want = append(want, "--add-host", host+":0.0.0.0")
+	}
+	want = append(want, "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret")
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
+	}
+	other := exec.Command(wrapper, "run", "other-image")
+	other.Env = command.Env
+	if output, err = other.CombinedOutput(); err == nil {
+		t.Fatalf("a task started from an image that was not sealed: %s", output)
 	}
 }
 
@@ -122,9 +131,9 @@ func TestReadCaseTitles(t *testing.T) {
 	}
 }
 
-func TestReadSuiteCasesKeepsOrder(t *testing.T) {
+func TestReadSuiteCasesKeepsOrderAndSkipsUnfairTasks(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "suite.toml")
-	_ = os.WriteFile(path, []byte("name = \"suite\"\ncases = [\n  \"b__1\",\n  \"a.2-x\",\n]\n"), 0o600)
+	_ = os.WriteFile(path, []byte("name = \"suite\"\ncases = [\n  \"b__1\",\n  \"instance_future-architect__vuls-5af1a227339e46c7abf3f2815e4c636a0c01098e\",\n  \"a.2-x\",\n]\n"), 0o600)
 	cases, err := readSuiteCases(path)
 	if err != nil || !slices.Equal(cases, []string{"b__1", "a.2-x"}) {
 		t.Fatalf("cases = %v, err = %v", cases, err)
@@ -137,23 +146,15 @@ func TestCodexFollowsCPACatalog(t *testing.T) {
 			http.Error(w, "unexpected request", http.StatusBadRequest)
 			return
 		}
-		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.2-sol","supports_search_tool":true},{"slug":"glm-5.4","supports_search_tool":false},{"slug":"unknown"}]}`)
+		_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6.2-sol"}]}`)
 	}))
 	defer server.Close()
-	for model, disabled := range map[string]bool{"gpt-6.2-sol": false, "glm-5.4": true, "unknown": false} {
-		item := task{cliVersion: "0.180.0", key: "sk-secret", cpaURL: server.URL,
-			assignment: benchmark.Assignment{Harness: benchmark.HarnessForModel(model), Model: model, Effort: "high"}}
-		var err error
-		if item.noWebSearch, err = codexLacksWebSearch(context.Background(), item); err != nil {
-			t.Fatal(err)
-		}
-		config, err := agentConfig(item, "d")
-		if err != nil || strings.Contains(config, `web_search = \"disabled\"`) != disabled {
-			t.Errorf("%s: %v\n%s", model, err, config)
-		}
+	item := task{cliVersion: "0.180.0", key: "sk-secret", cpaURL: server.URL, assignment: benchmark.Assignment{Model: "gpt-6.2-sol"}}
+	if err := checkCodexCatalog(context.Background(), item); err != nil {
+		t.Error(err)
 	}
-	if _, err := codexLacksWebSearch(context.Background(), task{cliVersion: "0.180.0", key: "sk-secret", cpaURL: server.URL,
-		assignment: benchmark.Assignment{Model: "gone"}}); err == nil {
+	item.assignment.Model = "gone"
+	if err := checkCodexCatalog(context.Background(), item); err == nil {
 		t.Error("a model without catalog metadata was accepted")
 	}
 }
@@ -164,20 +165,31 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 	}
 	work := t.TempDir()
 	runTools := &tools{workDir: work, margin: filepath.Join(work, "margin"), docker: "true", evals: work, suite: filepath.Join(work, "suite")}
-	for _, directory := range []string{runTools.secretsDir(), filepath.Join(runTools.suite, "cases", "one")} {
+	tests := filepath.Join(runTools.suite, "cases", "one", "tests")
+	base, fix := strings.Repeat("b", 40), strings.Repeat("f", 40)
+	for _, directory := range []string{runTools.secretsDir(), tests, filepath.Join(work, "tests")} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for path, content := range map[string]string{runTools.margin: "#!/bin/sh\nexec sleep 60\n", filepath.Join(runTools.suite, "preamble-prompt.md"): ""} {
+	for path, content := range map[string]string{runTools.margin: "#!/bin/sh\nexec sleep 60\n", filepath.Join(runTools.suite, "preamble-prompt.md"): "",
+		filepath.Join(work, "docker"):                                                  "#!/bin/sh\n",
+		filepath.Join(filepath.Dir(tests), "case.toml"):                                "image = \"tasks@sha256:" + strings.Repeat("a", 64) + "\"\n",
+		filepath.Join(tests, "config.json"):                                            `{"base_commit":"` + base + `","before_repo_set_cmd":"git reset --hard ` + base + `\ngit clean -fd \ngit checkout ` + base + ` \ngit checkout ` + fix + ` -- a_test.go"}`,
+		filepath.Join(work, "tests", fix+"-"+suitesCommit[:12]+"-"+sealVersion+".tar"): "tests"} {
 		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("PATH", work+":"+os.Getenv("PATH"))
 	// The kill comes five minutes after the task's own limit.
 	assignment := benchmark.Assignment{Lease: "s:0:1", Case: "one", Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -299}
 	if result := runTools.execute(context.Background(), task{assignment: assignment, key: "k"}); result.Outcome != benchmark.OutcomeInvalid || result.Reason != benchmark.ReasonTimeout {
 		t.Fatalf("result = %+v", result)
+	}
+	prepared, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "tests", "config.json"))
+	if err != nil || strings.Contains(string(prepared), "git checkout") || !strings.Contains(string(prepared), "tar -xf /tests/"+hiddenTestsFile) {
+		t.Errorf("the grader does not use the saved tests: %v %s", err, prepared)
 	}
 	if left, err := os.ReadDir(runTools.secretsDir()); err != nil || len(left) != 0 {
 		t.Fatalf("key files left: %v %v", left, err)
@@ -192,5 +204,55 @@ func TestSetKeepsItsCLIVersionsAcrossRestarts(t *testing.T) {
 	}
 	if got := runTools.loadVersions("b"); len(got) != 0 {
 		t.Errorf("a new set reuses %v", got)
+	}
+}
+
+func TestSealScriptRemovesTheFix(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the runner needs a POSIX shell")
+	}
+	repository := filepath.Join(t.TempDir(), "app")
+	shell := func(script string, env ...string) string {
+		t.Helper()
+		command := exec.Command("sh", "-c", strings.ReplaceAll(script, "/app", repository))
+		command.Env = append(append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull), env...)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %s", err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	commits := strings.Fields(shell(`set -e
+git init -q /app; cd /app; git config user.email a@b.c; git config user.name a
+echo 1 > code; git add code; git commit -qm base; git tag v1; git rev-parse HEAD
+echo 2 > code; git commit -qam fix; git tag v2; git rev-parse HEAD
+git update-ref refs/remotes/origin/main HEAD; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git remote add origin https://example.com/x; git checkout -q HEAD~1`))
+	shell(sealScript, "BASE="+commits[0], "FIX="+commits[1])
+	if got := shell("cd /app; git tag; git log --all --format=%s; git status --short"); got != "v1\nbase" {
+		t.Errorf("repository still shows %q", got)
+	}
+	if err := exec.Command("git", "-C", repository, "cat-file", "-e", commits[1]).Run(); err == nil {
+		t.Error("the fix can still be read")
+	}
+}
+
+func TestReadHiddenTestsRejectsUnknownSetup(t *testing.T) {
+	base, fix := strings.Repeat("b", 40), strings.Repeat("f", 40)
+	usual := "git reset --hard " + base + `\ngit clean -fd \ngit checkout ` + base + ` \ngit checkout ` + fix + " -- "
+	for setup, valid := range map[string]bool{
+		usual + "a_test.go b/c.json":                       true,
+		usual + "a_test.go\\nmake":                         false,
+		usual + "'tests/*.go'":                             false,
+		"git checkout " + fix + " -- a_test.go":            false,
+		strings.ReplaceAll(usual, base, fix) + "a_test.go": false,
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(`{"base_commit":"`+base+`","before_repo_set_cmd":"`+setup+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, gotFix, files, err := readHiddenTests(path); (err == nil) != valid || valid && (gotFix != fix || files != "a_test.go b/c.json") {
+			t.Errorf("%q: fix %q, files %q, error %v", setup, gotFix, files, err)
+		}
 	}
 }

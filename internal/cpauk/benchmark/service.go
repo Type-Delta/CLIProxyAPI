@@ -661,6 +661,11 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 	runner.LastSeenAt = s.options.Now().UTC()
 
 	set := s.activeLocked()
+	if set != nil && set.SuiteRevision != runner.SuiteRevision {
+		// Scores from two suites cannot be combined.
+		s.endSetLocked(set, SetCancelled, "suite_changed")
+		set, dirty = nil, true
+	}
 	leases := make(map[string]struct{})
 	runningTarget, running := "", 0
 	if set != nil {
