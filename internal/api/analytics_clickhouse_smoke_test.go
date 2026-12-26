@@ -136,7 +136,9 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if method == "GET" && resp.StatusCode == http.StatusServiceUnavailable && bytes.Contains(response, []byte("analytics_maintenance")) && time.Now().Before(deadline) {
+			// A read that overlaps maintenance or a cache-epoch change fails with a retryable 503.
+			retryable := bytes.Contains(response, []byte("analytics_maintenance")) || bytes.Contains(response, []byte("analytics_unavailable"))
+			if method == "GET" && resp.StatusCode == http.StatusServiceUnavailable && retryable && time.Now().Before(deadline) {
 				time.Sleep(20 * time.Millisecond)
 				continue
 			}
@@ -175,9 +177,19 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 	if !bytes.Equal(key, identity[:]) {
 		t.Fatal("identity changed")
 	}
-	query := "?start=" + url.QueryEscape(now.Add(-2*time.Hour).Format(time.RFC3339Nano)) + "&end=" + url.QueryEscape(now.Add(time.Hour).Format(time.RFC3339Nano)) + "&time_zone=UTC"
+	queryUntil := func(end time.Time) string {
+		return "?start=" + url.QueryEscape(now.Add(-2*time.Hour).Format(time.RFC3339Nano)) + "&end=" + url.QueryEscape(end.Format(time.RFC3339Nano)) + "&time_zone=UTC"
+	}
+	query := queryUntil(now.Add(time.Hour))
+	// Responses are cached per minute-grouped range and intake does not clear
+	// them, so reads that must see a live write each use a new range.
+	freshEnd := now.Add(time.Hour)
+	freshQuery := func() string {
+		freshEnd = freshEnd.Add(time.Minute)
+		return queryUntil(freshEnd)
+	}
 	summary := func(want int64) bool {
-		data := request(live, "GET", "/v8/management/analytics/summary"+query, "smoke-management", nil)
+		data := request(live, "GET", "/v8/management/analytics/summary"+freshQuery(), "smoke-management", nil)
 		var result model.Summary
 		if err := json.Unmarshal(data, &result); err != nil {
 			t.Fatal(err)
@@ -230,7 +242,7 @@ func TestAnalyticsClickHouseRealServer(t *testing.T) {
 	}
 	send()
 	wait(func() bool { return summary(2) })
-	liveEvents := request(live, "GET", "/v8/management/analytics/events"+query, "smoke-management", nil)
+	liveEvents := request(live, "GET", "/v8/management/analytics/events"+freshQuery(), "smoke-management", nil)
 	var livePage model.EventPage
 	if err := json.Unmarshal(liveEvents, &livePage); err != nil {
 		t.Fatal(err)

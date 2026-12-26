@@ -9,10 +9,12 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 )
 
-const rollupTotalsSelect = `0, COALESCE(SUM(upstream_attempts),0),
+var rollupTotalsSelect = `0, COALESCE(SUM(upstream_attempts),0),
 COALESCE(SUM(CASE WHEN succeeded THEN upstream_attempts ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN NOT succeeded AND ` + sqliteHealthFailure + ` THEN upstream_attempts ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN succeeded THEN 0 ELSE upstream_attempts END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cached_tokens),0),
@@ -170,7 +172,7 @@ func scanGroupedTotalsByRequest(ctx context.Context, database *sql.DB, statement
 	for rows.Next() {
 		var value, requestID, quality string
 		var data totals
-		if err := rows.Scan(&value, &requestID, &data.proxyRequests, &data.attempts, &data.succeeded, &data.failed,
+		if err := rows.Scan(&value, &requestID, &data.proxyRequests, &data.attempts, &data.succeeded, &data.healthFailed, &data.failed,
 			&data.tokens.Input, &data.tokens.Output, &data.tokens.Reasoning, &data.tokens.Cached,
 			&data.tokens.CacheRead, &data.tokens.CacheCreation, &data.tokens.Total,
 			&data.knownCost, &data.unpriced, &data.exactCacheInput, &data.exactCacheRead, &quality); err != nil {
@@ -229,7 +231,7 @@ func scanGroupedTotals(ctx context.Context, database *sql.DB, statement string, 
 	for rows.Next() {
 		var value, quality string
 		var data totals
-		if err := rows.Scan(&value, &data.proxyRequests, &data.attempts, &data.succeeded, &data.failed,
+		if err := rows.Scan(&value, &data.proxyRequests, &data.attempts, &data.succeeded, &data.healthFailed, &data.failed,
 			&data.tokens.Input, &data.tokens.Output, &data.tokens.Reasoning, &data.tokens.Cached,
 			&data.tokens.CacheRead, &data.tokens.CacheCreation, &data.tokens.Total,
 			&data.knownCost, &data.unpriced, &data.exactCacheInput, &data.exactCacheRead, &quality); err != nil {
@@ -301,7 +303,7 @@ func scanDimensionRequests(ctx context.Context, database *sql.DB, statement stri
 func rollupDimensionExpression(dimension string) (string, bool) {
 	expressions := map[string]string{
 		"provider": "provider", "model": "model", "credential": "CASE WHEN credential_id='' THEN 'Unknown' ELSE credential_id END",
-		"key": "key_id", "endpoint": "endpoint_class", "failure": "CASE WHEN error_class='' THEN 'success' ELSE error_class END",
+		"key": "key_id", "endpoint": "endpoint_class", "failure": "COALESCE(NULLIF(" + sqliteNormalizedClass + ", ''), 'success')",
 		"latency": "latency_bucket", "cache": "cache_class",
 		"service_tier": "CASE WHEN service_tier='' THEN 'Unknown' ELSE service_tier END",
 		"source":       "CASE WHEN import_batch_id='' THEN 'native' ELSE 'import' END",
@@ -315,7 +317,7 @@ func (s *SQLiteStore) addRetainedTimeseries(ctx context.Context, query model.Que
 	if err != nil {
 		return err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT grain,bucket_start_ns,succeeded,upstream_attempts,
+	rows, err := s.db.QueryContext(ctx, `SELECT grain,bucket_start_ns,succeeded,error_class,upstream_attempts,
 input_tokens,output_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,
 cache_creation_tokens,total_tokens,token_quality,known_cost_nano,unpriced_tokens
 FROM rollups `+where, arguments...)
@@ -323,10 +325,10 @@ FROM rollups `+where, arguments...)
 		return fmt.Errorf("query retained analytics timeseries: %w", err)
 	}
 	for rows.Next() {
-		var grain, quality string
+		var grain, quality, class string
 		var bucketStart, attempts, input, output, reasoning, cached, cacheRead, cacheCreation, totalTokens, knownCost, unpriced int64
 		var succeeded bool
-		if err := rows.Scan(&grain, &bucketStart, &succeeded, &attempts, &input, &output, &reasoning, &cached,
+		if err := rows.Scan(&grain, &bucketStart, &succeeded, &class, &attempts, &input, &output, &reasoning, &cached,
 			&cacheRead, &cacheCreation, &totalTokens, &quality, &knownCost, &unpriced); err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("scan retained analytics timeseries: %w", err)
@@ -346,6 +348,9 @@ FROM rollups `+where, arguments...)
 			state.succeeded += attempts
 		} else {
 			state.failed += attempts
+			if failureclass.CountsAgainstHealth(class) {
+				state.healthFailed += attempts
+			}
 		}
 		state.point.Tokens.Input += input
 		state.point.Tokens.Output += output

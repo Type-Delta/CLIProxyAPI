@@ -118,7 +118,7 @@ func activityBucketsFromTimeseries(sequence []analyticsBucket, timeseries model.
 		}
 		*bucket = model.ActivityBucket{
 			Start: point.Start, End: point.End, Requests: point.ProxyRequests,
-			Succeeded: outcomes[point.Start.UnixNano()][0], Failed: outcomes[point.Start.UnixNano()][1],
+			Succeeded: outcomes[point.Start.UnixNano()][0], Failed: outcomes[point.Start.UnixNano()][1], HealthFailed: point.HealthFailed,
 			InputTokens: point.Tokens.Input, OutputTokens: point.Tokens.Output,
 			CachedTokens: point.Tokens.Cached, CacheReadTokens: point.Tokens.CacheRead,
 			CacheCreationTokens: point.Tokens.CacheCreation, ReasoningTokens: point.Tokens.Reasoning,
@@ -363,7 +363,7 @@ func (s *SQLiteStore) yearActivityBucketsUncached(ctx context.Context, query mod
 	if err != nil {
 		return nil, err
 	}
-	rawRows, err := s.db.QueryContext(ctx, `SELECT requested_at_ns,proxy_request_id,succeeded,
+	rawRows, err := s.db.QueryContext(ctx, `SELECT requested_at_ns,proxy_request_id,succeeded,NOT succeeded AND `+sqliteHealthFailure+`,
 input_tokens,output_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,
 cache_creation_tokens,total_tokens,known_cost_nano,unpriced_tokens FROM events `+rawWhere, rawArguments...)
 	if err != nil {
@@ -373,9 +373,10 @@ cache_creation_tokens,total_tokens,known_cost_nano,unpriced_tokens FROM events `
 		var requestedNS int64
 		var requestID string
 		var succeeded bool
+		var healthFailed sql.NullBool
 		var input, output, reasoning, cached, cacheRead, cacheCreation, total, unpriced int64
 		var knownCost sql.NullInt64
-		if err := rawRows.Scan(&requestedNS, &requestID, &succeeded, &input, &output, &reasoning,
+		if err := rawRows.Scan(&requestedNS, &requestID, &succeeded, &healthFailed, &input, &output, &reasoning,
 			&cached, &cacheRead, &cacheCreation, &total, &knownCost, &unpriced); err != nil {
 			_ = rawRows.Close()
 			return nil, fmt.Errorf("scan year activity event: %w", err)
@@ -394,6 +395,9 @@ cache_creation_tokens,total_tokens,known_cost_nano,unpriced_tokens FROM events `
 		}
 		requests[start.UnixNano()][requestID] = struct{}{}
 		addActivityOutcome(bucket, succeeded, 1)
+		if healthFailed.Bool {
+			bucket.HealthFailed++
+		}
 		addActivityTokens(bucket, input, output, reasoning, cached, cacheRead, cacheCreation, total, unpriced)
 		if knownCost.Valid {
 			bucket.KnownCost += model.NanoUSD(knownCost.Int64)
@@ -439,6 +443,28 @@ cache_creation_tokens,total_tokens,known_cost_nano,unpriced_tokens FROM daily_st
 
 	retainedWhere, retainedArguments, err := buildRollupWhere(query, "bucket_start_ns", "bucket_end_ns")
 	if err != nil {
+		return nil, err
+	}
+	healthRows, err := s.db.QueryContext(ctx, `SELECT bucket_start_ns,SUM(upstream_attempts) FROM rollups `+
+		retainedWhere+` AND NOT succeeded AND `+sqliteHealthFailure+` GROUP BY bucket_start_ns`, retainedArguments...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = healthRows.Close() }()
+	for healthRows.Next() {
+		var bucketStart, count int64
+		if err := healthRows.Scan(&bucketStart, &count); err != nil {
+			return nil, err
+		}
+		start, _, err := bucketer.Bounds(time.Unix(0, bucketStart).UTC())
+		if err != nil {
+			return nil, err
+		}
+		if bucket := byStart[start.UnixNano()]; bucket != nil {
+			bucket.HealthFailed += count
+		}
+	}
+	if err := healthRows.Err(); err != nil {
 		return nil, err
 	}
 	requestRows, err := s.db.QueryContext(ctx, `SELECT DISTINCT bucket_start_ns,proxy_request_id FROM request_rollups `+retainedWhere, retainedArguments...)

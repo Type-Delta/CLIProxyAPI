@@ -49,3 +49,40 @@ func TestLegacyEventOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyEventMatchesSanitizerEvidence(t *testing.T) {
+	body := `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`
+	status := 429
+	sent := time.Now().UTC()
+	e := Event{Outcome: "failed", Succeeded: false, UpstreamErrorBody: &body, UpstreamStatusCode: &status, UpstreamSentAt: &sent}
+	ClassifyEvent(&e)
+	if e.ErrorClass == nil || *e.ErrorClass != "provider.quota_exhausted" {
+		t.Fatalf("error class = %v", e.ErrorClass)
+	}
+	if e.FailureHop == nil || *e.FailureHop != "provider_to_cpa" {
+		t.Fatalf("failure hop = %v", e.FailureHop)
+	}
+}
+
+func TestClassifyEventPreservesStoredCPAClassWithoutBody(t *testing.T) {
+	class := "cpa.credential_unavailable"
+	e := Event{Outcome: "failed", ErrorClass: &class, ExecutorType: "auth-selection"}
+	ClassifyEvent(&e)
+	if e.ErrorClass == nil || *e.ErrorClass != class {
+		t.Fatalf("error class = %v", e.ErrorClass)
+	}
+	if e.FailureHop == nil || *e.FailureHop != "cpa_to_provider" {
+		t.Fatalf("failure hop = %v", e.FailureHop)
+	}
+}
+
+// The collector classifies with the response status, which the stored event no
+// longer carries, so a current class must survive later normalization.
+func TestClassifyEventKeepsCurrentClass(t *testing.T) {
+	class, body := "client.invalid_api_key", `{"error":"Invalid API key"}`
+	event := Event{Outcome: "failed", ExecutorType: "cpa", ErrorClass: &class, UpstreamErrorBody: &body}
+	ClassifyEvent(&event)
+	if event.ErrorClass == nil || *event.ErrorClass != "client.invalid_api_key" {
+		t.Fatalf("error class = %v, want client.invalid_api_key", valueOrEmpty(event.ErrorClass))
+	}
+}

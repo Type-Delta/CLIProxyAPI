@@ -162,6 +162,8 @@ type Auth struct {
 
 	Success int64 `json:"-"`
 	Failed  int64 `json:"-"`
+	// HealthFailed counts the failures caused by CPA or the provider.
+	HealthFailed int64 `json:"-"`
 
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current auth-level cooldown was recorded. Successes from executions
@@ -366,9 +368,10 @@ const (
 )
 
 type recentRequestBucket struct {
-	bucketID int64
-	success  int64
-	failed   int64
+	bucketID     int64
+	success      int64
+	failed       int64
+	healthFailed int64
 }
 
 type recentRequestRing struct {
@@ -376,9 +379,10 @@ type recentRequestRing struct {
 }
 
 type RecentRequestBucket struct {
-	Time    string `json:"time"`
-	Success int64  `json:"success"`
-	Failed  int64  `json:"failed"`
+	Time         string `json:"time"`
+	Success      int64  `json:"success"`
+	Failed       int64  `json:"failed"`
+	HealthFailed int64  `json:"health_failed"`
 }
 
 // QuotaState contains limiter tracking data for a credential.
@@ -522,6 +526,10 @@ func formatRecentRequestBucketLabel(bucketID int64) string {
 }
 
 func (a *Auth) recordRecentRequest(now time.Time, success bool) {
+	a.recordRecentRequestHealth(now, success, !success)
+}
+
+func (a *Auth) recordRecentRequestHealth(now time.Time, success, healthFailure bool) {
 	if a == nil {
 		return
 	}
@@ -532,12 +540,16 @@ func (a *Auth) recordRecentRequest(now time.Time, success bool) {
 		bucket.bucketID = bucketID
 		bucket.success = 0
 		bucket.failed = 0
+		bucket.healthFailed = 0
 	}
 	if success {
 		bucket.success++
 		return
 	}
 	bucket.failed++
+	if healthFailure {
+		bucket.healthFailed++
+	}
 }
 
 func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
@@ -557,6 +569,7 @@ func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
 		if bucket.bucketID == bucketID {
 			entry.Success = bucket.success
 			entry.Failed = bucket.failed
+			entry.HealthFailed = bucket.healthFailed
 		}
 		out = append(out, entry)
 	}

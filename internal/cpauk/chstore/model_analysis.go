@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 )
 
 // analysisModels aggregates accounting and exact identities at both model and
@@ -62,7 +63,7 @@ func (s *Store) analysisAccounting(ctx context.Context, q model.Query, series *m
 	}
 	q.BucketWidth = width
 	fields := "input_tokens,output_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens,reasoning_tokens,total_tokens,known_cost_nano,unpriced_tokens"
-	raw, err := s.rawSelection(ctx, q, append([]string{"requested_at_ns", "proxy_request_id", "model", "generation_time_ms", "outcome", "succeeded"}, strings.Split(fields, ",")...)...)
+	raw, err := s.rawSelection(ctx, q, append([]string{"requested_at_ns", "proxy_request_id", "model", "generation_time_ms", "outcome", "succeeded", "error_class"}, strings.Split(fields, ",")...)...)
 	if err != nil {
 		return model.AnalysisModelByTime{}, err
 	}
@@ -70,10 +71,10 @@ func (s *Store) analysisAccounting(ctx context.Context, q model.Query, series *m
 	if partial {
 		generation = "if(outcome='canceled',NULL,generation_time_ms)"
 	}
-	source := "SELECT requested_at_ns AS at_ns,model,proxy_request_id,toInt64(1) AS upstream_attempts,succeeded," + fields + "," + generation + " AS observed_generation_ms FROM (" + raw.SQL + ")"
+	source := "SELECT requested_at_ns AS at_ns,model,proxy_request_id,toInt64(1) AS upstream_attempts,succeeded,error_class," + fields + "," + generation + " AS observed_generation_ms FROM (" + raw.SQL + ")"
 	args := raw.Args
 	if partial {
-		facts, err := s.retainedSelection(ctx, q, false, "bucket_start_ns AS at_ns", "model", "CAST(NULL AS Nullable(String)) AS proxy_request_id", "upstream_attempts", "succeeded", fields, "CAST(NULL AS Nullable(Int64)) AS observed_generation_ms")
+		facts, err := s.retainedSelection(ctx, q, false, "bucket_start_ns AS at_ns", "model", "CAST(NULL AS Nullable(String)) AS proxy_request_id", "upstream_attempts", "succeeded", "error_class", fields, "CAST(NULL AS Nullable(Int64)) AS observed_generation_ms")
 		if err != nil {
 			return model.AnalysisModelByTime{}, err
 		}
@@ -81,7 +82,7 @@ func (s *Store) analysisAccounting(ctx context.Context, q model.Query, series *m
 		if err != nil {
 			return model.AnalysisModelByTime{}, err
 		}
-		ids.SQL = "SELECT bucket_start_ns AS at_ns,model,proxy_request_id,toInt64(0),toUInt8(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),CAST(NULL AS Nullable(Int64)) FROM (" + ids.SQL + ")"
+		ids.SQL = "SELECT bucket_start_ns AS at_ns,model,proxy_request_id,toInt64(0),toUInt8(0),'',toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),toInt64(0),CAST(NULL AS Nullable(Int64)) FROM (" + ids.SQL + ")"
 
 		source += " UNION ALL " + facts.SQL + " UNION ALL " + ids.SQL
 		args = append(args, facts.Args...)
@@ -93,15 +94,15 @@ func (s *Store) analysisAccounting(ctx context.Context, q model.Query, series *m
 	}
 	statement := `WITH per_bucket AS (SELECT model,` + coreBucketExpression("at_ns", q) + ` AS bucket,uniqExactState(proxy_request_id) AS request_ids,
  sum(input_tokens) AS input,sum(output_tokens) AS output,sum(cached_tokens) AS cached,sum(cache_read_tokens) AS cache_read,sum(cache_creation_tokens) AS cache_creation,sum(reasoning_tokens) AS reasoning,sum(total_tokens) AS token_total,
- sum(toInt128(coalesce(known_cost_nano,0))) AS cost,sum(unpriced_tokens) AS unpriced,sumOrNull(observed_generation_ms) AS generation_total,toInt64(count(observed_generation_ms)) AS samples,sumIf(upstream_attempts,succeeded=1) AS succeeded_count,sumIf(upstream_attempts,succeeded=0) AS failed_count
+ sum(toInt128(coalesce(known_cost_nano,0))) AS cost,sum(unpriced_tokens) AS unpriced,sumOrNull(observed_generation_ms) AS generation_total,toInt64(count(observed_generation_ms)) AS samples,sumIf(upstream_attempts,succeeded=1) AS succeeded_count,sumIf(upstream_attempts,succeeded=0) AS failed_count,sumIf(upstream_attempts,succeeded=0 AND (` + failureclass.HealthFailureSQL("error_class") + `)) AS health_failed_count
  FROM (` + source + `) GROUP BY model,bucket),
  grouped AS (SELECT model,bucket,grouping(bucket) AS overall,grouping(model) AS category,toInt64(uniqExactMerge(request_ids)) AS requests,
  sum(input) AS input,sum(output) AS output,sum(cached) AS cached,sum(cache_read) AS cache_read,sum(cache_creation) AS cache_creation,sum(reasoning) AS reasoning,sum(token_total) AS token_total,accurateCast(sum(cost),'Int64') AS cost,sum(unpriced) AS unpriced,
- sumOrNull(generation_total) AS generation_total,sum(samples) AS samples,sum(succeeded_count) AS succeeded_count,sum(failed_count) AS failed_count
+ sumOrNull(generation_total) AS generation_total,sum(samples) AS samples,sum(succeeded_count) AS succeeded_count,sum(failed_count) AS failed_count,sum(health_failed_count) AS health_failed_count
  FROM per_bucket GROUP BY GROUPING SETS (` + groups + `)),
  totals AS (SELECT *,sumIf(token_total,overall=1) OVER (PARTITION BY category,model) AS model_tokens FROM grouped),
  ranked AS (SELECT *,dense_rank() OVER (ORDER BY category ASC,model_tokens DESC,model ASC) AS model_rank FROM totals)
- SELECT model,bucket,overall,category,requests,input,output,cached,cache_read,cache_creation,reasoning,token_total,cost,unpriced,generation_total,samples,succeeded_count,failed_count FROM ranked WHERE category=1 OR model_rank<=10 ORDER BY overall DESC,`
+ SELECT model,bucket,overall,category,requests,input,output,cached,cache_read,cache_creation,reasoning,token_total,cost,unpriced,generation_total,samples,succeeded_count,failed_count,health_failed_count FROM ranked WHERE category=1 OR model_rank<=10 ORDER BY overall DESC,`
 	if partial {
 		statement += "model_rank,bucket"
 	} else {
@@ -119,13 +120,13 @@ func (s *Store) analysisAccounting(ctx context.Context, q model.Query, series *m
 		var item model.AnalysisModel
 		var bucket, cost int64
 		var overall, category uint64
-		var succeeded, failed int64
-		if err := rows.Scan(&item.Model, &bucket, &overall, &category, &item.Requests, &item.InputTokens, &item.OutputTokens, &item.CachedTokens, &item.CacheReadTokens, &item.CacheCreationTokens, &item.ReasoningTokens, &item.TotalTokens, &cost, &item.UnpricedTokens, &item.GenerationTimeMS, &item.GenerationSampleCount, &succeeded, &failed); err != nil {
+		var succeeded, failed, healthFailed int64
+		if err := rows.Scan(&item.Model, &bucket, &overall, &category, &item.Requests, &item.InputTokens, &item.OutputTokens, &item.CachedTokens, &item.CacheReadTokens, &item.CacheCreationTokens, &item.ReasoningTokens, &item.TotalTokens, &cost, &item.UnpricedTokens, &item.GenerationTimeMS, &item.GenerationSampleCount, &succeeded, &failed, &healthFailed); err != nil {
 			return result, err
 		}
 		item.KnownCost = model.NanoUSD(cost)
 		if category == 1 {
-			categories[bucket] = model.ActivityBucket{Requests: item.Requests, Succeeded: succeeded, Failed: failed, InputTokens: item.InputTokens, OutputTokens: item.OutputTokens, CachedTokens: item.CachedTokens, CacheReadTokens: item.CacheReadTokens, CacheCreationTokens: item.CacheCreationTokens, ReasoningTokens: item.ReasoningTokens, TotalTokens: item.TotalTokens, KnownCost: item.KnownCost, UnpricedTokens: item.UnpricedTokens}
+			categories[bucket] = model.ActivityBucket{Requests: item.Requests, Succeeded: succeeded, Failed: failed, HealthFailed: healthFailed, InputTokens: item.InputTokens, OutputTokens: item.OutputTokens, CachedTokens: item.CachedTokens, CacheReadTokens: item.CacheReadTokens, CacheCreationTokens: item.CacheCreationTokens, ReasoningTokens: item.ReasoningTokens, TotalTokens: item.TotalTokens, KnownCost: item.KnownCost, UnpricedTokens: item.UnpricedTokens}
 			continue
 		}
 		if overall == 1 {

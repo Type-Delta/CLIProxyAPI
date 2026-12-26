@@ -10,6 +10,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 )
 
 const modelLeaderboardReliabilityFloor = 200
@@ -21,6 +22,7 @@ type modelLeaderboardStats struct {
 	providers      map[string]struct{}
 	attempts       int64
 	failed         int64
+	healthFailed   int64
 	speeds         []float64
 	talkative      []int64
 	reasoningTotal int64
@@ -57,7 +59,7 @@ func (s *SQLiteStore) ModelLeaderboard(ctx context.Context, query model.Query) (
 		return model.ModelLeaderboard{}, RetainedRangeError{Cutoff: s.retentionCutoff}
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT model,provider,succeeded,session_digest,key_id,latency_ms,
-output_tokens,reasoning_tokens,accounting_schema,output_timing,outcome FROM events `+where+` AND model <> ''`, arguments...)
+output_tokens,reasoning_tokens,accounting_schema,output_timing,outcome,error_class FROM events `+where+` AND model <> ''`, arguments...)
 	if err != nil {
 		return model.ModelLeaderboard{}, fmt.Errorf("query model leaderboard events: %w", err)
 	}
@@ -66,12 +68,12 @@ output_tokens,reasoning_tokens,accounting_schema,output_timing,outcome FROM even
 	for rows.Next() {
 		var modelName, provider, accountingSchema string
 		var succeeded bool
-		var sessionDigest, outputTiming, outcome sql.NullString
+		var sessionDigest, outputTiming, outcome, class sql.NullString
 		var keyID string
 		var latency int64
 		var output, reasoning int64
 		if err := rows.Scan(&modelName, &provider, &succeeded, &sessionDigest, &keyID, &latency, &output, &reasoning,
-			&accountingSchema, &outputTiming, &outcome); err != nil {
+			&accountingSchema, &outputTiming, &outcome, &class); err != nil {
 			return model.ModelLeaderboard{}, fmt.Errorf("scan model leaderboard event: %w", err)
 		}
 		item := stats[modelName]
@@ -82,6 +84,9 @@ output_tokens,reasoning_tokens,accounting_schema,output_timing,outcome FROM even
 		item.attempts++
 		if !succeeded {
 			item.failed++
+			if failureclass.CountsAgainstHealth(class.String) {
+				item.healthFailed++
+			}
 		}
 		item.providers[provider] = struct{}{}
 		if sessionDigest.Valid && sessionDigest.String != "" {
@@ -148,9 +153,13 @@ func modelAwardReliable(stats map[string]*modelLeaderboardStats) model.ModelLead
 		if item.attempts < modelLeaderboardReliabilityFloor {
 			continue
 		}
-		attempts, failed := item.attempts, item.failed
+		attempts, failed, healthFailed := item.attempts, item.failed, item.healthFailed
+		rate := 1.
+		if eligible := attempts - failed + healthFailed; eligible != 0 {
+			rate = float64(attempts-failed) / float64(eligible)
+		}
 		candidates = append(candidates, modelLeaderboardCandidate{tie: attempts, row: model.ModelLeaderboardRow{
-			Model: name, Value: float64(attempts-failed) / float64(attempts), Attempts: &attempts, Failed: &failed,
+			Model: name, Value: rate, Attempts: &attempts, Failed: &failed, HealthFailed: &healthFailed,
 		}})
 	}
 	return finishModelAward("most_reliable", candidates)

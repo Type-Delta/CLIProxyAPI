@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/routing"
 )
 
@@ -222,16 +223,21 @@ func (s *Sanitizer) Sanitize(record Source) (SanitizeResult, error) {
 
 	var errorClass *string
 	if record.Failed {
-		value := classifyFailure(record.StatusCode)
+		value := failureclass.Classify(failureclass.Input{
+			Status: record.StatusCode, UpstreamStatus: record.UpstreamStatusCode,
+			Body: record.FailureBody, ExecutorType: record.ExecutorType, FailureHop: record.FailureHop,
+			UpstreamSent: !record.UpstreamSentAt.IsZero(), Canceled: record.Outcome == "canceled",
+		})
 		// A failure with no provider request is CPA's own decision (no usable
 		// credential); do not attribute the status to the provider.
 		if hops.upstreamSentAt == nil && record.UpstreamStatusCode == 0 && strings.EqualFold(record.ExecutorType, "auth-selection") {
-			value = "auth_unavailable"
 			statusCode = nil
 			// The body is CPA's own message; the client-facing text arrives via the proxy response patch.
 			hops.errorBody = nil
 		}
-		errorClass = &value
+		if value != "" {
+			errorClass = &value
+		}
 	}
 	var ttft, generation, firstTokenLatency, providerLatency, routingTime *int64
 	if record.RoutingTime != nil {
@@ -502,21 +508,6 @@ func validateTokens(detail SourceTokens) error {
 
 func generated(value *bool) bool {
 	return value == nil || *value
-}
-
-func classifyFailure(status int) string {
-	switch {
-	case status == 429:
-		return "rate_limited"
-	case status >= 500:
-		return "upstream_unavailable"
-	case status >= 400:
-		return "upstream_rejected"
-	case status >= 300:
-		return "upstream_redirect"
-	default:
-		return "transport_failure"
-	}
 }
 
 // middlewareEndpointClasses is the bounded class set the proxy middleware assigns.

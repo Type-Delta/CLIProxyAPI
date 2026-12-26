@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"math/big"
 	"slices"
 	"time"
 )
@@ -143,6 +144,7 @@ type Summary struct {
 	UnpricedTokens        int64          `json:"unpriced_tokens"`
 	Succeeded             int64          `json:"succeeded"`
 	Failed                int64          `json:"failed"`
+	HealthFailed          int64          `json:"health_failed"`
 	SuccessRate           *string        `json:"success_rate"`
 	RequestsPerMinute     string         `json:"requests_per_minute"`
 	TokensPerMinute       string         `json:"tokens_per_minute"`
@@ -155,6 +157,9 @@ type Summary struct {
 }
 
 type TimeseriesPoint struct {
+	Succeeded        int64      `json:"succeeded"`
+	Failed           int64      `json:"failed"`
+	HealthFailed     int64      `json:"health_failed"`
 	Start            time.Time  `json:"start"`
 	End              time.Time  `json:"end"`
 	ProxyRequests    int64      `json:"proxy_requests"`
@@ -172,6 +177,39 @@ type TimeseriesPoint struct {
 type Timeseries struct {
 	Meta   ResponseMeta      `json:"meta"`
 	Points []TimeseriesPoint `json:"points"`
+}
+
+type RequestHealth struct {
+	Meta    ResponseMeta          `json:"meta"`
+	Start   time.Time             `json:"start"`
+	End     time.Time             `json:"end"`
+	Grain   string                `json:"grain"`
+	Classes []string              `json:"classes"`
+	Series  []RequestHealthSeries `json:"series"`
+}
+
+type RequestHealthSeries struct {
+	Model          *string                 `json:"model"`
+	Attempts       int64                   `json:"attempts"`
+	HealthFailed   int64                   `json:"health_failed"`
+	Buckets        []RequestHealthBucket   `json:"buckets"`
+	Forecast       []RequestHealthForecast `json:"forecast,omitempty"`
+	ForecastStatus string                  `json:"forecast_status"`
+}
+
+type RequestHealthBucket struct {
+	Start     time.Time        `json:"start"`
+	Attempts  int64            `json:"attempts"`
+	Succeeded int64            `json:"succeeded"`
+	Failures  map[string]int64 `json:"failures"`
+}
+
+type RequestHealthForecast struct {
+	Start       time.Time          `json:"start"`
+	FailureRate float64            `json:"failure_rate"`
+	Low         float64            `json:"low"`
+	High        float64            `json:"high"`
+	ByClass     map[string]float64 `json:"by_class"`
 }
 
 type DimensionRow struct {
@@ -297,6 +335,7 @@ type ActivityBucket struct {
 	Requests            int64     `json:"requests"`
 	Succeeded           int64     `json:"succeeded"`
 	Failed              int64     `json:"failed"`
+	HealthFailed        int64     `json:"health_failed"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
 	CachedTokens        int64     `json:"cached_tokens"`
@@ -457,6 +496,7 @@ type ModelLeaderboardRow struct {
 	Providers      *int64   `json:"providers,omitempty"`
 	Attempts       *int64   `json:"attempts,omitempty"`
 	Failed         *int64   `json:"failed,omitempty"`
+	HealthFailed   *int64   `json:"health_failed,omitempty"`
 	Samples        *int64   `json:"samples,omitempty"`
 	ReasoningShare *float64 `json:"reasoning_share,omitempty"`
 }
@@ -609,4 +649,18 @@ type ModelCostComponents struct {
 	CacheCreationUSD string `json:"cache_creation_usd"`
 	OutputUSD        string `json:"output_usd"`
 	TotalUSD         string `json:"total_usd"`
+}
+
+// HealthSuccessRate reports a percentage with two decimal places. An active
+// selection with no eligible outcomes has perfect health.
+func HealthSuccessRate(attempts, succeeded, healthFailed int64) *string {
+	if attempts == 0 {
+		return nil
+	}
+	rate := "100.00"
+	if eligible := succeeded + healthFailed; eligible != 0 {
+		numerator := new(big.Int).Mul(big.NewInt(succeeded), big.NewInt(100))
+		rate = new(big.Rat).SetFrac(numerator, big.NewInt(eligible)).FloatString(2)
+	}
+	return &rate
 }

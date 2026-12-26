@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -464,7 +465,7 @@ func (h *Handler) analyticsProviderRows(ctx context.Context, service cpauk.Servi
 			row.Failed = credential.Failed
 		}
 		if credential.LastError != nil && strings.TrimSpace(credential.LastError.Code) != "" {
-			errorClass := strings.TrimSpace(credential.LastError.Code)
+			errorClass := failureclass.Normalize(credential.LastError.Code)
 			if len(errorClass) > model.MaxStoredStringBytes {
 				errorClass = errorClass[:model.MaxStoredStringBytes]
 			}

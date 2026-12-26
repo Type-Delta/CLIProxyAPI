@@ -52,6 +52,12 @@ Queries use a separate read-only ClickHouse account with SELECT on the configure
 | `cpa_jobs` | Durable one-time import jobs and migration state. Inspect `state`, `detail`, `updated_at` for incomplete imports. |
 | `analytics_metadata`, `analytics_control`, `analytics_control_heads` | Internal analytics metadata and revisioned control state; use management APIs to interpret or modify it. |
 
+## Analytics failure classes
+
+`analytics_events.error_class` stores normalized `<category>.<subclass>` values. Current values are `client.invalid_api_key`, `client.invalid_request`, `client.unsupported_parameter`, `client.context_length`, `client.payload_too_large`, `client.model_not_found`, `client.content_policy`, `client.not_found`, `client.safeguard_rejected`, `client.key_limit_reached`, `cpa.safeguard_failed`, `cpa.credential_unavailable`, `cpa.network`, `cpa.upstream_request_invalid`, `cpa.interrupted`, `cpa.internal`, `provider.overloaded`, `provider.quota_exhausted`, `provider.rate_limited`, `provider.auth_rejected`, `provider.unavailable`, `provider.timeout`, `provider.connection`, `provider.model_unavailable`, `provider.other`, and the `cached.*` variants `quota_exhausted`, `overloaded`, `rate_limited`, `auth_rejected`, `credential_unavailable`, and `other`.
+
+Legacy rows may contain `rate_limited`, `upstream_unavailable`, `upstream_rejected`, `transport_failure`, or `auth_unavailable`. Normalize them in SQL with the mapping used by the service. Health failure rates include only `cpa.*` and `provider.*`; client and cached classes are excluded.
+
 ## Stored payload placeholders
 
 Storage v2 replaces large inline base64 payloads and repeated SSE `response.tools` blocks with fixed-width placeholders, and stores masked headers as structured maps.

@@ -76,7 +76,7 @@ func (s *Store) activityBuckets(ctx context.Context, q model.Query, width string
 	tq.Operation = model.OperationTimeseries
 	tq.Window = ""
 	tq.BucketWidth = width
-	series, outcomes, err := s.timeseriesWithOutcomes(ctx, tq)
+	series, err := s.timeseriesUncached(ctx, tq)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (s *Store) activityBuckets(ctx context.Context, q model.Query, width string
 	if err != nil {
 		return nil, err
 	}
-	return activityBucketsFromTimeseries(sequence, series, outcomes), nil
+	return activityBucketsFromTimeseries(sequence, series), nil
 }
 
 // Year activity preserves the legacy daily-stat validation even though its
@@ -146,7 +146,7 @@ func (s *Store) validateYearActivity(ctx context.Context, q model.Query) error {
 	}
 	return rows.Err()
 }
-func activityBucketsFromTimeseries(sequence []analyticsBucket, timeseries model.Timeseries, outcomes map[int64][2]int64) []model.ActivityBucket {
+func activityBucketsFromTimeseries(sequence []analyticsBucket, timeseries model.Timeseries) []model.ActivityBucket {
 	buckets := make([]model.ActivityBucket, len(sequence))
 	byStart := make(map[int64]*model.ActivityBucket, len(sequence))
 	for index, bounds := range sequence {
@@ -160,7 +160,7 @@ func activityBucketsFromTimeseries(sequence []analyticsBucket, timeseries model.
 		}
 		*bucket = model.ActivityBucket{
 			Start: point.Start, End: point.End, Requests: point.ProxyRequests,
-			Succeeded: outcomes[point.Start.UnixNano()][0], Failed: outcomes[point.Start.UnixNano()][1],
+			Succeeded: point.Succeeded, Failed: point.Failed, HealthFailed: point.HealthFailed,
 			InputTokens: point.Tokens.Input, OutputTokens: point.Tokens.Output,
 			CachedTokens: point.Tokens.Cached, CacheReadTokens: point.Tokens.CacheRead,
 			CacheCreationTokens: point.Tokens.CacheCreation, ReasoningTokens: point.Tokens.Reasoning,

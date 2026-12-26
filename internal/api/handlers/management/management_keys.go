@@ -40,7 +40,7 @@ func readOnlyManagementRoute(c *gin.Context) bool {
 		"/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions",
 		"/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing",
 		"/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas",
-		"/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/query":
+		"/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query":
 		return true
 	}
 	return false

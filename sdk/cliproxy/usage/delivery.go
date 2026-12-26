@@ -661,6 +661,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 	if record.HomeSelection == nil {
 		record.HomeSelection = HomeSelectionFromContext(ctx)
 	}
+	if !record.Fail.StateOnly {
+		TryMarkProxyRequestRecorded(ctx)
+	}
 	record = cloneRecord(record)
 	record = normalizeRecordRequestID(ctx, record)
 	record = normalizeExecutionIDs(ctx, record)

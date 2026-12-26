@@ -1021,9 +1021,7 @@ type APIHandlerCancelFunc func(params ...interface{})
 // downstream request context into an execution context built on a fresh parent.
 func inheritUsageCorrelation(ctx, requestCtx context.Context) context.Context {
 	if coreusage.ProxyRequestIDFromContext(ctx) == "" {
-		if requestID := coreusage.ProxyRequestIDFromContext(requestCtx); requestID != "" {
-			ctx = coreusage.WithProxyRequestID(ctx, requestID)
-		}
+		ctx = coreusage.InheritProxyRequest(ctx, requestCtx)
 	}
 	if coreusage.EndpointClassFromContext(ctx) == "" {
 		ctx = coreusage.WithEndpointClass(ctx, coreusage.EndpointClassFromContext(requestCtx))

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
@@ -30,6 +30,10 @@ func (h *Handler) GetAnalyticsSummary(c *gin.Context) {
 
 func (h *Handler) GetAnalyticsTimeseries(c *gin.Context) {
 	h.runAnalyticsGET(c, model.OperationTimeseries)
+}
+
+func (h *Handler) GetAnalyticsRequestHealth(c *gin.Context) {
+	h.runAnalyticsGET(c, model.OperationRequestHealth)
 }
 
 func (h *Handler) GetAnalyticsDimensions(c *gin.Context) {
@@ -60,7 +64,12 @@ func (h *Handler) postAnalyticsQueryData(c *gin.Context, data []byte) {
 		return
 	}
 	selection := query
-	if strings.HasPrefix(c.Request.URL.Path, "/v8/management/analytics/") {
+	v8 := strings.HasPrefix(c.Request.URL.Path, "/v8/management/analytics/")
+	if query.Operation == model.OperationRequestHealth && !v8 {
+		writeAnalyticsInvalid(c, fmt.Errorf("request_health requires v8 management"))
+		return
+	}
+	if v8 {
 		selection = model.Query{}
 		if err := json.Unmarshal(data, &selection); err != nil {
 			writeAnalyticsInvalid(c, err)
@@ -98,6 +107,12 @@ func (h *Handler) readAnalyticsQuery(ctx context.Context, service cpauk.Service,
 		result, err = reader.Events(ctx, query)
 	case model.OperationLeaderboard:
 		result, err = reader.Leaderboard(ctx, query)
+	case model.OperationRequestHealth:
+		health, ok := reader.(cpauk.RequestHealthReader)
+		if !ok {
+			return nil, cpauk.ErrUnavailable
+		}
+		result, err = health.RequestHealth(ctx, query)
 	case model.OperationModelLeaderboard:
 		result, err = reader.ModelLeaderboard(ctx, query)
 	case model.OperationActivity:
@@ -175,6 +190,10 @@ func analyticsResultWithRange(result any, query model.Query) any {
 	case model.Analysis:
 		value.Meta.Range = resolved
 		return value
+	case model.RequestHealth:
+		value.Meta.Range = resolved
+		value.Start, value.End = resolved.Start, resolved.End
+		return value
 	case model.ModelLeaderboard:
 		value.Start, value.End = resolved.Start, resolved.End
 		return value
@@ -211,6 +230,14 @@ func analyticsGETQuery(values url.Values, operation model.Operation) (model.Quer
 		"endpoint_class": {}, "auth_type": {}, "service_tier": {}, "success": {},
 		"error_class": {}, "status_code": {}, "token_quality": {}, "generated": {}, "result": {}, "source": {}, "session_id": {}, "proxy_request_id": {},
 	}
+	if operation == model.OperationRequestHealth {
+		for _, name := range []string{"grain", "models", "forecast_hours"} {
+			allowed[name] = struct{}{}
+			if len(values[name]) > 1 {
+				return model.Query{}, fmt.Errorf("query field %q may appear only once", name)
+			}
+		}
+	}
 	for name := range values {
 		if name == "key_id" || name == "key_ids" {
 			return model.Query{}, fmt.Errorf("key IDs are forbidden in query strings")
@@ -237,6 +264,23 @@ func analyticsGETQuery(values url.Values, operation model.Operation) (model.Quer
 		End: end, TimeZone: values.Get("time_zone"), Cursor: values.Get("cursor"),
 		BucketWidth: values.Get("bucket_width"), Dimension: values.Get("dimension"),
 		SortBy: model.LeaderboardSort(values.Get("sort_by")), Filters: make(map[string]json.RawMessage),
+	}
+	if operation == model.OperationRequestHealth {
+		query.Grain = values.Get("grain")
+		if raw, ok := values["models"]; ok {
+			models, err := strconv.Atoi(raw[0])
+			if err != nil {
+				return model.Query{}, fmt.Errorf("models must be an integer between 1 and 20")
+			}
+			query.Models = &models
+		}
+		if raw, ok := values["forecast_hours"]; ok {
+			hours, err := strconv.Atoi(raw[0])
+			if err != nil {
+				return model.Query{}, fmt.Errorf("forecast_hours must be an integer between 0 and 24")
+			}
+			query.ForecastHours = &hours
+		}
 	}
 	if raw := values.Get("page_size"); raw != "" {
 		query.PageSize, err = strconv.Atoi(raw)
@@ -437,7 +481,7 @@ func readBoundedBody(c *gin.Context, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func requireAnalyticsJSONEOF(decoder *json.Decoder) error {
+func requireAnalyticsJSONEOF(decoder interface{ Decode(any) error }) error {
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return fmt.Errorf("request must contain one JSON value")

@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/collector"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/maintenance"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 )
@@ -31,6 +32,10 @@ type Reader interface {
 type ReaderV2 interface {
 	Activity(context.Context, model.Query) (model.Activity, error)
 	Analysis(context.Context, model.Query) (model.Analysis, error)
+}
+
+type RequestHealthReader interface {
+	RequestHealth(context.Context, model.Query) (model.RequestHealth, error)
 }
 
 // EventLookup provides indexed event-detail retrieval without making the
@@ -860,6 +865,12 @@ func (s *service) ProviderCredentials(ctx context.Context) (result []model.Provi
 		return nil, ErrUnavailable
 	}
 	err = recoverQuery(func() error { result, err = provider.ProviderCredentials(ctx); return err })
+	for index, row := range result {
+		if row.LastErrorClass != nil {
+			class := failureclass.Normalize(*row.LastErrorClass)
+			result[index].LastErrorClass = &class
+		}
+	}
 	s.reader.recordQueryFailure(err)
 	return result, err
 }
@@ -1300,6 +1311,9 @@ func (s *service) start(ctx context.Context, sequence uint64, config Config) {
 		health.Message = ""
 		health.ZoneMismatch = nil
 	})
+	if worker, ok := backend.(interface{ StartFailureReclassification() }); ok {
+		worker.StartFailureReclassification()
+	}
 	if retention != nil {
 		if err = retention.Start(context.Background()); err != nil {
 			s.snapshots.mutate(func(health *model.Health) {
@@ -1868,6 +1882,21 @@ func (r *readerProxy) Timeseries(ctx context.Context, query model.Query) (result
 		return result, err
 	}
 	err = recoverQuery(func() error { result, err = backend.Timeseries(ctx, query); return err })
+	r.recordQueryFailure(err)
+	r.decorateMeta(&result.Meta, err)
+	return result, err
+}
+
+func (r *readerProxy) RequestHealth(ctx context.Context, query model.Query) (result model.RequestHealth, err error) {
+	backend, err := r.service.backendForRead()
+	if err != nil {
+		return result, err
+	}
+	reader, ok := backend.(RequestHealthReader)
+	if !ok {
+		return result, ErrUnavailable
+	}
+	err = recoverQuery(func() error { result, err = reader.RequestHealth(ctx, query); return err })
 	r.recordQueryFailure(err)
 	r.decorateMeta(&result.Meta, err)
 	return result, err

@@ -21,6 +21,7 @@ type materialized15mAggregate struct {
 	UpstreamAttempts int64
 	Succeeded        int64
 	Failed           int64
+	HealthFailed     int64
 	InputTokens      int64
 	OutputTokens     int64
 	ReasoningTokens  int64
@@ -119,6 +120,38 @@ GROUP BY bucket_start_ns ORDER BY bucket_start_ns`, arguments...)
 	}
 	if err := rows.Close(); err != nil {
 		return materialized15mRead{}, fmt.Errorf("close compact 15-minute aggregate rows: %w", err)
+	}
+	// The legacy compact schema stores only the unfiltered failure total.
+	failedBuckets := make(map[int64]int)
+	for index, aggregate := range result.Aggregates {
+		if aggregate.Failed > 0 {
+			failedBuckets[aggregate.BucketStart] = index
+		}
+	}
+	if len(failedBuckets) > 0 {
+		where, args, err := buildWhere(query)
+		if err != nil {
+			return materialized15mRead{}, err
+		}
+		args = append([]any{materialized15mDurationNS, materialized15mDurationNS, materialized15mDurationNS}, args...)
+		healthRows, err := tx.QueryContext(ctx, `SELECT requested_at_ns-((requested_at_ns%?+?)%?) AS bucket,COUNT(*)
+FROM events `+where+` AND NOT succeeded AND `+sqliteHealthFailure+` GROUP BY bucket`, args...)
+		if err != nil {
+			return materialized15mRead{}, fmt.Errorf("read compact health counts: %w", err)
+		}
+		defer func() { _ = healthRows.Close() }()
+		for healthRows.Next() {
+			var bucket, count int64
+			if err := healthRows.Scan(&bucket, &count); err != nil {
+				return materialized15mRead{}, err
+			}
+			if index, ok := failedBuckets[bucket]; ok {
+				result.Aggregates[index].HealthFailed = count
+			}
+		}
+		if err := healthRows.Err(); err != nil {
+			return materialized15mRead{}, err
+		}
 	}
 	// The compact cache keeps one quality for the whole bucket, so mixed buckets
 	// need their exact cache numerator and denominator recovered from raw rows.

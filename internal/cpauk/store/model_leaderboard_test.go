@@ -159,7 +159,12 @@ func TestModelLeaderboardReliabilityFloorPodium(t *testing.T) {
 	addModel := func(number int, name string, successes, failures int) []model.Event {
 		events := make([]model.Event, 0, successes+failures)
 		for index := 0; index < successes+failures; index++ {
-			events = append(events, leaderboardEvent(number+index, name, "provider-a", index < successes))
+			event := leaderboardEvent(number+index, name, "provider-a", index < successes)
+			if !event.Succeeded {
+				class := "provider.overloaded"
+				event.ErrorClass = &class
+			}
+			events = append(events, event)
 		}
 		return events
 	}

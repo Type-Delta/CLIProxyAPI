@@ -136,7 +136,7 @@ recorded", never as zero.
 
 Requests refused before any provider request because no credential was
 available are recorded with `executor_type: "auth-selection"`,
-`error_class: "auth_unavailable"`, null provider fields, and CPA's client-facing
+`error_class: "cpa.credential_unavailable"`, null provider fields, and CPA's client-facing
 error in `proxy_error`.
 
 `endpoint_class` uses the proxy middleware's bounded class set verbatim

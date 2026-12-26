@@ -51,6 +51,7 @@ func (s *Server) registerManagementV8Routes() {
 	analytics.GET("/health", s.mgmt.GetAnalyticsHealth)
 	analytics.GET("/summary", s.mgmt.GetAnalyticsSummary)
 	analytics.GET("/timeseries", s.mgmt.GetAnalyticsTimeseries)
+	analytics.GET("/request-health", s.mgmt.GetAnalyticsRequestHealth)
 	analytics.GET("/dimensions", s.mgmt.GetAnalyticsDimensions)
 	analytics.GET("/events", s.mgmt.GetAnalyticsEvents)
 	analytics.GET("/events/:attempt_id", s.mgmt.GetAnalyticsEvent)

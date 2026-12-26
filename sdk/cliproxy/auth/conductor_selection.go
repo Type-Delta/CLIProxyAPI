@@ -4588,7 +4588,9 @@ func AuthUnavailableDetail(err error) (code, message string, status int, ok bool
 			if status <= 0 {
 				status = http.StatusServiceUnavailable
 			}
-			return authErr.Code, authErr.Error(), status, true
+			// The outer error adds the stored upstream cause, which tells a
+			// cooldown replay apart from a missing credential.
+			return authErr.Code, err.Error(), status, true
 		}
 	}
 	return "", "", 0, false

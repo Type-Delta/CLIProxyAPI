@@ -218,12 +218,20 @@ func (h *Handler) executeAnalyticsCached(c *gin.Context, query, selection model.
 		cacheQuery = quantizeAnalyticsCacheQuery(selection)
 	}
 	ttl := analyticsResponseCacheTTL(query)
+	forecast := query.Operation == model.OperationRequestHealth &&
+		(query.ForecastHours == nil || *query.ForecastHours > 0) &&
+		!query.End.Before(cache.now().Add(-time.Hour))
+	if forecast {
+		ttl = time.Minute
+	}
+	// Forecast eligibility changes the snapshot identity at the one-hour cutoff.
 	encoded, err := json.Marshal(struct {
-		Scope string        `json:"scope"`
-		Epoch string        `json:"epoch"`
-		Query model.Query   `json:"query"`
-		TTL   time.Duration `json:"ttl"`
-	}{Scope: scope, Epoch: epoch, Query: cacheQuery, TTL: ttl})
+		Scope    string        `json:"scope"`
+		Epoch    string        `json:"epoch"`
+		Query    model.Query   `json:"query"`
+		TTL      time.Duration `json:"ttl"`
+		Forecast bool          `json:"forecast"`
+	}{Scope: scope, Epoch: epoch, Query: cacheQuery, TTL: ttl, Forecast: forecast})
 	if err != nil {
 		writeAnalyticsError(c, err)
 		return

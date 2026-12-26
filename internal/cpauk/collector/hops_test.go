@@ -140,8 +140,13 @@ func TestSanitizerClassifiesAuthSelectionFailureAsCPASide(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := result.Event
-	if event.ErrorClass == nil || *event.ErrorClass != "auth_unavailable" {
-		t.Fatalf("error class = %v", event.ErrorClass)
+	if event.ErrorClass == nil || *event.ErrorClass != "cpa.credential_unavailable" {
+		t.Fatalf("error class = %v", func() string {
+			if event.ErrorClass == nil {
+				return "<nil>"
+			}
+			return *event.ErrorClass
+		}())
 	}
 	if event.UpstreamStatusCode != nil || event.UpstreamErrorBody != nil || event.UpstreamSentAt != nil {
 		t.Fatalf("auth selection failure attributed to the provider: %+v", event)
@@ -200,5 +205,41 @@ func TestProviderCreditsSurviveSanitizationIndependentlyOfRawUsage(t *testing.T)
 	record.Detail.ProviderCredits = "-1"
 	if _, err = newHopSanitizer().Sanitize(adaptRecord(record)); err == nil {
 		t.Fatal("invalid credits accepted")
+	}
+}
+
+func TestSanitizerClassifiesBeforeDiscardingFailureBody(t *testing.T) {
+	record := validRecord()
+	record.Failed = true
+	record.Outcome = "failed"
+	record.UpstreamStatusCode = 429
+	record.UpstreamSentAt = record.RequestedAt.Add(10 * time.Millisecond)
+	record.Fail = coreusage.Failure{StatusCode: 429, Body: `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`}
+	result, err := newHopSanitizer().Sanitize(adaptRecord(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Event.ErrorClass == nil || *result.Event.ErrorClass != "provider.quota_exhausted" {
+		t.Fatalf("error class = %v", result.Event.ErrorClass)
+	}
+	if result.Event.UpstreamErrorBody == nil || !strings.Contains(*result.Event.UpstreamErrorBody, "usage_limit_reached") {
+		t.Fatalf("failure body was discarded before classification/storage: %v", result.Event.UpstreamErrorBody)
+	}
+}
+
+func TestSanitizerKeepsStoredCauseOfAuthSelectionFailure(t *testing.T) {
+	record := validRecord()
+	record.Failed = true
+	record.Outcome = "failed"
+	record.ExecutorType = "auth-selection"
+	record.UpstreamStatusCode = 0
+	record.UpstreamSentAt = time.Time{}
+	record.Fail = coreusage.Failure{StatusCode: 429, Body: `model_cooldown: {"error":{"code":"model_cooldown","last_upstream_error":"quota exhausted"}}`}
+	result, err := newHopSanitizer().Sanitize(adaptRecord(record))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Event.ErrorClass == nil || *result.Event.ErrorClass != "cached.quota_exhausted" {
+		t.Fatalf("error class = %v", result.Event.ErrorClass)
 	}
 }

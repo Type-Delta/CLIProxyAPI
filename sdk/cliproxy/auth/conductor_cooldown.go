@@ -26,6 +26,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -39,6 +40,23 @@ import (
 var quotaCooldownDisabled atomic.Bool
 
 var recordWindowsUpstreamSuccess = baseauth.RecordWindowsUpstreamSuccess
+
+func resultCountsAgainstHealth(ctx context.Context, result Result) bool {
+	if result.Success || result.Error == nil {
+		return !result.Success
+	}
+	canceled := false
+	if ctx != nil {
+		canceled = errors.Is(context.Cause(ctx), context.Canceled)
+	}
+	return failureclass.CountsAgainstHealth(failureclass.Classify(failureclass.Input{
+		Status:       result.Error.HTTPStatus,
+		Body:         result.Error.Error(),
+		Code:         result.Error.Code,
+		UpstreamSent: cliproxyexecutor.UpstreamAttempted(ctx),
+		Canceled:     canceled,
+	}))
+}
 
 func isRemoteUpstreamAuth(auth *Auth) bool {
 	if auth == nil {
@@ -3455,7 +3473,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			return false
 		}
 		if !result.stateOnly {
-			auth.recordRecentRequest(now, result.Success)
+			healthFailure := resultCountsAgainstHealth(ctx, result)
+			auth.recordRecentRequestHealth(now, result.Success, healthFailure)
+			if healthFailure {
+				auth.HealthFailed++
+			}
 			if result.Success {
 				auth.Success++
 			} else {
@@ -4860,7 +4882,11 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 			return
 		}
 		now := time.Now()
-		auth.recordRecentRequest(now, result.Success)
+		healthFailure := resultCountsAgainstHealth(ctx, result)
+		auth.recordRecentRequestHealth(now, result.Success, healthFailure)
+		if healthFailure {
+			auth.HealthFailed++
+		}
 		if result.Success {
 			auth.Success++
 		} else {

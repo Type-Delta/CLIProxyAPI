@@ -229,7 +229,7 @@ revision. Current request and token usage is available at `/api-key-limits`,
 with reset at `/api-key-limits/reset`.
 
 Analytics administration is exposed under `/analytics/*`, including
-`/analytics/health`, `/analytics/summary`, `/analytics/timeseries`,
+`/analytics/health`, `/analytics/summary`, `/analytics/timeseries`, `/analytics/request-health`,
 `/analytics/dimensions`, `/analytics/events`, `/analytics/pricing`,
 `/analytics/providers`, `/analytics/quotas`, `/analytics/keys`,
 `/analytics/leaderboard`, query/export, maintenance, and shared-viewer
@@ -241,6 +241,76 @@ and `time_zone` query parameters. This route shares the event-detail handler and
 access rules with the compatible `/analytics/events/<attempt_id>` route. The
 `attempts` path avoids privacy-list rules that mistake `/analytics/event` URLs
 for tracking requests. Both full-access and read-only management keys may read it.
+
+### Request health
+
+`GET /analytics/request-health` accepts RFC3339 `start` and `end` and an IANA `time_zone`. The range includes the start
+and excludes the end. Set `grain=hour` or `grain=day`. The default is hourly for
+ranges up to eight elapsed days and daily for longer ranges. Set `models` to
+1 through 20 to request the most active models by attempt count (default 8).
+Set `forecast_hours` to 0 through 24 (default 24). Zero disables the projection.
+
+The operation accepts timeseries filters and key scopes through POST
+`/analytics/query`. The dedicated GET uses the same URL-compatible filters
+as timeseries. Keep key IDs and credential IDs in POST bodies. Here is a POST
+body for a recent rolling range:
+
+```json
+{
+  "schema_version": 2,
+  "operation": "request_health",
+  "range": {"preset": "last_n_days", "n": 7, "time_zone": "UTC"},
+  "grain": "hour",
+  "models": 8,
+  "forecast_hours": 24,
+  "filters": {"provider": ["codex"]}
+}
+```
+
+The response contains `meta`, `start`, `end`, `grain`, the supported
+`classes`, and `series`. The first series has `model: null` and covers all
+matching attempts. Each selected model has a separate series. `attempts`
+includes all selected outcomes. `health_failed` counts CPA and provider
+failures in the range. Each series has a complete sequence of local time
+buckets with `start`, `attempts`, `succeeded`, and a `failures` map keyed by
+normalized failure class. A bucket without traffic has zero counts and an
+empty map. Missing keys in the failure map represent zero counts.
+
+The default provider failure rate is provider failures divided by succeeded
+plus provider failures. To compute it, sum the `provider.*` entries in the
+failure map. The request-health forecast uses the same denominator. Its hourly
+points contain `start` (UTC), `failure_rate`, `low`, `high`, and `by_class`.
+The rates and bounds are fractions between 0 and 1. The provider class rates
+sum to the total rate. The model uses recent complete UTC hours, with a
+time-of-day pattern and six-hour level correction for overloads and a recency
+weighted rate for other provider failures. The forecast is absent when disabled,
+when `end` is more than an hour in the past, or when the last 14 days contain
+fewer than 200 eligible attempts. `forecast_status` is `ok` when points exist
+and `insufficient_data` otherwise.
+
+### Success rates and failure filters
+
+Summary `success_rate` and the model leaderboard's `most_reliable` use
+succeeded divided by succeeded plus `health_failed`. Client and cached failures
+remain in the raw failure and attempt totals. Canceled attempts count as
+succeeded. A populated range with no eligible outcomes has 100% health. An
+empty summary has `success_rate: null`. The summary returns the percentage as
+a decimal string and the leaderboard returns a fraction. Summary, timeseries,
+activity, analysis activity buckets, and the reliability award report
+`health_failed` alongside `failed`.
+
+An `error_class` filter accepts a full class such as `provider.overloaded`
+or a category such as `provider`. Arrays select the union of their entries.
+The failure dimension returns normalized names. Legacy rows and rollups map
+`rate_limited` to `provider.overloaded`, `upstream_unavailable` to
+`provider.unavailable`, `upstream_rejected` to `provider.other`,
+`transport_failure` to `cpa.network`, and `auth_unavailable` to `cached.other`.
+
+For the model leaderboard, POST `{"schema_version":2,"operation":"model_leaderboard","start":"2026-10-01T00:00:00Z","end":"2026-10-01T01:00:00Z","time_zone":"UTC"}`
+to `/analytics/query`. Omit the global filters. Named v2 ranges also work.
+The start must be within raw retention (90 days by default). The general
+400-elapsed-day query ceiling still applies. The reliability award requires
+at least 200 attempts for a model in the selected range.
 
 ### Analytics response reuse
 
@@ -256,6 +326,7 @@ calculation. TTL follows the exact resolved time range, before minute grouping:
 | Over 30 days | 1 hour |
 
 Days mean 24 elapsed hours. Explicit, custom, and named ranges use the same rules.
+Request health with a current forecast request uses a one-minute TTL.
 
 Matching requests from multiple authenticated administrators
 reuse one response, and concurrent cache misses share one calculation. Identity

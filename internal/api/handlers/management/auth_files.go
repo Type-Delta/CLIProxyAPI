@@ -720,6 +720,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	}
 	entry["success"] = auth.Success
 	entry["failed"] = auth.Failed
+	entry["health_failed"] = auth.HealthFailed
 	entry["recent_requests"] = auth.RecentRequestsSnapshot(time.Now())
 	entry["quota"] = quotaObservationPayloadForProvider(auth.Provider, auth.Quota)
 	for _, attribute := range []string{"usage_probe", "pricing_catalog"} {

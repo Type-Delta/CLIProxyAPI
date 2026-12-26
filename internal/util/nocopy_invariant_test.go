@@ -105,6 +105,7 @@ type reviewedInPlaceByteWrite struct {
 }
 
 var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
+	"internal/cpauk/chstore/request_health_forecast.go":             {1, "zeroes one entry of a float64 rate slice; no JSON byte buffer is mutated"},
 	"internal/cpauk/chstore/store.go":                               {1, "copies the private identity key into a fresh fixed-size return array under the store read lock"},
 	"internal/cpauk/chstore/legacy.go":                              {1, "initializes integer count entries in a new map; no JSON byte buffer is mutated"},
 	"internal/cpauk/store/store.go":                                 {1, "copies the private identity key into a new fixed-size return value while holding the store read lock"},

@@ -219,7 +219,7 @@ func openAnalyticsBackend(ctx context.Context, handle *clickhouse.Handle, cfg cp
 	}
 	identityKey := database.IdentityKeyArray()
 	jobCtx, cancel := context.WithCancel(context.Background())
-	wrapped := &analyticsBackend{Store: database, handle: handle, cancel: cancel, done: make(chan struct{})}
+	wrapped := &analyticsBackend{Store: database, handle: handle, cancel: cancel, done: make(chan struct{}), ready: make(chan struct{})}
 	go func() {
 		defer close(wrapped.done)
 		if err := chstore.RunLegacyImport(jobCtx, database, cfg.Path); err != nil {
@@ -228,22 +228,36 @@ func openAnalyticsBackend(ctx context.Context, handle *clickhouse.Handle, cfg cp
 		}
 		// Import restores historical lifecycle state; current configuration wins.
 		wrapped.lifecycleMu.Lock()
-		defer wrapped.lifecycleMu.Unlock()
 		if wrapped.lifecycleSet && jobCtx.Err() == nil {
 			if err := database.UpdateKeyLifecycle(jobCtx, wrapped.configuredKeys, wrapped.rotatedKeys); err != nil {
 				log.WithError(err).Warn("failed to synchronize keys after legacy analytics import")
 			}
 		}
+		wrapped.lifecycleMu.Unlock()
+		// Scheduled retention waits for this worker before consuming the raw evidence.
+		if wrapped.importErr != nil {
+			return
+		}
+		select {
+		case <-jobCtx.Done():
+			return
+		case <-wrapped.ready:
+		}
+		if err := database.ReclassifyFailures(jobCtx); err != nil && jobCtx.Err() == nil {
+			log.WithError(err).Warn("analytics failure reclassification failed")
+		}
 	}()
 	return wrapped, identityKey, nil
 }
 
-// analyticsBackend owns its background import, while borrowing the server pool.
+// analyticsBackend owns the startup jobs while borrowing the server pool.
 type analyticsBackend struct {
 	*chstore.Store
 	handle                      *clickhouse.Handle
 	cancel                      context.CancelFunc
 	done                        chan struct{}
+	ready                       chan struct{}
+	readyOnce                   sync.Once
 	importErr                   error
 	closeOnce                   sync.Once
 	lifecycleMu                 sync.Mutex
@@ -346,6 +360,14 @@ func (b *analyticsBackend) Restore(ctx context.Context, path, manifest string) e
 }
 
 func (b *analyticsBackend) StopBackground() { b.closeOnce.Do(b.cancel) }
+
+// StartFailureReclassification releases the startup worker once. Backends built
+// without a worker have no ready channel.
+func (b *analyticsBackend) StartFailureReclassification() {
+	if b.ready != nil {
+		b.readyOnce.Do(func() { close(b.ready) })
+	}
+}
 
 // CheckReady uses cached shared-pool health without taking the analytics lock.
 func (b *analyticsBackend) CheckReady(ctx context.Context) error { return b.handle.CheckHealth(ctx) }

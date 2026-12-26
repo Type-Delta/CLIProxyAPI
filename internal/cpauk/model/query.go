@@ -8,13 +8,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 type Operation string
@@ -22,6 +23,7 @@ type Operation string
 const (
 	OperationSummary          Operation = "summary"
 	OperationTimeseries       Operation = "timeseries"
+	OperationRequestHealth    Operation = "request_health"
 	OperationDimensions       Operation = "dimensions"
 	OperationEvents           Operation = "events"
 	OperationLeaderboard      Operation = "leaderboard"
@@ -53,6 +55,9 @@ type Query struct {
 	Dimension     string                     `json:"dimension,omitempty"`
 	SortBy        LeaderboardSort            `json:"sort_by,omitempty"`
 	Window        string                     `json:"window,omitempty"`
+	Grain         string                     `json:"grain,omitempty"`
+	Models        *int                       `json:"models,omitempty"`
+	ForecastHours *int                       `json:"forecast_hours,omitempty"`
 }
 
 // RangeRequest is the named range form accepted by v2 requests. The service
@@ -107,6 +112,13 @@ func (r RangeRequest) Validate() error {
 	return nil
 }
 
+var timeseriesFilters = map[string]string{
+	"provider": "strings", "model": "strings", "credential_id": "digests",
+	"endpoint_class": "strings", "auth_type": "strings", "service_tier": "strings",
+	"success": "bool", "error_class": "strings", "status_code": "integers",
+	"token_quality": "strings",
+}
+
 var allowedQueryFilters = map[Operation]map[string]string{
 	OperationSummary: {
 		"provider": "strings", "model": "strings", "credential_id": "digests",
@@ -114,12 +126,8 @@ var allowedQueryFilters = map[Operation]map[string]string{
 		"success": "bool", "error_class": "strings", "status_code": "integers",
 		"token_quality": "strings",
 	},
-	OperationTimeseries: {
-		"provider": "strings", "model": "strings", "credential_id": "digests",
-		"endpoint_class": "strings", "auth_type": "strings", "service_tier": "strings",
-		"success": "bool", "error_class": "strings", "status_code": "integers",
-		"token_quality": "strings",
-	},
+	OperationRequestHealth: timeseriesFilters,
+	OperationTimeseries:    timeseriesFilters,
 	OperationDimensions: {
 		"provider": "strings", "model": "strings", "credential_id": "digests",
 		"endpoint_class": "strings", "auth_type": "strings", "service_tier": "strings",
@@ -226,6 +234,9 @@ func (q *Query) Validate() error {
 			return err
 		}
 	} else if !q.Start.IsZero() || !q.End.IsZero() || q.TimeZone != "" {
+		if q.Operation == OperationRequestHealth {
+			q.Start, q.End = q.Start.UTC(), q.End.UTC()
+		}
 		if err := validateRange(q.Start, q.End, q.TimeZone); err != nil {
 			return err
 		}
@@ -262,7 +273,23 @@ func (q *Query) Validate() error {
 		q.Filters[name] = normalized
 	}
 
+	if q.Operation != OperationRequestHealth && (q.Grain != "" || q.Models != nil || q.ForecastHours != nil) {
+		return fmt.Errorf("grain, models, and forecast_hours require request_health")
+	}
 	switch q.Operation {
+	case OperationRequestHealth:
+		if q.Cursor != "" || q.PageSize != 0 || q.BucketWidth != "" || q.Dimension != "" || q.SortBy != "" || q.Window != "" {
+			return fmt.Errorf("request_health does not accept pagination, bucket_width, dimension, sort_by, or window")
+		}
+		if q.Grain != "" && q.Grain != "hour" && q.Grain != "day" {
+			return fmt.Errorf("request_health grain must be hour or day")
+		}
+		if q.Models != nil && (*q.Models < 1 || *q.Models > 20) {
+			return fmt.Errorf("request_health models must be between 1 and 20")
+		}
+		if q.ForecastHours != nil && (*q.ForecastHours < 0 || *q.ForecastHours > 24) {
+			return fmt.Errorf("forecast_hours must be between 0 and 24")
+		}
 	case OperationModelLeaderboard:
 		if q.SchemaVersion != QuerySchemaVersionV2 {
 			return fmt.Errorf("model_leaderboard requires query schema version %d", QuerySchemaVersionV2)
@@ -619,7 +646,7 @@ func decodeStrictValue(raw []byte, target any) error {
 	return requireJSONEOF(decoder)
 }
 
-func requireJSONEOF(decoder *json.Decoder) error {
+func requireJSONEOF(decoder interface{ Decode(any) error }) error {
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {

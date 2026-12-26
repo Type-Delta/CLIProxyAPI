@@ -422,12 +422,12 @@ func (s *Store) s2LegacyModelLeaderboard(ctx context.Context, query model.Query)
 // windows. Unavailable timing and legacy generation_time_ms never produce TPS.
 
 func (s *Store) s2LegacyFactsSelection(ctx context.Context, q model.Query) (readSelection, error) {
-	columns := []string{"requested_at_ns", "succeeded", "input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens", "token_quality", "known_cost_nano", "unpriced_tokens", "generation_time_ms", "outcome"}
+	columns := []string{"requested_at_ns", "succeeded", "input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens", "token_quality", "known_cost_nano", "unpriced_tokens", "generation_time_ms", "outcome", "error_class"}
 	raw, err := s.s2LegacyRawSelection(ctx, q, columns...)
 	if err != nil {
 		return readSelection{}, err
 	}
-	fields := "succeeded,input_tokens,output_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,token_quality,known_cost_nano,unpriced_tokens"
+	fields := "succeeded,input_tokens,output_tokens,reasoning_tokens,cached_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,token_quality,known_cost_nano,unpriced_tokens,error_class"
 	retained, err := s.s2LegacyRetainedSelection(ctx, q, false, "bucket_start_ns", "upstream_attempts", fields)
 	if err != nil {
 		return readSelection{}, err
@@ -488,7 +488,8 @@ func (s *Store) s2LegacySummary(ctx context.Context, query model.Query) (model.S
 		UpstreamAttempts: result.attempts,
 		Succeeded:        result.succeeded,
 		Failed:           result.failed,
-		SuccessRate:      optionalPercentageFixed(result.succeeded, result.attempts, 2),
+		HealthFailed:     result.healthFailed,
+		SuccessRate:      model.HealthSuccessRate(result.attempts, result.succeeded, result.healthFailed),
 		RequestsPerMinute: decimalProductsRatio(
 			result.proxyRequests, int64(time.Minute), int64(query.End.Sub(query.Start)), 1),
 		TokensPerMinute: decimalProductsRatio(

@@ -23,7 +23,7 @@ func (s *Store) r1GroupedSelection(ctx context.Context, q model.Query, dimension
 	}[dimension]
 	retainedExpression := map[string]string{
 		"provider": "provider", "model": "model", "credential": "if(credential_id='','Unknown',credential_id)",
-		"key": "key_id", "endpoint": "endpoint_class", "failure": "if(error_class='','success',error_class)",
+		"key": "key_id", "endpoint": "endpoint_class", "failure": expression,
 		"latency": "latency_bucket", "cache": "cache_class", "service_tier": "if(service_tier='','Unknown',service_tier)",
 		"source": "if(import_batch_id='','native','import')",
 	}[dimension]

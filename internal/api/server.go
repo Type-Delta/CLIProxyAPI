@@ -267,6 +267,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	engine.Use(logging.GinLogrusLogger())
 	engine.Use(logging.CPATraceIDMiddleware())
 	engine.Use(ProxyRequestIDMiddleware())
+	engine.Use(failedRequestRecorderMiddleware(func() bool { return coreusage.TraceCaptureEnabled("cpauk-analytics") }))
 	engine.Use(s.agentDocsDiscoveryMiddleware())
 	engine.Use(s.maxRequestBodyBytesMiddleware())
 

@@ -15,10 +15,12 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 )
 
-const totalsSelect = `COUNT(DISTINCT proxy_request_id), COUNT(*),
+var totalsSelect = `COUNT(DISTINCT proxy_request_id), COUNT(*),
 COALESCE(SUM(CASE WHEN succeeded THEN 1 ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN NOT succeeded AND ` + sqliteHealthFailure + ` THEN 1 ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN succeeded THEN 0 ELSE 1 END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cached_tokens),0),
@@ -36,6 +38,7 @@ type totals struct {
 	attempts        int64
 	succeeded       int64
 	failed          int64
+	healthFailed    int64
 	tokens          model.TokenUsage
 	knownCost       model.NanoUSD
 	unpriced        int64
@@ -53,6 +56,7 @@ type pointState struct {
 	exactCacheRead   int64
 	succeeded        int64
 	failed           int64
+	healthFailed     int64
 }
 
 func (s *SQLiteStore) Summary(ctx context.Context, query model.Query) (model.Summary, error) {
@@ -86,7 +90,8 @@ func (s *SQLiteStore) summaryUncached(ctx context.Context, query model.Query) (m
 		UpstreamAttempts: result.attempts,
 		Succeeded:        result.succeeded,
 		Failed:           result.failed,
-		SuccessRate:      optionalPercentageFixed(result.succeeded, result.attempts, 2),
+		HealthFailed:     result.healthFailed,
+		SuccessRate:      model.HealthSuccessRate(result.attempts, result.succeeded, result.healthFailed),
 		RequestsPerMinute: decimalProductsRatio(
 			result.proxyRequests, int64(time.Minute), int64(query.End.Sub(query.Start)), 1),
 		TokensPerMinute: decimalProductsRatio(
@@ -126,12 +131,12 @@ func (s *SQLiteStore) summaryData(ctx context.Context, query model.Query) (total
 		return totals{}, totals{}, 0, nil, err
 	}
 	statement := `WITH raw AS MATERIALIZED (
-SELECT requested_at_ns,proxy_request_id,succeeded,input_tokens,output_tokens,reasoning_tokens,
+SELECT requested_at_ns,proxy_request_id,succeeded,error_class,input_tokens,output_tokens,reasoning_tokens,
 cached_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,token_quality,known_cost_nano,
 unpriced_tokens,latency_ms,time_to_first_token_ms,generation_time_ms,first_token_latency_ms,provider_latency_ms,outcome
 FROM events ` + rawWhere + `
 ), retained AS MATERIALIZED (
-SELECT succeeded,upstream_attempts,input_tokens,output_tokens,reasoning_tokens,
+SELECT succeeded,error_class,upstream_attempts,input_tokens,output_tokens,reasoning_tokens,
 cached_tokens,cache_read_tokens,cache_creation_tokens,total_tokens,token_quality,known_cost_nano,unpriced_tokens
 FROM rollups ` + rollupWhere + `
 ), raw_totals AS (SELECT ` + totalsSelect + ` FROM raw),
@@ -181,7 +186,7 @@ FROM raw_totals CROSS JOIN retained_totals CROSS JOIN request_count CROSS JOIN t
 }
 
 func totalsScanArguments(result *totals, quality *string) []any {
-	return []any{&result.proxyRequests, &result.attempts, &result.succeeded, &result.failed,
+	return []any{&result.proxyRequests, &result.attempts, &result.succeeded, &result.healthFailed, &result.failed,
 		&result.tokens.Input, &result.tokens.Output, &result.tokens.Reasoning,
 		&result.tokens.Cached, &result.tokens.CacheRead, &result.tokens.CacheCreation,
 		&result.tokens.Total, &result.knownCost, &result.unpriced,
@@ -195,6 +200,7 @@ func (s *SQLiteStore) rollupTotals(ctx context.Context, query model.Query) (tota
 	}
 	statement := `SELECT 0, COALESCE(SUM(upstream_attempts),0),
 COALESCE(SUM(CASE WHEN succeeded THEN upstream_attempts ELSE 0 END),0),
+COALESCE(SUM(CASE WHEN NOT succeeded AND ` + sqliteHealthFailure + ` THEN upstream_attempts ELSE 0 END),0),
 COALESCE(SUM(CASE WHEN succeeded THEN 0 ELSE upstream_attempts END),0),
 COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
 COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cached_tokens),0),
@@ -237,6 +243,7 @@ func addTotals(destination *totals, source totals) {
 	destination.attempts += source.attempts
 	destination.succeeded += source.succeeded
 	destination.failed += source.failed
+	destination.healthFailed += source.healthFailed
 	destination.tokens.Input += source.tokens.Input
 	destination.tokens.Output += source.tokens.Output
 	destination.tokens.Reasoning += source.tokens.Reasoning
@@ -254,7 +261,7 @@ func addTotals(destination *totals, source totals) {
 func scanTotals(row *sql.Row) (totals, error) {
 	var result totals
 	var quality string
-	err := row.Scan(&result.proxyRequests, &result.attempts, &result.succeeded, &result.failed,
+	err := row.Scan(&result.proxyRequests, &result.attempts, &result.succeeded, &result.healthFailed, &result.failed,
 		&result.tokens.Input, &result.tokens.Output, &result.tokens.Reasoning,
 		&result.tokens.Cached, &result.tokens.CacheRead, &result.tokens.CacheCreation,
 		&result.tokens.Total, &result.knownCost, &result.unpriced,
@@ -324,6 +331,7 @@ func (s *SQLiteStore) timeseriesWithOutcomes(ctx context.Context, query model.Qu
 					key := point.Start.UnixNano()
 					state := &pointState{point: point, requests: map[string]struct{}{}, proxyRequests: point.ProxyRequests, proxyRequestsSet: true, quality: point.Tokens.Quality}
 					state.succeeded, state.failed = outcomes[key][0], outcomes[key][1]
+					state.healthFailed = point.HealthFailed
 					points[key] = state
 				}
 				where += " AND NOT (requested_at_ns >= ? AND requested_at_ns < ?)"
@@ -334,7 +342,7 @@ func (s *SQLiteStore) timeseriesWithOutcomes(ctx context.Context, query model.Qu
 	rows, err := s.db.QueryContext(ctx, `SELECT requested_at_ns, proxy_request_id,
 input_tokens, output_tokens, reasoning_tokens, cached_tokens, cache_read_tokens,
 cache_creation_tokens, total_tokens, token_quality, known_cost_nano, unpriced_tokens,
-CASE WHEN outcome = 'canceled' THEN NULL ELSE generation_time_ms END, succeeded
+CASE WHEN outcome = 'canceled' THEN NULL ELSE generation_time_ms END, succeeded,error_class
 FROM events `+where, arguments...)
 	if err != nil {
 		return model.Timeseries{}, nil, fmt.Errorf("query analytics timeseries: %w", err)
@@ -346,7 +354,8 @@ FROM events `+where, arguments...)
 		var input, output, reasoning, cached, cacheRead, cacheCreation, totalTokens, unpriced int64
 		var cost, generation sql.NullInt64
 		var succeeded bool
-		if err := rows.Scan(&requestedNS, &requestID, &input, &output, &reasoning, &cached, &cacheRead, &cacheCreation, &totalTokens, &quality, &cost, &unpriced, &generation, &succeeded); err != nil {
+		var class sql.NullString
+		if err := rows.Scan(&requestedNS, &requestID, &input, &output, &reasoning, &cached, &cacheRead, &cacheCreation, &totalTokens, &quality, &cost, &unpriced, &generation, &succeeded, &class); err != nil {
 			return model.Timeseries{}, nil, fmt.Errorf("scan analytics timeseries row: %w", err)
 		}
 		start, end, err := bucketer.Bounds(time.Unix(0, requestedNS).UTC())
@@ -364,6 +373,9 @@ FROM events `+where, arguments...)
 			state.succeeded++
 		} else {
 			state.failed++
+			if failureclass.CountsAgainstHealth(class.String) {
+				state.healthFailed++
+			}
 		}
 		state.point.Tokens.Input += input
 		state.point.Tokens.Output += output
@@ -490,6 +502,7 @@ func materializedTimeseries(query model.Query, bucketer aggregate.Bucketer, read
 		state.point.UpstreamAttempts += aggregateRow.UpstreamAttempts
 		state.succeeded += aggregateRow.Succeeded
 		state.failed += aggregateRow.Failed
+		state.healthFailed += aggregateRow.HealthFailed
 		state.point.Tokens.Input += aggregateRow.InputTokens
 		state.point.Tokens.Output += aggregateRow.OutputTokens
 		state.point.Tokens.Reasoning += aggregateRow.ReasoningTokens
@@ -577,6 +590,7 @@ func finalizeTimeseries(query model.Query, points map[int64]*pointState) (model.
 		if rate := optionalCacheReadRate(state.exactCacheRead, state.exactCacheInput); rate != nil {
 			state.point.CacheReadRate = *rate
 		}
+		state.point.Succeeded, state.point.Failed, state.point.HealthFailed = state.succeeded, state.failed, state.healthFailed
 		result.Points = append(result.Points, state.point)
 		outcomes[key] = [2]int64{state.succeeded, state.failed}
 	}
@@ -1063,6 +1077,15 @@ func buildWhere(query model.Query) (string, []any, error) {
 		if !ok {
 			return "", nil, fmt.Errorf("unsupported store filter %q", name)
 		}
+		if name == "error_class" {
+			predicate, args, err := sqliteErrorClassFilter(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			clauses = append(clauses, predicate)
+			arguments = append(arguments, args...)
+			continue
+		}
 		var values []any
 		if name == "status_code" {
 			var parsed []int
@@ -1128,6 +1151,15 @@ func buildRollupWhere(query model.Query, startColumn, endColumn string) (string,
 		if !ok {
 			return "", nil, fmt.Errorf("unsupported retained store filter %q", name)
 		}
+		if name == "error_class" {
+			predicate, args, err := sqliteErrorClassFilter(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			clauses = append(clauses, predicate)
+			arguments = append(arguments, args...)
+			continue
+		}
 		var values []any
 		if name == "status_code" {
 			var parsed []int
@@ -1168,7 +1200,7 @@ func inClause(column string, count int) string {
 func dimensionExpression(dimension string) (string, bool) {
 	expressions := map[string]string{
 		"provider": "provider", "model": "model", "credential": "COALESCE(credential_id, 'Unknown')",
-		"key": "key_id", "endpoint": "endpoint_class", "failure": "COALESCE(error_class, 'success')",
+		"key": "key_id", "endpoint": "endpoint_class", "failure": "COALESCE(NULLIF(" + sqliteNormalizedClass + ", ''), 'success')",
 		"latency":      "CASE WHEN latency_ms < 100 THEN '<100ms' WHEN latency_ms < 500 THEN '100-499ms' WHEN latency_ms < 1000 THEN '500-999ms' ELSE '1000ms+' END",
 		"cache":        "CASE WHEN cache_read_tokens > 0 THEN 'cached' ELSE 'uncached' END",
 		"service_tier": "COALESCE(service_tier_used, service_tier_requested, 'Unknown')",
@@ -1363,4 +1395,37 @@ func (s *SQLiteStore) encodeCursor(cursor model.Cursor) (string, error) {
 		return "", fmt.Errorf("cursor codec is not configured")
 	}
 	return s.config.CursorCodec.Encode(cursor)
+}
+
+// SQLite remains the oracle for migrated analytics fixtures. Use the shared
+// mappings while expressing their normalization in SQLite's SQL dialect.
+var sqliteNormalizedClass = func() string {
+	expr := "CASE error_class"
+	for _, legacy := range []string{"rate_limited", "upstream_unavailable", "upstream_rejected", "transport_failure", "auth_unavailable"} {
+		expr += " WHEN '" + legacy + "' THEN '" + failureclass.Normalize(legacy) + "'"
+	}
+	return expr + " ELSE error_class END"
+}()
+
+// The normalized class contains a literal dot after its category.
+var sqliteHealthFailure = "(" + sqliteNormalizedClass + " GLOB 'cpa.*' OR " + sqliteNormalizedClass + " GLOB 'provider.*')"
+
+func sqliteErrorClassFilter(raw json.RawMessage) (string, []any, error) {
+	var values []string
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return "", nil, fmt.Errorf("decode error_class filter: %w", err)
+	}
+	parts := make([]string, 0, len(values))
+	args := make([]any, 0, len(values))
+	for _, value := range values {
+		switch value {
+		case "client", "cpa", "provider", "cached":
+			parts = append(parts, sqliteNormalizedClass+" GLOB ?")
+			args = append(args, value+".*")
+		default:
+			parts = append(parts, sqliteNormalizedClass+" = ?")
+			args = append(args, failureclass.Normalize(value))
+		}
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args, nil
 }

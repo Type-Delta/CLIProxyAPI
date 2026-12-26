@@ -93,3 +93,19 @@ func TestManagerUpdatePreservesRecentRequestsAndTotals(t *testing.T) {
 		t.Fatalf("bucket totals = success=%d failed=%d, want 1/0", successTotal, failedTotal)
 	}
 }
+
+func TestRecentRequestsExposeHealthFailuresSeparately(t *testing.T) {
+	auth := &Auth{}
+	now := time.Now()
+	auth.recordRecentRequestHealth(now, false, false)
+	auth.recordRecentRequestHealth(now, false, true)
+	buckets := auth.RecentRequestsSnapshot(now)
+	var failed, healthFailed int64
+	for _, bucket := range buckets {
+		failed += bucket.Failed
+		healthFailed += bucket.HealthFailed
+	}
+	if failed != 2 || healthFailed != 1 {
+		t.Fatalf("recent failures = failed:%d health_failed:%d, want 2/1", failed, healthFailed)
+	}
+}

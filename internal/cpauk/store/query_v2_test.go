@@ -529,7 +529,7 @@ func TestV2EventsFilterResultErrorAndSourceAndExposeProvenance(t *testing.T) {
 	query.PageSize = 10
 	query.Filters = map[string]json.RawMessage{
 		"result":      json.RawMessage(`"failure"`),
-		"error_class": json.RawMessage(`["rate_limit"]`),
+		"error_class": json.RawMessage(`["provider.rate_limited"]`),
 		"source":      json.RawMessage(`["import"]`),
 	}
 
@@ -601,7 +601,7 @@ func openV2FixtureStore(t *testing.T) (*SQLiteStore, []model.Event) {
 	}
 	t.Cleanup(func() { _ = database.Close(context.Background()) })
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
-	errorClass := "rate_limit"
+	errorClass := "provider.rate_limited"
 	ttft := int64(10)
 	events := []model.Event{
 		v2Event(strings.Repeat("1", 32), strings.Repeat("a", 32), strings.Repeat("d", 64), start.Add(time.Minute), true, nil, 99, 0, ttft, 100),

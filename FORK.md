@@ -4290,6 +4290,32 @@ complete executor package passes.
 
 **Last updated:** 2026-12-23
 
+### DL096 — Failures classified by root cause
+
+Every failed attempt stores an `error_class` of the form `<category>.<subclass>`. The category names who caused the failure: `client`, `cpa`, `provider`, or `cached` (CPA replayed a stored cooldown or last error without contacting the provider). A format refusal by an OAuth safeguard is the client's (`client.safeguard_rejected`); a safeguard that cannot do its check, for example without a reference capture, is CPA's (`cpa.safeguard_failed`). An API key that reached its own CPA limit is also a client failure (`client.key_limit_reached`), because the limit works as configured. `internal/failureclass` is the only classifier. It reads the error envelope and message before the status code, because providers reuse 400 and 429 for quota, billing, account and capacity failures. Once an event has a class of this form, later reads and jobs keep it, since the evidence stored with an event is smaller than what was available when it was recorded. `docs/management-api-v8.md` and `internal/agentdocs/sql.md` list the values and the mapping for older rows.
+
+An inference request that fails before any executor runs (bad key, unknown model, malformed body, key limit) is recorded once, as provider and model `cpa`/`unknown` with the requested model as alias. Requests without a valid key share a budget of 5 events per second with a burst of 100, so a flood of them cannot displace real attempts. Unknown URLs, model lists, token counting and management calls are not recorded.
+
+A startup job reclassifies stored failures once. It saves its position after each acknowledged batch, writes a new row version only when a class changes, and republishes rollups only where all their raw events still exist. Older rollups are normalized when read.
+
+**Implementation evidence:** `internal/failureclass/`, `internal/api/failure_recorder.go`, `sdk/cliproxy/usage/{correlation.go,delivery.go}`, `sdk/api/handlers/{handlers.go,handlers_routing.go}`, `internal/cpauk/collector/sanitizer.go`, `internal/cpauk/model/event_outcome.go`, `internal/cpauk/chstore/{reclassify.go,reclassify_rollups.go}`, `internal/api/analytics_options.go`, and their tests; `internal/api/failure_recorder_server_test.go` runs the real server.
+
+**Recorded validation:** On 2026-12-26, the classifier was replayed over 45 days of failures from a live deployment. A running server with ClickHouse and a scripted upstream stored the expected class for overload, quota, 5xx, rejected credential, broken stream, invalid parameter, unknown model, malformed body and wrong key, one event each.
+
+**Last updated:** 2026-12-26
+
+### DL097 — Request health and its projection
+
+Health is successes divided by successes plus failures caused by CPA or the provider. Client and cached failures are left out of both sides, so a window with only client errors is 100%, and a window without traffic has no value. Raw attempt and failure counts keep their meaning; `health_failed` is reported beside them in analytics responses, credential listings and recent-request buckets. Most Reliable in the model leaderboard uses the same rule.
+
+`GET /v8/management/analytics/request-health`, also available as the `request_health` query operation and to read-only keys, returns zero-filled hourly or daily history per failure class, overall and for the busiest models, with an estimate for up to 24 hours. Overload is projected from the same hours of the last 14 days, scaled by the last 6 hours; other provider classes use a recent average. Series with fewer than 200 eligible attempts in 14 days report `insufficient_data`. The leaderboard accepts any range within raw retention.
+
+**Implementation evidence:** `internal/cpauk/chstore/{request_health.go,request_health_forecast.go,model_leaderboard.go,aggregates.go,activity.go,read_selection.go}`, `internal/cpauk/model/{query.go,result.go}`, `internal/api/handlers/management/{analytics.go,api_key_usage.go,auth_files.go,management_keys.go}`, `sdk/cliproxy/auth/{types.go,conductor_cooldown.go}`, and their tests.
+
+**Recorded validation:** On 2026-12-26, the ClickHouse store suite passes. On 800,000 synthetic events a 7-day health query took 0.70 s; a 90-day leaderboard over 1.6 million took 1.89 s. Backtests put the hourly projection about 12 percentage points off on average, which is why the panel labels it an estimate and shows its range.
+
+**Last updated:** 2026-12-26
+
 ### DL098 — OpenCode Go session header
 
 OpenCode Go expects `x-opencode-session`. CPA sends it on every OpenCode Go request and on no other provider. A configured custom header wins, then the client's own header, then the session the client reported, then CPA's derived session, and last the request ID. Generated values are opaque UUIDs scoped to the caller, so raw session IDs and API keys never leave CPA.

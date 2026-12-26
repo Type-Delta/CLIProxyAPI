@@ -14,6 +14,7 @@ import (
 type apiKeyUsageEntry struct {
 	Success        int64                          `json:"success"`
 	Failed         int64                          `json:"failed"`
+	HealthFailed   int64                          `json:"health_failed"`
 	RecentRequests []coreauth.RecentRequestBucket `json:"recent_requests"`
 }
 
@@ -32,12 +33,14 @@ func mergeRecentRequestBuckets(dst, src []coreauth.RecentRequestBucket) []coreau
 		for i := 0; i < n; i++ {
 			dst[i].Success += src[i].Success
 			dst[i].Failed += src[i].Failed
+			dst[i].HealthFailed += src[i].HealthFailed
 		}
 		return dst
 	}
 	for i := range dst {
 		dst[i].Success += src[i].Success
 		dst[i].Failed += src[i].Failed
+		dst[i].HealthFailed += src[i].HealthFailed
 	}
 	return dst
 }
@@ -122,6 +125,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 		if existing, exists := providerBucket[compositeKey]; exists {
 			existing.Success += auth.Success
 			existing.Failed += auth.Failed
+			existing.HealthFailed += auth.HealthFailed
 			existing.RecentRequests = mergeRecentRequestBuckets(existing.RecentRequests, recent)
 			providerBucket[compositeKey] = existing
 			continue
@@ -129,6 +133,7 @@ func (h *Handler) GetAPIKeyUsage(c *gin.Context) {
 		providerBucket[compositeKey] = apiKeyUsageEntry{
 			Success:        auth.Success,
 			Failed:         auth.Failed,
+			HealthFailed:   auth.HealthFailed,
 			RecentRequests: recent,
 		}
 	}

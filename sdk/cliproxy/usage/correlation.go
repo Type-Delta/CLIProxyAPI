@@ -24,6 +24,14 @@ const (
 )
 
 type proxyRequestIDContextKey struct{}
+type proxyRequestEventStateContextKey struct{}
+
+// proxyRequestEventState is shared by every context derived from one inbound
+// request, including execution contexts rebuilt on a fresh parent.
+type proxyRequestEventState struct {
+	recorded       atomic.Bool
+	requestedModel atomic.Pointer[string]
+}
 
 var fallbackRequestIDCounter atomic.Uint64
 
@@ -66,6 +74,9 @@ func WithProxyRequestID(ctx context.Context, requestID string) context.Context {
 	if !ValidProxyRequestID(requestID) {
 		return ctx
 	}
+	if _, ok := ctx.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState); !ok {
+		ctx = context.WithValue(ctx, proxyRequestEventStateContextKey{}, &proxyRequestEventState{})
+	}
 	return context.WithValue(ctx, proxyRequestIDContextKey{}, requestID)
 }
 
@@ -92,6 +103,72 @@ func EnsureProxyRequestID(ctx context.Context) (context.Context, string) {
 	}
 	requestID := NewProxyRequestID()
 	return WithProxyRequestID(ctx, requestID), requestID
+}
+
+// InheritProxyRequest carries the proxy request ID and its shared event state
+// from source into a context built on a fresh parent.
+func InheritProxyRequest(ctx, source context.Context) context.Context {
+	if source == nil {
+		return ctx
+	}
+	requestID := ProxyRequestIDFromContext(source)
+	if requestID == "" {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if state, ok := source.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState); ok {
+		ctx = context.WithValue(ctx, proxyRequestEventStateContextKey{}, state)
+	}
+	return WithProxyRequestID(ctx, requestID)
+}
+
+// NoteRequestedModel remembers the client-requested model for a failure that
+// is recorded after the handler returns.
+func NoteRequestedModel(ctx context.Context, model string) {
+	if ctx == nil || model == "" {
+		return
+	}
+	if state, ok := ctx.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState); ok {
+		state.requestedModel.Store(&model)
+	}
+}
+
+// NotedRequestedModel returns the model stored by NoteRequestedModel.
+func NotedRequestedModel(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if state, ok := ctx.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState); ok {
+		if model := state.requestedModel.Load(); model != nil {
+			return *model
+		}
+	}
+	return ""
+}
+
+// TryMarkProxyRequestRecorded reserves the single analytics event slot for one
+// inbound proxy request. It is set before publication enters any asynchronous
+// delivery queue, so a response-finalization fallback cannot race an executor.
+func TryMarkProxyRequestRecorded(ctx context.Context) bool {
+	if ctx == nil || ProxyRequestIDFromContext(ctx) == "" {
+		return false
+	}
+	state, _ := ctx.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState)
+	if state == nil {
+		return false
+	}
+	return state.recorded.CompareAndSwap(false, true)
+}
+
+// ProxyRequestRecorded reports whether an event slot has already been reserved.
+func ProxyRequestRecorded(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	state, _ := ctx.Value(proxyRequestEventStateContextKey{}).(*proxyRequestEventState)
+	return state != nil && state.recorded.Load()
 }
 
 // normalizeExecutionIDs fills the per-attempt execution ID and the inbound

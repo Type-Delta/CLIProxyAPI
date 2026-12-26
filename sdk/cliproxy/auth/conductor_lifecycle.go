@@ -624,6 +624,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	auth.Success = existing.Success
 	auth.Failed = existing.Failed
+	auth.HealthFailed = existing.HealthFailed
 	auth.recentRequests = existing.recentRequests
 	auth.antigravityEnumRegistration = existing.antigravityEnumRegistration
 	auth.antigravityEnumRegistrationID = existing.antigravityEnumRegistrationID

@@ -2,7 +2,6 @@ package chstore
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -10,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 )
 
 // readSelection is a parameterized SELECT. Callers hold s.mu and may wrap SQL
@@ -277,7 +278,7 @@ func (s *Store) validateRetainedRange(ctx context.Context, q model.Query) error 
 	if overlapping > 0 && zone != q.TimeZone {
 		return RetainedTimeZoneError{StorageTimeZone: zone, QueryTimeZone: q.TimeZone, BucketWidth: q.BucketWidth}
 	}
-	if overlapping > 0 && q.Operation == model.OperationTimeseries {
+	if overlapping > 0 && (q.Operation == model.OperationTimeseries || q.Operation == model.OperationRequestHealth) {
 		rows, err := s.db.Conn().Query(ctx, "SELECT DISTINCT grain FROM ("+selected.SQL+") WHERE bucket_start_ns<? AND bucket_end_ns>? ORDER BY grain", append(selected.Args, q.End.UnixNano(), q.Start.UnixNano())...)
 		if err != nil {
 			return err
@@ -388,6 +389,15 @@ func buildWhere(query model.Query) (string, []any, error) {
 		if !ok {
 			return "", nil, fmt.Errorf("unsupported store filter %q", name)
 		}
+		if name == "error_class" {
+			predicate, args, err := errorClassFilter(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			clauses = append(clauses, predicate)
+			arguments = append(arguments, args...)
+			continue
+		}
 		var values []any
 		if name == "status_code" {
 			var parsed []int
@@ -453,6 +463,15 @@ func buildRollupWhere(query model.Query, startColumn, endColumn string) (string,
 		if !ok {
 			return "", nil, fmt.Errorf("unsupported retained store filter %q", name)
 		}
+		if name == "error_class" {
+			predicate, args, err := errorClassFilter(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			clauses = append(clauses, predicate)
+			arguments = append(arguments, args...)
+			continue
+		}
 		var values []any
 		if name == "status_code" {
 			var parsed []int
@@ -493,7 +512,7 @@ func inClause(column string, count int) string {
 func dimensionExpression(dimension string) (string, bool) {
 	expressions := map[string]string{
 		"provider": "provider", "model": "model", "credential": "COALESCE(credential_id, 'Unknown')",
-		"key": "key_id", "endpoint": "endpoint_class", "failure": "COALESCE(error_class, 'success')",
+		"key": "key_id", "endpoint": "endpoint_class", "failure": "coalesce(nullIf(" + failureclass.SQL("error_class") + ",''),'success')",
 		"latency":      "CASE WHEN latency_ms < 100 THEN '<100ms' WHEN latency_ms < 500 THEN '100-499ms' WHEN latency_ms < 1000 THEN '500-999ms' ELSE '1000ms+' END",
 		"cache":        "CASE WHEN cache_read_tokens > 0 THEN 'cached' ELSE 'uncached' END",
 		"service_tier": "COALESCE(service_tier_used, service_tier_requested, 'Unknown')",
@@ -501,4 +520,27 @@ func dimensionExpression(dimension string) (string, bool) {
 	}
 	expression, ok := expressions[dimension]
 	return expression, ok
+}
+
+// Match either a normalized class or its category. Legacy filter values still
+// resolve to their replacement class.
+func errorClassFilter(raw json.RawMessage) (string, []any, error) {
+	var values []string
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return "", nil, fmt.Errorf("decode error_class filter: %w", err)
+	}
+	expr := failureclass.SQL("error_class")
+	parts := make([]string, 0, len(values))
+	args := make([]any, 0, len(values))
+	for _, value := range values {
+		switch value {
+		case "client", "cpa", "provider", "cached":
+			parts = append(parts, "startsWith("+expr+", ?)")
+			args = append(args, value+".")
+		default:
+			parts = append(parts, expr+" = ?")
+			args = append(args, failureclass.Normalize(value))
+		}
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args, nil
 }
