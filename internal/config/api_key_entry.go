@@ -442,7 +442,7 @@ func WeakAPIKeyIndexes(entries []APIKeyEntry) []int {
 // config index without copying key material into logs or responses.
 func IsWeakAPIKey(raw string) bool {
 	key := strings.TrimSpace(raw)
-	if key == "" {
+	if key == "" || IsManagedAPIKey(key) {
 		return false
 	}
 	if len(key) < 24 {
@@ -558,14 +558,15 @@ func cloneAPIKeyYAMLNode(node *yaml.Node) *yaml.Node {
 	return &clone
 }
 
-// APIKeyStrings returns just the key strings, in order, trimmed, skipping empties.
+// APIKeyStrings returns the keys clients can authenticate with, in order and
+// trimmed. It skips empty and CPA-managed entries, whose names are not secrets.
 func (c *SDKConfig) APIKeyStrings() []string {
 	if c == nil {
 		return nil
 	}
 	keys := make([]string, 0, len(c.APIKeys))
 	for _, entry := range c.APIKeys {
-		if key := strings.TrimSpace(entry.Key); key != "" {
+		if key := strings.TrimSpace(entry.Key); key != "" && !IsManagedAPIKey(key) {
 			keys = append(keys, key)
 		}
 	}

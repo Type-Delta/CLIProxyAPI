@@ -66,7 +66,7 @@ func TestWeightedSchedulerAndLegacyShareCredits(t *testing.T) {
 						t.Fatal(errRegister)
 					}
 				}
-				if !manager.useSchedulerFastPath() {
+				if !manager.useSchedulerFastPath("") {
 					t.Fatal("bare weighted routing must retain the scheduler fast path")
 				}
 				// Normalize the four entrypoints to verify accounting across boundaries.

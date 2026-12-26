@@ -3893,6 +3893,28 @@ timeout` after about 300 seconds. The regression test connects with `read_timeou
 
 **Last updated:** 2026-12-15
 
+### DL100 — Scheduled model benchmarks
+
+CPA schedules coding benchmarks against the models it serves and records scores, cost, tokens and time, so an operator can tell a model regression from noise. `internal/cpauk/benchmark` owns settings, the schedule, the task queue, drop checks and history in `benchmarks.json` beside the analytics state. A separate `cmd/benchmark-runner` polls `/v8/benchmark-runner/{poll,report}` with its own token and runs MarginLab's pinned suite with the vendor's official CLI in Docker. Task usage is read back from analytics by key and session.
+
+The client key list gains one CPA-managed entry, `cpa-managed:benchmark`. Its fixed name gives it a stable key ID in every feature that reads the list, and `APIKeyStrings` leaves it out so it never authenticates. The config access provider resolves the temporary value CPA issues for each run to that entry, which keeps the request on the ordinary native-key path. Management rejects changes to the entry's value. Telemetry masks the temporary value, and request logging skips the runner routes.
+
+`Manager.SetClientKeyRule` lets one client key's requests reject credentials. The benchmark uses it for the operator's exclusions and for each target's providers. A rejection is enforced in selection and continuity checks and no routing layer can override it; only that key's requests leave the scheduler fast path, and only while the rule rejects something. Routing traces record it as a built-in rule (`RuleTrace.Builtin`, `Index` -1) with the rejected candidates in `RuleTrace.Rejects` and `rule` as their `Candidate.Gate`; any policy that also rules out a candidate is reported first.
+
+Before handing out a task, CPA asks the routing dry run whether a credential allowed for that model would accept it. A model without one for two minutes has its remaining tasks marked `no_credential` at every effort; short cooldowns and full load limits only wait. For Codex tasks the runner reads the CPA catalog row Codex will use, stops when it is missing, and disables hosted web search when `supports_search_tool` is false.
+
+The runner fixes each run's CLI versions on disk, so a restart does not mix versions, and keeps polling while a result report is retried. Replacing the runner token also ends the current temporary key. CPA keeps the newest 200 runs.
+
+Home mode does not run benchmarks. Operator documentation is in `docs/benchmarks.md`.
+
+**Implementation evidence:** `internal/cpauk/benchmark/`, `cmd/benchmark-runner/`, `internal/api/handlers/management/benchmarks.go`, `internal/config/managed_api_key.go`, `internal/access/config_access/provider.go`, `sdk/cliproxy/auth/client_key_rule.go`, `sdk/cliproxy/auth/routing_trace.go`, and their tests.
+
+**Recorded validation:** The benchmark engine, runner, config, access, client-key rule and management API tests pass. A full run on a local CPA with production-backed providers completed one SWE-Bench Pro task each for `gpt-6.2-sol` (Codex CLI 0.180.0) and `claude-opus-5-6` (Claude Code 2.1.358): both passed, usage was recorded under the stable key ID, and the key was disabled when the run ended. Antigravity CLI 1.6.4 passed the same task with `gemini-4-hydrogen` using the runner's generated configuration directly against a CPA with Antigravity OAuth, outside a managed run. In a managed run whose upstream rejected every Gemini request, all three tries were recorded as invalid `provider_error` and none was scored. A successful Antigravity task inside a managed run has not been recorded.
+
+With a stand-in provider, a request with the benchmark key used the only allowed credential, and its stored event named the benchmark rule and both rejected credentials. On a local CPA, a model without credentials was skipped at both efforts after two minutes without a try, and the next model started. Codex CLI 0.180.0 with the runner's provider settings fetched the CPA catalog before its first request for `gpt-6.2-sol` and `glm-5.3-flash`. No full benchmark task has been recorded for a model outside the GPT, Claude and Gemini families.
+
+**Last updated:** 2026-12-27
+
 ## Sync Checklist
 
 Project-specific checks every upstream sync runs, in addition to the full test suite, lint, typecheck, builds, and a smoke test of upstream and fork features.

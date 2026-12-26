@@ -672,7 +672,7 @@ func shouldLogRequest(path string) bool {
 	if path == "/v1/files" {
 		return false
 	}
-	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") ||
+	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/v8/benchmark-runner") || strings.HasPrefix(path, "/management") ||
 		path == "/v0/analytics/viewer" || strings.HasPrefix(path, "/v0/analytics/viewer/") {
 		return false
 	}

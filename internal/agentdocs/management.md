@@ -136,6 +136,16 @@ ascending.
 | `POST /v8/management/analytics/repairs` | Start repair or retry intake | JSON `kind`: `integrity_check`, `checkpoint`, `reindex`, `retry_intake`, `abandon_legacy_import` with `reason`, or `start_new_identity_epoch` with `confirmed`, `archive_path` |
 | `GET /v8/management/analytics/jobs/:job_id` | Read maintenance job state | Path `job_id` |
 | `DELETE /v8/management/analytics/jobs/:job_id` | Cancel maintenance job | Path `job_id`; 204 on success |
+| `GET /v8/management/analytics/benchmarks` | Read benchmark settings, progress, runner and key state | No params |
+| `GET /v8/management/analytics/benchmarks/results` | Read scores per run, drop checks and public scores | No params |
+| `GET /v8/management/analytics/benchmarks/logs` | List task tries, newest first | Optional `set_id`, `target_id`, `result` (`pass`, `fail`, `invalid`, `running`, `retried`), `page`, `page_size` up to 200 |
+| `GET /v8/management/analytics/benchmarks/models` | List models that can be benchmarked and their providers | No params |
+| `PUT /v8/management/analytics/benchmarks/settings` | Replace benchmark settings | JSON with every field returned under `settings`; each entry in `models` has `model`, `providers` (empty lets CPA choose), `efforts` and `scheduled` |
+| `POST /v8/management/analytics/benchmarks/run` | Start a run now; it spends real model usage | JSON `target_ids`; empty runs every model |
+| `POST /v8/management/analytics/benchmarks/pause` | Stop starting tasks and scheduled runs; running tasks finish | No body |
+| `POST /v8/management/analytics/benchmarks/resume` | Continue after a pause | No body |
+| `POST /v8/management/analytics/benchmarks/cancel` | Stop the current run and disable its key | `{"set_id":""}`; a set ID must match the running one |
+| `POST /v8/management/analytics/benchmarks/runner-token` | Replace the runner token | No body; token returned once |
 | `POST /v8/management/analytics/viewers` | Create scoped viewer credential | JSON `key_id`, `allowed_views`, `expires_at`, optional `label`; credential returned once |
 | `GET /v8/management/analytics/viewers` | List viewer metadata | No params |
 | `DELETE /v8/management/analytics/viewers/:id` | Revoke viewer | Path `id` |

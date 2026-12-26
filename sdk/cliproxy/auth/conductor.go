@@ -340,6 +340,9 @@ type Manager struct {
 	// It is initialized in NewManager; never Load() before first Store().
 	runtimeConfig atomic.Value
 
+	// clientKeyRules rejects credentials for one client key.
+	clientKeyRules atomic.Pointer[clientKeyRuleSource]
+
 	// routingRules is published separately so rule-only reloads preserve selector state.
 	routingRules atomic.Pointer[routingSnapshot]
 

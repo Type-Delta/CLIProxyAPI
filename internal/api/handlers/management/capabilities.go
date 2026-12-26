@@ -32,6 +32,7 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	}
 	h.mu.Lock()
 	capabilities.ViewerV1 = h.analyticsViewerAvailable
+	capabilities.BenchmarksV1 = h.benchmarks != nil
 	h.mu.Unlock()
 	setAnalyticsNoStore(c)
 	c.JSON(http.StatusOK, managementCapabilities{

@@ -596,7 +596,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		}
 		lastErr = keepPreferredCandidateError(lastErr, errExec)
 		if upstreamAttempted && m.isCodexAttemptFailure(errExec, roundAttempted) {
-			eligibility := authSelectionEligibilityForRequest(ctx, opts)
+			eligibility := m.keyEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
 				isPositiveQuotaRejectionError(errExec) {
@@ -993,7 +993,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			cliproxyexecutor.NotifyContinuityWaitEnd(ctx)
 		}
 		if upstreamAttempted && m.isCodexAttemptFailure(errStream, roundAttempted) {
-			eligibility := authSelectionEligibilityForRequest(ctx, opts)
+			eligibility := m.keyEligibilityForRequest(ctx, opts)
 			pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 			if _, okContinuity := m.canRunCodexContinuity(ctx, normalized); okContinuity &&
 				isPositiveQuotaRejectionError(errStream) {

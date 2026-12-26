@@ -20,6 +20,8 @@ type routingCapture struct {
 	indexes     map[string]int
 	eligibility authSelectionEligibility
 	headers     http.Header
+	// keyRejects lists the candidates eligibility.keyRule rejects.
+	keyRejects []int
 }
 
 func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (context.Context, *routingCapture) {
@@ -79,8 +81,7 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 	}
 	eligibility := m.eligibilityForRequest(ctx, opts, model)
 	capture.eligibility = eligibility
-	withoutReserve := eligibility
-	withoutReserve.quotaReserve = nil
+	gateOnly := eligibility.withoutRules()
 	defaultRetry := m.retrySettingsDefault()
 	if snapshot, ok := ctx.Value(routingRetryDefaultKey{}).(int); ok {
 		defaultRetry = snapshot
@@ -107,7 +108,7 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			c.Gate = routing.GateDisabled
 		case pin != "" && a.ID != pin:
 			c.Gate = routing.GatePinned
-		case !withoutReserve.allows(a, model):
+		case !gateOnly.allows(a, model):
 			c.Gate = routing.GatePolicy
 		case strings.TrimSpace(model) != "" && !m.authSupportsRouteModel(reg, a, model):
 			c.Gate = routing.GateUnsupported
@@ -133,6 +134,9 @@ func (m *Manager) beginRoutingCapture(ctx context.Context, providers []string, m
 			c.Gate = routing.GateTried
 		case m.loadLimitBlockedLocked(a):
 			c.Gate = routing.GateLoadLimit
+		}
+		if eligibility.keyRule.rejects(a) {
+			capture.keyRejects = append(capture.keyRejects, len(trace.Candidates))
 		}
 		capture.indexes[c.ID] = len(trace.Candidates)
 		trace.Candidates = append(trace.Candidates, c)
@@ -196,6 +200,7 @@ func finishRoutingCapture(ctx context.Context, capture *routingCapture, selected
 			}
 		}
 	}
+	capture.addClientKeyRule()
 	routing.HolderFromContext(ctx).Set(t)
 }
 
@@ -250,14 +255,12 @@ func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model st
 	blocked, reason, until := isAuthBlockedForModelForRequest(ctx, auth, m.selectionModelForAuth(auth, model), now, c.headers)
 	expiresAt, hasExpiry := auth.AccessTokenExpirationTimeForRequest(ctx, c.headers)
 	expired := hasExpiry && !expiresAt.IsZero() && !expiresAt.After(now)
-	withoutReserve := c.eligibility
-	withoutReserve.quotaReserve = nil
 	switch {
 	case auth.Disabled || reason == blockReasonDisabled:
 		candidate.Gate = routing.GateDisabled
 	case strings.TrimSpace(model) != "" && !m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, model):
 		candidate.Gate = routing.GateUnsupported
-	case !allow(auth, model) && !withoutReserve.allows(auth, model):
+	case !allow(auth, model) && !c.eligibility.withoutRules().allows(auth, model):
 		candidate.Gate = routing.GatePolicy
 	case hasUnauthorizedAuthFailure(auth) || expired:
 		candidate.Gate = routing.GateUnauthorized
@@ -276,13 +279,24 @@ func captureRevalidatedGate(ctx context.Context, id string, auth *Auth, model st
 	}
 }
 
+// withoutRules keeps only the policy checks, so a trace can name what rejected a candidate.
+func (e authSelectionEligibility) withoutRules() authSelectionEligibility {
+	e.keyRule, e.quotaReserve = nil, nil
+	return e
+}
+
 // setRejectedGate records why eligibility rejects a candidate. The quota reserve is
-// named only when it is the sole reason, because a policy outlasts the reserve's reset.
+// named only when it is the sole reason, because a policy or rule outlasts its reset.
 func (e authSelectionEligibility) setRejectedGate(candidate *routing.Candidate, auth *Auth, model string) {
 	candidate.Gate = routing.GatePolicy
-	withoutReserve := e
-	withoutReserve.quotaReserve = nil
-	if e.quotaReserve == nil || !withoutReserve.allows(auth, model) {
+	if !e.withoutRules().allows(auth, model) {
+		return
+	}
+	if e.keyRule.rejects(auth) {
+		candidate.Gate = routing.GateRule
+		return
+	}
+	if e.quotaReserve == nil {
 		return
 	}
 	if until, held := e.quotaReserve.quotaReserveHeldUntil(auth, e.clientKeyID, e.requestModel); held {

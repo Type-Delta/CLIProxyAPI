@@ -4,10 +4,35 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
+
+// ManagedKeyResolver maps a CPA-issued temporary key to its managed entry's name.
+type ManagedKeyResolver func(token string) (principal string, ok bool)
+
+var managedKeyResolver atomic.Pointer[ManagedKeyResolver]
+
+// SetManagedKeyResolver installs the resolver used for CPA-managed client keys.
+// The resolved name becomes the request's principal, so the request is treated
+// like any other configured key.
+func SetManagedKeyResolver(resolver ManagedKeyResolver) {
+	if resolver == nil {
+		managedKeyResolver.Store(nil)
+		return
+	}
+	managedKeyResolver.Store(&resolver)
+}
+
+func resolveManagedKey(token string) (string, bool) {
+	resolver := managedKeyResolver.Load()
+	if resolver == nil {
+		return "", false
+	}
+	return (*resolver)(token)
+}
 
 // Register ensures the config-access provider is available to the access manager.
 func Register(cfg *sdkconfig.SDKConfig) {
@@ -89,10 +114,15 @@ func (p *provider) Authenticate(_ context.Context, r *http.Request) (*sdkaccess.
 		if candidate.value == "" {
 			continue
 		}
-		if _, ok := p.keys[candidate.value]; ok {
+		principal := candidate.value
+		_, ok := p.keys[candidate.value]
+		if !ok {
+			principal, ok = resolveManagedKey(candidate.value)
+		}
+		if ok {
 			return &sdkaccess.Result{
 				Provider:  p.Identifier(),
-				Principal: candidate.value,
+				Principal: principal,
 				Metadata: map[string]string{
 					"source": candidate.source,
 				},

@@ -1,0 +1,319 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	keyPlaceholder = "cpa-benchmark-key"
+	// keptRuns is how many finished task logs stay on disk for debugging.
+	keptRuns  = 50
+	stopGrace = 30 * time.Second
+)
+
+// keyVariables are the variables the official CLIs read their API key from.
+var keyVariables = []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"}
+
+type task struct {
+	assignment benchmark.Assignment
+	cliVersion string
+	key        string
+	cpaURL     string
+	// noWebSearch turns off Codex's hosted search for a model that lacks it.
+	noWebSearch bool
+}
+
+// execute runs one task in its own container and reads the graded result.
+func (t *tools) execute(ctx context.Context, item task) report {
+	result := report{Lease: item.assignment.Lease, Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
+	id := strings.ReplaceAll(item.assignment.Lease, ":", "-")
+	directory := filepath.Join(t.workDir, "runs", id)
+	secrets, err := os.MkdirTemp(t.secretsDir(), "task-*")
+	if err != nil {
+		log.WithError(err).Error("failed to create a private directory")
+		return result
+	}
+	defer func() {
+		_ = os.RemoveAll(secrets)
+		cleanup, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		t.removeContainers(cleanup, id)
+		t.pruneRuns()
+	}()
+	if item.assignment.Harness == benchmark.HarnessCodex {
+		item.noWebSearch, err = codexLacksWebSearch(ctx, item)
+	}
+	// A task that ignores its own time limit is killed a little later.
+	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+5*time.Minute)
+	defer cancel()
+	if err == nil {
+		err = t.run(limited, item, id, directory, secrets)
+	}
+	if errors.Is(limited.Err(), context.DeadlineExceeded) {
+		result.Reason = benchmark.ReasonTimeout
+	}
+	if err != nil {
+		log.WithError(err).WithField("lease", item.assignment.Lease).Warn("benchmark tool returned an error")
+	}
+	if ctx.Err() == nil {
+		readResult(filepath.Join(directory, "output"), item.assignment.Harness, &result)
+	}
+	return result
+}
+
+func (t *tools) run(ctx context.Context, item task, id, directory, secrets string) error {
+	assignment := item.assignment
+	if assignment.Case != filepath.Base(assignment.Case) || strings.HasPrefix(assignment.Case, ".") {
+		return fmt.Errorf("invalid task name %q", assignment.Case)
+	}
+	if err := os.RemoveAll(directory); err != nil {
+		return err
+	}
+	suite := filepath.Join(directory, "suite")
+	if err := os.CopyFS(filepath.Join(suite, "cases", assignment.Case), os.DirFS(filepath.Join(t.suite, "cases", assignment.Case))); err != nil {
+		return fmt.Errorf("copy task: %w", err)
+	}
+	preamble, err := os.ReadFile(filepath.Join(t.suite, "preamble-prompt.md"))
+	if err != nil {
+		return fmt.Errorf("read preamble: %w", err)
+	}
+	agent := filepath.Join(directory, "agent")
+	if err = os.MkdirAll(agent, 0o700); err != nil {
+		return err
+	}
+	definition, err := filepath.Rel(agent, filepath.Join(t.evals, "configs", "agent-definitions", string(assignment.Harness)))
+	if err != nil {
+		return err
+	}
+	config, err := agentConfig(item, filepath.ToSlash(definition))
+	if err != nil {
+		return err
+	}
+	keyFile := filepath.Join(secrets, "key")
+	files := map[string]string{
+		filepath.Join(suite, "preamble-prompt.md"): string(preamble),
+		filepath.Join(suite, "suite.toml"):         fmt.Sprintf("kind = \"test_suite\"\nname = %q\ncases = [%q]\n", suiteName, assignment.Case),
+		filepath.Join(agent, "config.toml"):        config,
+		filepath.Join(directory, "eval.toml"): fmt.Sprintf("kind = \"eval_config\"\nname = \"cpa\"\nmax_concurrency = 1\nfail_fast = false\nsamples_per_case = 1\ninstance_timeout_seconds = %d\n",
+			assignment.TimeoutSeconds),
+		keyFile: item.key,
+	}
+	for path, content := range files {
+		if err = os.WriteFile(path, []byte(content), 0o600); err != nil {
+			return err
+		}
+	}
+	arguments := []string{"run", "--suite", suite, "--agent-config", agent, "--eval", filepath.Join(directory, "eval.toml"),
+		"--output", filepath.Join(directory, "output"), "--docker-binary", t.docker, "--non-interactive"}
+	if assignment.Harness == benchmark.HarnessAntigravity {
+		arguments = append(arguments, "--agent-env", "GOOGLE_GEMINI_BASE_URL="+item.cpaURL)
+	}
+	command := exec.CommandContext(ctx, t.margin, arguments...)
+	command.Cancel = func() error { return command.Process.Signal(syscall.SIGTERM) }
+	command.WaitDelay = stopGrace
+	logFile, err := os.OpenFile(filepath.Join(directory, "margin.log"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = logFile.Close() }()
+	command.Stdout, command.Stderr = logFile, logFile
+	command.Dir = directory
+	command.Env = []string{"HOME=" + filepath.Join(t.workDir, "home"), "PATH=" + os.Getenv("PATH"),
+		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile}
+	for _, name := range []string{"DOCKER_HOST", "DOCKER_DEFAULT_PLATFORM"} {
+		if value := os.Getenv(name); value != "" {
+			command.Env = append(command.Env, name+"="+value)
+		}
+	}
+	for _, name := range keyVariables {
+		command.Env = append(command.Env, name+"="+keyPlaceholder)
+	}
+	return command.Run()
+}
+
+// codexLacksWebSearch reads the model's row in the catalog Codex loads from CPA. A
+// missing row is an error: Codex would fall back to generic instructions and limits
+// without saying so, and the score would not reflect the model.
+func codexLacksWebSearch(ctx context.Context, item task) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	address := item.cpaURL + "/v1/models?client_version=" + url.QueryEscape(item.cliVersion)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return false, err
+	}
+	request.Header.Set("Authorization", "Bearer "+item.key)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return false, fmt.Errorf("read CPA's Codex catalog: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("read CPA's Codex catalog: HTTP %d", response.StatusCode)
+	}
+	var catalog struct {
+		Models []struct {
+			Slug               string `json:"slug"`
+			SupportsSearchTool *bool  `json:"supports_search_tool"`
+		} `json:"models"`
+	}
+	if err = json.NewDecoder(io.LimitReader(response.Body, 64<<20)).Decode(&catalog); err != nil {
+		return false, fmt.Errorf("decode CPA's Codex catalog: %w", err)
+	}
+	for _, model := range catalog.Models {
+		if model.Slug == item.assignment.Model {
+			return model.SupportsSearchTool != nil && !*model.SupportsSearchTool, nil
+		}
+	}
+	return false, fmt.Errorf("CPA's Codex catalog does not list %q", item.assignment.Model)
+}
+
+// agentConfig points each official CLI at CPA. Names and versions are quoted, so
+// values from CPA cannot add settings.
+func agentConfig(item task, definition string) (string, error) {
+	assignment := item.assignment
+	model, effort := assignment.Model, assignment.Effort
+	header := fmt.Sprintf("kind = \"agent_config\"\nname = \"cpa\"\ndefinition = %s\nmode = \"direct\"\n\n[input]\n", tomlString(definition))
+	version := tomlString(item.cliVersion)
+	switch assignment.Harness {
+	case benchmark.HarnessCodex:
+		search := ""
+		if item.noWebSearch {
+			search = `web_search = "disabled"`
+		}
+		config := strings.Join([]string{
+			"model = " + tomlString(model),
+			"model_reasoning_effort = " + tomlString(effort),
+			`approval_policy = "never"`,
+			`sandbox_mode = "workspace-write"`,
+			`model_provider = "cpa"`,
+			search,
+			"",
+			"[model_providers.cpa]",
+			`name = "CLIProxyAPI"`,
+			"base_url = " + tomlString(item.cpaURL+"/v1"),
+			`wire_api = "responses"`,
+			`http_headers = { "x-openai-actor-authorization" = "cpa" }`,
+			// auth.command, unlike env_key, makes Codex load CPA's model catalog.
+			`auth = { command = "sh", args = ["-c", "printf %s \"$OPENAI_API_KEY\""] }`,
+			"",
+		}, "\n")
+		return header + "codex_version = " + version + "\nstartup_args = []\nrun_args = []\nconfig_toml = " + tomlString(config) + "\n", nil
+	case benchmark.HarnessClaude:
+		settings, err := json.Marshal(map[string]any{"model": model, "effortLevel": effort, "permissionMode": "acceptEdits",
+			"env": map[string]string{"ANTHROPIC_BASE_URL": item.cpaURL}})
+		if err != nil {
+			return "", err
+		}
+		return header + "claude_version = " + version + fmt.Sprintf("\nstartup_args = [\"--model\", %s, \"--effort\", %s]\nrun_args = []\nsettings_json = %s\n",
+			tomlString(model), tomlString(effort), tomlString(string(settings))), nil
+	case benchmark.HarnessAntigravity:
+		// Antigravity names the effort inside the model ID.
+		for _, level := range benchmark.Efforts {
+			model = strings.TrimSuffix(model, "-"+level)
+		}
+		model += "-" + effort
+		return header + "agy_version = " + version + "\nstartup_args = []\nrun_args = []\nmodel = " + tomlString(model) + "\nsettings_json = \"{}\"\n", nil
+	default:
+		return "", fmt.Errorf("unsupported harness %q", assignment.Harness)
+	}
+}
+
+// tomlString quotes a basic TOML string. JSON escapes are a subset of TOML's.
+func tomlString(value string) string {
+	data, _ := json.Marshal(value)
+	return string(data)
+}
+
+func readResult(output string, harness benchmark.Harness, result *report) {
+	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "result.json"))
+	if err != nil || len(paths) != 1 {
+		return
+	}
+	var graded struct {
+		FinalState         string    `json:"final_state"`
+		InfraFailureReason string    `json:"infra_failure_reason"`
+		InstalledVersion   string    `json:"installed_version"`
+		AgentStartedAt     time.Time `json:"agent_started_at"`
+		AgentEndedAt       time.Time `json:"agent_ended_at"`
+	}
+	if data, errRead := os.ReadFile(paths[0]); errRead != nil || json.Unmarshal(data, &graded) != nil {
+		return
+	}
+	result.CLIVersion = cleanVersion(graded.InstalledVersion)
+	if duration := graded.AgentEndedAt.Sub(graded.AgentStartedAt); !graded.AgentStartedAt.IsZero() && duration > 0 {
+		result.AgentMS = duration.Milliseconds()
+	}
+	var trajectory struct {
+		SessionID string `json:"session_id"`
+	}
+	if data, errRead := os.ReadFile(filepath.Join(filepath.Dir(paths[0]), "trajectory.json")); errRead == nil &&
+		json.Unmarshal(data, &trajectory) == nil && trajectory.SessionID != "" && sessionPrefix[harness] != "" {
+		result.SessionID = sessionPrefix[harness] + trajectory.SessionID
+	}
+	switch graded.FinalState {
+	case "succeeded":
+		result.Outcome, result.Reason = benchmark.OutcomePass, ""
+	case "test_failed":
+		result.Outcome, result.Reason = benchmark.OutcomeFail, ""
+	default:
+		if graded.InfraFailureReason == "instance_timeout" {
+			result.Reason = benchmark.ReasonTimeout
+		}
+	}
+}
+
+// sessionPrefix matches how CPA names each CLI's sessions in its records.
+// Antigravity sends no session ID in API-key mode.
+var sessionPrefix = map[benchmark.Harness]string{
+	benchmark.HarnessClaude: "claude:",
+	benchmark.HarnessCodex:  "codex:",
+}
+
+// cleanVersion turns "codex-cli 0.180.0" or "2.1.358 (Claude Code)" into the number.
+func cleanVersion(raw string) string {
+	for _, word := range strings.Fields(raw) {
+		if first, _, found := strings.Cut(word, "."); found {
+			if _, err := strconv.Atoi(first); err == nil {
+				return word
+			}
+		}
+	}
+	return strings.TrimSpace(raw)
+}
+
+// pruneRuns keeps the most recently started task directories.
+func (t *tools) pruneRuns() {
+	root := filepath.Join(t.workDir, "runs")
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) <= keptRuns {
+		return
+	}
+	started := make(map[string]time.Time, len(entries))
+	for _, entry := range entries {
+		if info, errInfo := entry.Info(); errInfo == nil {
+			started[entry.Name()] = info.ModTime()
+		}
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return started[a.Name()].Compare(started[b.Name()]) })
+	for _, entry := range entries[:len(entries)-keptRuns] {
+		_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+	}
+}
