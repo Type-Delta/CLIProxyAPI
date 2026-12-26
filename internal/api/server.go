@@ -390,6 +390,10 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 			s.mgmt.SetAnalyticsViewerAvailable(true)
 		}
 	}
+	benchmarkPath := filepath.Join(filepath.Dir(analyticsModuleConfig(cfg).Path), "benchmarks.json")
+	if errBenchmarks := s.mgmt.EnableBenchmarks(benchmarkPath); errBenchmarks != nil {
+		log.WithError(errBenchmarks).Error("benchmarks are unavailable")
+	}
 	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)

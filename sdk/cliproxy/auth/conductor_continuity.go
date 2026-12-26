@@ -999,7 +999,7 @@ func (m *Manager) evaluatePreOutputStreamQuotaGate(
 		return false, markContinuityTerminatedError(err)
 	}
 	retryModel := authSelectionModelFromOptions(opts, model)
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.keyEligibilityForRequest(ctx, opts)
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
 	defaultRequestRetry, _, _ := m.retrySettings()
 	// Home applies its authoritative per-credential retry limits to observation candidates.

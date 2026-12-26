@@ -442,7 +442,15 @@ func (w *ResponseWriterWrapper) Finalize(c *gin.Context) error {
 		capture, _ := captureValue.(*logging.TelemetryCapture)
 		var attempts []record.Attempt
 		if capture != nil {
-			capture.AddSecret(c.GetString("userApiKey"))
+			principal := c.GetString("userApiKey")
+			capture.AddSecret(principal)
+			if config.IsManagedAPIKey(principal) && c.Request != nil {
+				// The principal is only a name here, so mask the value the client sent.
+				_, bearer, _ := strings.Cut(c.Request.Header.Get("Authorization"), " ")
+				capture.AddSecret(bearer)
+				capture.AddSecret(c.Request.Header.Get("X-Api-Key"))
+				capture.AddSecret(c.Request.Header.Get("X-Goog-Api-Key"))
+			}
 			attempts = capture.Finish()
 		}
 		telemetryForceLog := w.logOnErrorOnly && hasAPIError

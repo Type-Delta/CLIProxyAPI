@@ -529,6 +529,8 @@ type authSelectionEligibility struct {
 	quotaReserve *Manager
 	clientKeyID  string
 	requestModel string
+	// keyRule, when set, rejects credentials clientKeyID may not use.
+	keyRule *ClientKeyRule
 }
 
 func withRequiredAuthKind(ctx context.Context, requiredKind string) context.Context {
@@ -596,10 +598,18 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 	return eligibility
 }
 
-// eligibilityForRequest is authSelectionEligibilityForRequest plus this
-// manager's quota-reserve filter for the requesting client key.
-func (m *Manager) eligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options, model string) authSelectionEligibility {
+// keyEligibilityForRequest is authSelectionEligibilityForRequest plus the
+// credentials the requesting client key may not use.
+func (m *Manager) keyEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility.keyRule = m.clientKeyRule(eligibility.clientKeyID)
+	return eligibility
+}
+
+// eligibilityForRequest is keyEligibilityForRequest plus this manager's
+// quota-reserve filter for the requesting client key.
+func (m *Manager) eligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options, model string) authSelectionEligibility {
+	eligibility := m.keyEligibilityForRequest(ctx, opts)
 	eligibility.quotaReserve = m
 	eligibility.requestModel = model
 	return eligibility
@@ -623,6 +633,9 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 		return false
 	}
 	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
+		return false
+	}
+	if e.keyRule.rejects(auth) {
 		return false
 	}
 	if e.quotaReserve != nil && e.quotaReserve.quotaReserveHolds(auth, e.clientKeyID, e.requestModel) {
@@ -3164,13 +3177,14 @@ func (m *Manager) CloseExecutionSession(sessionID string) {
 	}
 }
 
-func (m *Manager) useSchedulerFastPath() bool {
+func (m *Manager) useSchedulerFastPath(clientKeyID string) bool {
 	if m == nil || m.scheduler == nil {
 		return false
 	}
 	// The scheduler index cannot apply per-request quota-reserve bypass, so held
-	// credentials route through the legacy candidate loops.
-	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve() && !m.hasLoadLimits()
+	// credentials route through the legacy candidate loops. The same holds for a
+	// client key that may not use every credential.
+	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve() && !m.hasLoadLimits() && m.clientKeyRule(clientKeyID) == nil
 }
 
 func (m *Manager) hasLoadLimits() bool {
@@ -3903,7 +3917,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath(quotaReserveKeyIDFromMetadata(opts.Metadata)) {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := m.eligibilityForRequest(ctx, opts, model)
@@ -4489,7 +4503,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider(providers))
 
-	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if opts.SourceFormat == translator.FormatOpenAIDecisions || m.hasPluginScheduler() || !m.useSchedulerFastPath(quotaReserveKeyIDFromMetadata(opts.Metadata)) {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 
@@ -4697,7 +4711,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	eligibility := m.keyEligibilityForRequest(ctx, opts)
 	// Reserve-held credentials are excluded from request selection but still
 	// participate in pool cooldown projection below, where their reset is
 	// merged with credential cooldowns to report the earliest recovery.

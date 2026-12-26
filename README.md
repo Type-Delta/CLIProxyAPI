@@ -177,7 +177,7 @@ see [MANAGEMENT_API.md](https://help.router-for.me/management/api)
 
 ## Usage Statistics
 
-This fork includes optional, failure-isolated CPAUK analytics and matching views in the bundled CPAMC dashboard. Analytics are disabled by default and use a separate SQLite database; collection or database failures do not affect proxy readiness or per-key limits. Enable the `analytics` block in `config.yaml`, then open the Analytics group in CPAMC. See [Analytics operations](docs/analytics-operations.md) for storage, backup, restore, import, and rollback procedures.
+This fork includes optional, failure-isolated CPAUK analytics and matching views in the bundled CPAMC dashboard. Analytics are disabled by default and use a separate SQLite database; collection or database failures do not affect proxy readiness or per-key limits. Enable the `analytics` block in `config.yaml`, then open the Analytics group in CPAMC. See [Model benchmarks](docs/benchmarks.md) for scheduled model tests. See [Analytics operations](docs/analytics-operations.md) for storage, backup, restore, import, and rollback procedures.
 
 The standalone upstream project remains available for deployments that prefer a separate process:
 

@@ -45,6 +45,7 @@ const (
 	GateReserve      = "reserve"      // withheld by its quota reserve until Candidate.UntilMs (0 when unknown)
 	GateLoadLimit    = "load_limit"   // credential or shared pool is at its concurrent load limit
 	GatePolicy       = "policy"       // credential policy, auth kind, or free-plan restriction
+	GateRule         = "rule"         // rejected by a rule, see RuleTrace.Rejects; every other gate passed
 	GatePinned       = "pinned"       // request is pinned to a different credential
 	GateGone         = "gone"         // referenced (e.g. bound) credential no longer exists
 )
@@ -55,6 +56,9 @@ const (
 	RuleOverridden  = "overridden"   // matched, but a lower matching rule applied
 	RuleFellThrough = "fell_through" // matched, but none of its targets passed the gate
 )
+
+// BuiltinBenchmark is RuleTrace.Builtin for the rule that limits benchmark requests.
+const BuiltinBenchmark = "benchmark"
 
 // Affinity states for AffinityStep.State.
 const (
@@ -216,12 +220,17 @@ type RulesStep struct {
 
 // RuleTrace describes one matching rule.
 type RuleTrace struct {
-	Index int    `json:"index"`
-	Name  string `json:"name,omitempty"`
+	// Index is the rule's config index, or -1 for a built-in rule.
+	Index int `json:"index"`
+	// Builtin identifies a rule CPA adds itself, e.g. BuiltinBenchmark.
+	Builtin string `json:"builtin,omitempty"`
+	Name    string `json:"name,omitempty"`
 	// Condition is the rule's condition rendered as one line, at most 240 characters.
 	Condition string `json:"condition,omitempty"`
 	// Targets lists the rule's route-to credentials present among Candidates.
-	Targets []int  `json:"targets"`
+	Targets []int `json:"targets"`
+	// Rejects lists Candidates the rule rules out. Stronger layers cannot override it.
+	Rejects []int  `json:"rejects,omitempty"`
 	Status  string `json:"status"`
 }
 

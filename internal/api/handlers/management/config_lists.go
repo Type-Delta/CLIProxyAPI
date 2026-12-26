@@ -394,6 +394,10 @@ func (h *Handler) PatchAPIKeys(c *gin.Context) {
 		if newKey != nil {
 			key = *newKey
 		}
+		if config.IsManagedAPIKey(previous.Key) && strings.TrimSpace(key) != strings.TrimSpace(previous.Key) {
+			c.JSON(409, gin.H{"error": "managed_api_key", "message": "CPA issues and rotates this key's value."})
+			return
+		}
 		entries[target] = apiKeyEntryReplacing(key, entries[target])
 		if limitsPresent {
 			if !apiKeyContractEnabled(c) && previous.Limits != nil && previous.Limits.HasExtensionFields() {

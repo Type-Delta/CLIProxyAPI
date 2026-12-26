@@ -81,6 +81,7 @@ type Capabilities struct {
 	SharedEnforcement   bool           `json:"shared_enforcement"`
 	ManagementQueryV1   bool           `json:"management_query_v1"`
 	ViewerV1            bool           `json:"viewer_v1"`
+	BenchmarksV1        bool           `json:"benchmarks_v1"`
 	Queue               QueueSnapshot  `json:"queue"`
 	LastSuccessfulWrite *time.Time     `json:"last_successful_write_at"`
 }

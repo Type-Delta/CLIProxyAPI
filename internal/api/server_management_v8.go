@@ -16,6 +16,12 @@ func (s *Server) registerManagementV8Routes() {
 	s.engine.GET(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallbackV8)
 	s.engine.POST(prefix+"/oauth/callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallbackV8)
 
+	// The benchmark runner has its own token and cannot reach management routes.
+	runner := s.engine.Group("/v8/benchmark-runner")
+	runner.Use(s.managementAvailabilityMiddleware(), s.mgmt.BenchmarkRunnerMiddleware())
+	runner.POST("/poll", s.mgmt.PollBenchmarkRunner)
+	runner.POST("/report", s.mgmt.ReportBenchmarkRunner)
+
 	v8 := s.engine.Group(prefix)
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
 		c.Set(management.ConfigV8ContextKey, true)
@@ -77,6 +83,16 @@ func (s *Server) registerManagementV8Routes() {
 	analytics.POST("/repairs", s.mgmt.RepairAnalytics)
 	analytics.GET("/jobs/:job_id", s.mgmt.GetAnalyticsJob)
 	analytics.DELETE("/jobs/:job_id", s.mgmt.CancelAnalyticsJob)
+	analytics.GET("/benchmarks", s.mgmt.GetBenchmarks)
+	analytics.GET("/benchmarks/results", s.mgmt.GetBenchmarkResults)
+	analytics.GET("/benchmarks/models", s.mgmt.GetBenchmarkModels)
+	analytics.GET("/benchmarks/logs", s.mgmt.GetBenchmarkLogs)
+	analytics.PUT("/benchmarks/settings", s.mgmt.PutBenchmarkSettings)
+	analytics.POST("/benchmarks/run", s.mgmt.RunBenchmarks)
+	analytics.POST("/benchmarks/pause", s.mgmt.PauseBenchmarks)
+	analytics.POST("/benchmarks/resume", s.mgmt.ResumeBenchmarks)
+	analytics.POST("/benchmarks/cancel", s.mgmt.CancelBenchmarks)
+	analytics.POST("/benchmarks/runner-token", s.mgmt.CreateBenchmarkRunnerToken)
 	analytics.POST("/viewers", s.mgmt.CreateAnalyticsViewer)
 	analytics.GET("/viewers", s.mgmt.ListAnalyticsViewers)
 	analytics.DELETE("/viewers/:id", s.mgmt.DeleteAnalyticsViewer)

@@ -257,7 +257,7 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 	}
 	preferWS := cliproxyexecutor.DownstreamWebsocket(ctx) && len(providers) == 1 && providerPrefersWebsocketTransport(provider)
 	tierCandidates := eligible
-	if preferWS && !legacy && m.useSchedulerFastPath() {
+	if preferWS && !legacy && m.useSchedulerFastPath(capture.eligibility.clientKeyID) {
 		tierCandidates = preferWebsocketAuths(ctx, provider, tierCandidates)
 	}
 	tier := routingStrategyAuths(ctx, tierCandidates)
@@ -343,7 +343,7 @@ func (m *Manager) DryRunRouteWithProjection(ctx context.Context, req routing.Dry
 
 // dryRunSelectionError uses the same availability and terminal error builders as live selection.
 func (m *Manager) dryRunSelectionError(ctx context.Context, trace *routing.Trace, providers []string, model string, opts cliproxyexecutor.Options, legacy bool) error {
-	legacy = legacy || m.hasPluginScheduler() || isQuotaRecoverySelector(m.Selector()) || !m.useSchedulerFastPath()
+	legacy = legacy || m.hasPluginScheduler() || isQuotaRecoverySelector(m.Selector()) || !m.useSchedulerFastPath(quotaReserveKeyIDFromMetadata(opts.Metadata))
 	eligibility := m.eligibilityForRequest(ctx, opts, model)
 	m.mu.RLock()
 	selector := m.selector
@@ -406,7 +406,7 @@ func (m *Manager) dryRunStrategy(ctx context.Context, c *routingCapture, selecto
 		}
 		return weighted.weightedStrategySimulation(c, ruleStrategyKey(ctx, provider+":"+canonicalModelLookupKey(model)), authPriority(tier[0]), transport, tier)
 	}
-	if !legacy && m.useSchedulerFastPath() && m.scheduler != nil {
+	if !legacy && m.useSchedulerFastPath(c.eligibility.clientKeyID) && m.scheduler != nil {
 		// Build ready views privately, including deadlines that have expired since the
 		// live shard was last visited. Copy only cursor state from the live scheduler.
 		local := newAuthScheduler(selector)
