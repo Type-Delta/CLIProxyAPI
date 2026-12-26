@@ -8,7 +8,10 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -229,5 +232,216 @@ func TestOpenAICompatRequestHeadersDropDownstreamCredentialWithoutProviderKey(t 
 	}
 	if got := req.Header.Get("X-Real-IP"); got != "" {
 		t.Errorf("X-Real-IP = %q, want omitted", got)
+	}
+}
+
+func TestOpenAICompatOpenCodeSessionHeaderPrecedence(t *testing.T) {
+	ctx := util.WithSessionID(context.Background(), "")
+	metadata := map[string]any{
+		cliproxyexecutor.CanonicalSessionIDMetadataKey: "session:reported-session",
+		cliproxyexecutor.CallerScopeMetadataKey:        "caller-scope",
+	}
+	tests := []struct {
+		name        string
+		provider    string
+		authAttrs   map[string]string
+		client      string
+		metadata    map[string]any
+		wantHeader  string
+		wantAnyUUID bool
+		wantAbsent  bool
+	}{
+		{
+			name:       "configured credential header wins",
+			provider:   "openai-compatible-opencode go",
+			authAttrs:  map[string]string{"header:x-opencode-session": "configured-session"},
+			client:     "client-session",
+			metadata:   metadata,
+			wantHeader: "configured-session",
+		},
+		{
+			name:       "client header wins over reported session",
+			provider:   "openai-compatible-opencode go",
+			client:     "client-session",
+			metadata:   metadata,
+			wantHeader: "client-session",
+		},
+		{
+			name:       "reported session is caller scoped",
+			provider:   "openai-compatible-opencode go",
+			metadata:   metadata,
+			wantHeader: helps.OpenCodeSessionUUID(ctx, metadata),
+		},
+		{
+			name:       "quota recovery identity enables OpenCode header",
+			provider:   "openai-compatibility",
+			authAttrs:  map[string]string{"usage_probe": "opencode-go"},
+			metadata:   metadata,
+			wantHeader: helps.OpenCodeSessionUUID(ctx, metadata),
+		},
+		{
+			name:     "derived synthetic session is used",
+			provider: "openai-compatible-opencode go",
+			metadata: map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-session",
+				cliproxyexecutor.CallerScopeMetadataKey:      "caller-scope",
+			},
+			wantHeader: helps.OpenCodeSessionUUID(ctx, map[string]any{
+				cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-session",
+				cliproxyexecutor.CallerScopeMetadataKey:      "caller-scope",
+			}),
+		},
+		{
+			name:        "identity free request still sends header",
+			provider:    "openai-compatible-opencode go",
+			wantAnyUUID: true,
+		},
+		{
+			name:       "non OpenCode upstream is untouched",
+			provider:   "openai-compatibility",
+			metadata:   metadata,
+			wantAbsent: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var gotHeader string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeader = r.Header.Get(helps.OpenCodeSessionHeader)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+			}))
+			defer server.Close()
+
+			attrs := map[string]string{"base_url": server.URL, "api_key": "provider-key"}
+			for key, value := range test.authAttrs {
+				attrs[key] = value
+			}
+			auth := &cliproxyauth.Auth{Provider: test.provider, Attributes: attrs}
+			headers := make(http.Header)
+			if test.client != "" {
+				headers.Set(helps.OpenCodeSessionHeader, test.client)
+			}
+			_, errExecute := NewOpenAICompatExecutor(test.provider, &config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{
+				Model:   "test-model",
+				Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Headers: headers, Metadata: test.metadata})
+			if errExecute != nil {
+				t.Fatalf("Execute() error = %v", errExecute)
+			}
+			switch {
+			case test.wantAbsent:
+				if gotHeader != "" {
+					t.Fatalf("non-OpenCode header = %q, want absent", gotHeader)
+				}
+			case test.wantAnyUUID:
+				if parsed, errParse := uuid.Parse(gotHeader); errParse != nil || parsed.String() != gotHeader {
+					t.Fatalf("identity-free OpenCode header = %q, want UUID (%v)", gotHeader, errParse)
+				}
+			case gotHeader != test.wantHeader:
+				t.Fatalf("OpenCode header = %q, want %q", gotHeader, test.wantHeader)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatOpenCodeSessionHeaderCoversFormatsAndStreaming(t *testing.T) {
+	ctx := util.WithSessionID(context.Background(), "")
+	metadata := map[string]any{
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:format-session",
+		cliproxyexecutor.CallerScopeMetadataKey:      "caller-scope",
+	}
+	wantHeader := helps.OpenCodeSessionUUID(ctx, metadata)
+	tests := []struct {
+		name    string
+		source  sdktranslator.Format
+		stream  bool
+		payload string
+	}{
+		{name: "chat completions non-stream", source: sdktranslator.FormatOpenAI, payload: `{"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "chat completions stream", source: sdktranslator.FormatOpenAI, stream: true, payload: `{"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "responses non-stream", source: sdktranslator.FormatOpenAIResponse, payload: `{"input":"hi"}`},
+		{name: "responses stream", source: sdktranslator.FormatOpenAIResponse, stream: true, payload: `{"input":"hi"}`},
+		{name: "anthropic messages non-stream", source: sdktranslator.FormatClaude, payload: `{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{name: "anthropic messages stream", source: sdktranslator.FormatClaude, stream: true, payload: `{"model":"test-model","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var gotHeader string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotHeader = r.Header.Get(helps.OpenCodeSessionHeader)
+				if test.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = w.Write([]byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer server.Close()
+
+			executor := NewOpenAICompatExecutor("openai-compatible-opencode go", &config.Config{})
+			auth := &cliproxyauth.Auth{Provider: "openai-compatible-opencode go", Attributes: map[string]string{"base_url": server.URL, "api_key": "provider-key"}}
+			request := cliproxyexecutor.Request{Model: "test-model", Payload: []byte(test.payload)}
+			opts := cliproxyexecutor.Options{SourceFormat: test.source, Stream: test.stream, Metadata: metadata}
+			if test.stream {
+				stream, errStream := executor.ExecuteStream(ctx, auth, request, opts)
+				if errStream != nil {
+					t.Fatalf("ExecuteStream() error = %v", errStream)
+				}
+				for chunk := range stream.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("ExecuteStream() chunk error = %v", chunk.Err)
+					}
+				}
+			} else if _, errExecute := executor.Execute(ctx, auth, request, opts); errExecute != nil {
+				t.Fatalf("Execute() error = %v", errExecute)
+			}
+			if gotHeader != wantHeader {
+				t.Fatalf("OpenCode header = %q, want %q", gotHeader, wantHeader)
+			}
+		})
+	}
+}
+
+func TestOpenAICompatOpenCodeSessionHeaderStableAcrossTurnsAndCompaction(t *testing.T) {
+	ctx := util.WithSessionID(context.Background(), "")
+	metadata := map[string]any{
+		cliproxyexecutor.CanonicalSessionIDMetadataKey: "session:stable-session",
+		cliproxyexecutor.CallerScopeMetadataKey:        "caller-scope",
+	}
+	wantHeader := helps.OpenCodeSessionUUID(ctx, metadata)
+	var headers []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = append(headers, r.Header.Get(helps.OpenCodeSessionHeader))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/responses/compact" {
+			_, _ = w.Write([]byte(`{"id":"resp_1","object":"response.compaction"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+
+	executor := NewOpenAICompatExecutor("openai-compatible-opencode go", &config.Config{})
+	auth := &cliproxyauth.Auth{Provider: "openai-compatible-opencode go", Attributes: map[string]string{"base_url": server.URL, "api_key": "provider-key"}}
+	request := cliproxyexecutor.Request{Model: "test-model", Payload: []byte(`{"messages":[{"role":"user","content":"hi"}]}`)}
+	for range 2 {
+		if _, errExecute := executor.Execute(ctx, auth, request, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Metadata: metadata}); errExecute != nil {
+			t.Fatalf("Execute() error = %v", errExecute)
+		}
+	}
+	if _, errCompact := executor.Execute(ctx, auth, cliproxyexecutor.Request{Model: "test-model", Payload: []byte(`{"input":[{"role":"user","content":"hi"}]}`)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse, Alt: "responses/compact", Metadata: metadata}); errCompact != nil {
+		t.Fatalf("Execute(compaction) error = %v", errCompact)
+	}
+	if len(headers) != 3 {
+		t.Fatalf("upstream requests = %d, want 3", len(headers))
+	}
+	for i, got := range headers {
+		if got != wantHeader {
+			t.Fatalf("request %d OpenCode header = %q, want stable %q", i, got, wantHeader)
+		}
 	}
 }

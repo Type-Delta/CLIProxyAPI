@@ -7,10 +7,15 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+// OpenCodeSessionHeader is OpenCode Go's required upstream routing header.
+const OpenCodeSessionHeader = "x-opencode-session"
 
 // DerivedSessionID returns the first context-derived session identity in metadata order.
 func DerivedSessionID(metadataSets ...map[string]any) string {
@@ -53,6 +58,58 @@ func CodexHeaderSessionUUID(ctx context.Context, metadata map[string]any) string
 		caller = cliproxysession.CallerScope(APIKeyFromContext(ctx))
 	}
 	return stableProviderSessionUUID("codex", "header-session", caller+"\x00"+id)
+}
+
+// OpenCodeSessionUUID returns a caller-scoped opaque session identity for
+// OpenCode Go. Canonical and execution identities reported by the client take
+// precedence over CPA's derived identity. When no identity exists, the current
+// request ID keeps retries stable; a random per-request identity is the final
+// fallback so OpenCode always receives the required header.
+func OpenCodeSessionUUID(ctx context.Context, metadataSets ...map[string]any) string {
+	kind, identity := openCodeSessionIdentity(ctx, metadataSets...)
+	caller := providerSessionCaller(ctx, metadataSets...)
+	if identity == "" {
+		kind = "request"
+		identity = usage.ProxyRequestIDFromContext(ctx)
+	}
+	if identity == "" {
+		identity = strings.TrimSpace(logging.GetRequestID(ctx))
+	}
+	if identity == "" {
+		identity = uuid.NewString()
+	}
+	return stableProviderSessionUUID("opencode", "session", caller+"\x00"+kind+"\x00"+identity)
+}
+
+func openCodeSessionIdentity(ctx context.Context, metadataSets ...map[string]any) (string, string) {
+	for _, metadata := range metadataSets {
+		if identity := metadataString(metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey); identity != "" {
+			return "canonical-session", identity
+		}
+	}
+	if identity := util.SessionIDFromContext(ctx); identity != "" {
+		return "reported-session", identity
+	}
+	for _, metadata := range metadataSets {
+		if identity := metadataString(metadata, cliproxyexecutor.ExecutionSessionMetadataKey); identity != "" {
+			return "execution-session", identity
+		}
+	}
+	for _, metadata := range metadataSets {
+		if identity := cliproxysession.DerivedID(metadata); identity != "" {
+			return "derived-session", identity
+		}
+	}
+	return "", ""
+}
+
+func providerSessionCaller(ctx context.Context, metadataSets ...map[string]any) string {
+	for _, metadata := range metadataSets {
+		if caller := metadataString(metadata, cliproxyexecutor.CallerScopeMetadataKey); caller != "" {
+			return caller
+		}
+	}
+	return cliproxysession.CallerScope(APIKeyFromContext(ctx))
 }
 
 func stableProviderSessionUUID(provider string, kind string, identityValue string) string {

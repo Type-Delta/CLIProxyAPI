@@ -1,13 +1,17 @@
 package helps
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 func assertSignedInt64SessionID(t *testing.T, label, value string) int64 {
@@ -63,6 +67,72 @@ func TestProviderSessionUUIDPrefersExecutionSession(t *testing.T) {
 	}
 	if firstID == DerivedSessionUUID("codex", first) {
 		t.Fatalf("provider UUID did not prefer execution session: %q", firstID)
+	}
+}
+
+func TestOpenCodeSessionUUIDPrecedenceAndCallerScope(t *testing.T) {
+	t.Parallel()
+
+	canonical := map[string]any{
+		cliproxyexecutor.CanonicalSessionIDMetadataKey: "session:reported-session",
+		cliproxyexecutor.ExecutionSessionMetadataKey:   "execution-session",
+		cliproxyexecutor.DerivedSessionIDMetadataKey:   "ctx:v1:derived-session",
+	}
+	execution := map[string]any{
+		cliproxyexecutor.ExecutionSessionMetadataKey: "execution-session",
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-session",
+	}
+	derived := map[string]any{
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:derived-session",
+	}
+	ctxA := coreusage.WithAPIKey(context.Background(), "sk-caller-a")
+	ctxB := coreusage.WithAPIKey(context.Background(), "sk-caller-b")
+
+	canonicalA := OpenCodeSessionUUID(ctxA, canonical)
+	if parsed, errParse := uuid.Parse(canonicalA); errParse != nil || parsed.String() != canonicalA {
+		t.Fatalf("canonical OpenCode session = %q, want canonical UUID (%v)", canonicalA, errParse)
+	}
+	if repeated := OpenCodeSessionUUID(ctxA, canonical); repeated != canonicalA {
+		t.Fatalf("OpenCode session changed across turns: first=%q repeated=%q", canonicalA, repeated)
+	}
+	if got := OpenCodeSessionUUID(ctxA, execution); got == canonicalA {
+		t.Fatalf("execution identity did not lose to canonical identity: %q", got)
+	}
+	if got := OpenCodeSessionUUID(ctxA, derived); got == canonicalA {
+		t.Fatalf("derived identity did not lose to canonical identity: %q", got)
+	}
+	if got := OpenCodeSessionUUID(ctxB, canonical); got == canonicalA {
+		t.Fatalf("different API keys shared OpenCode session %q", got)
+	}
+	if got := OpenCodeSessionUUID(ctxA, map[string]any{cliproxyexecutor.CanonicalSessionIDMetadataKey: "session:other-session"}); got == canonicalA {
+		t.Fatalf("different sessions shared OpenCode identity %q", got)
+	}
+	reportedCtx := util.WithSessionID(ctxA, "affinity:reported-session")
+	withExecution := map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: "execution-session"}
+	if got, want := OpenCodeSessionUUID(reportedCtx, withExecution), OpenCodeSessionUUID(reportedCtx); got != want {
+		t.Fatalf("reported session did not outrank execution identity: got=%q want=%q", got, want)
+	}
+	for _, secret := range []string{"reported-session", "sk-caller-a", "sk-caller-b"} {
+		if strings.Contains(canonicalA, secret) {
+			t.Fatalf("OpenCode session %q leaked %q", canonicalA, secret)
+		}
+	}
+}
+
+func TestOpenCodeSessionUUIDFallsBackToRequestThenRandom(t *testing.T) {
+	t.Parallel()
+
+	ctx := logging.WithRequestID(coreusage.WithAPIKey(context.Background(), "sk-caller-a"), "request-a")
+	first := OpenCodeSessionUUID(ctx)
+	second := OpenCodeSessionUUID(ctx)
+	if first == "" || first != second {
+		t.Fatalf("request fallback is not stable: first=%q second=%q", first, second)
+	}
+	noRequest := coreusage.WithAPIKey(context.Background(), "sk-caller-a")
+	randomA := OpenCodeSessionUUID(noRequest)
+	randomB := OpenCodeSessionUUID(noRequest)
+	if randomA == "" || randomB == "" || randomA == randomB {
+		t.Fatalf("identity-free fallback = %q, %q; want two non-empty opaque values", randomA, randomB)
 	}
 }
 
@@ -236,5 +306,12 @@ func TestScopeAntigravitySessionIDForAuth_EmptyAuthHashesNonInt64(t *testing.T) 
 		if got := ScopeAntigravitySessionIDForAuth("", "  "+canonical+"  "); got != canonical {
 			t.Fatalf("ScopeAntigravitySessionIDForAuth(%q, %q) = %q, want %q", "", canonical, got, canonical)
 		}
+	}
+}
+
+func TestOpenCodeSessionUUIDStableAcrossRetriesWithProxyRequestID(t *testing.T) {
+	ctx, _ := coreusage.EnsureProxyRequestID(context.Background())
+	if first, second := OpenCodeSessionUUID(ctx), OpenCodeSessionUUID(ctx); first != second {
+		t.Fatalf("session changed between attempts: %q, %q", first, second)
 	}
 }

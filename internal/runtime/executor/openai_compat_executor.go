@@ -83,6 +83,7 @@ func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxya
 		attrs = auth.Attributes
 	}
 	util.ApplyCustomHeadersFromAttrs(req, attrs)
+	applyOpenAICompatOpenCodeSessionHeader(req.Context(), req, auth, nil, e.provider, nil)
 	return nil
 }
 
@@ -158,6 +159,21 @@ func applyOpenAICompatRequestHeaders(r *http.Request, apiKey, contentType string
 		r.Header.Set("User-Agent", "cli-proxy-openai-compat")
 	}
 	util.ApplyCustomHeadersFromAttrs(r, attrs, clientHeaders)
+}
+
+// applyOpenAICompatOpenCodeSessionHeader fills the OpenCode Go routing header
+// only after client and configured headers have been applied. Their values are
+// authoritative; this helper only supplies a caller-scoped synthetic value
+// when the upstream requires one and none was provided.
+func applyOpenAICompatOpenCodeSessionHeader(ctx context.Context, r *http.Request, auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string, metadataSets ...map[string]any) {
+	if r == nil || !isOpenCodeGoRequest(auth, compat, provider) || strings.TrimSpace(r.Header.Get(helps.OpenCodeSessionHeader)) != "" {
+		return
+	}
+	r.Header.Set(helps.OpenCodeSessionHeader, helps.OpenCodeSessionUUID(ctx, metadataSets...))
+}
+
+func isOpenCodeGoRequest(auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string) bool {
+	return cliproxyauth.QuotaRecoveryProviderForAuth(auth) == "opencode-go" || helps.IsOpenCodeGoProvider(compat, provider)
 }
 
 func openAICompatConnectionScopedHeaders(headers http.Header) map[string]struct{} {
@@ -274,6 +290,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 		attrs = auth.Attributes
 	}
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, "application/json", attrs, opts.Headers)
+	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, compat, e.Identifier(), opts.Metadata, req.Metadata)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -377,6 +394,7 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 		attrs = auth.Attributes
 	}
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, contentType, attrs, opts.Headers)
+	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, e.resolveCompatConfig(auth, req), e.Identifier(), opts.Metadata, req.Metadata)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -523,6 +541,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, "application/json", attrs, opts.Headers)
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
+	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, compat, e.Identifier(), opts.Metadata, req.Metadata)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -840,6 +859,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, contentType, attrs, opts.Headers)
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
+	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, e.resolveCompatConfig(auth, req), e.Identifier(), opts.Metadata, req.Metadata)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID

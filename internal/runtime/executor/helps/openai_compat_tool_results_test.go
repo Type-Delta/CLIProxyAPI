@@ -420,3 +420,12 @@ func TestShouldNormalizeOpenAIToolResultsForProvider(t *testing.T) {
 		t.Fatal("generic OpenAI-compatible provider unexpectedly enabled OpenCode normalization")
 	}
 }
+
+func TestIsOpenCodeGoProvider(t *testing.T) {
+	if !IsOpenCodeGoProvider(nil, "openai-compatible-opencode-go") || !IsOpenCodeGoProvider(&config.OpenAICompatibility{Name: "OpenCode Go"}, "generic") {
+		t.Fatal("OpenCode Go aliases were not recognized")
+	}
+	if IsOpenCodeGoProvider(&config.OpenAICompatibility{Name: "OpenAI"}, "openai-compatibility") {
+		t.Fatal("generic provider was recognized as OpenCode Go")
+	}
+}

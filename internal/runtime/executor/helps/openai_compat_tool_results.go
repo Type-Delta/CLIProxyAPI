@@ -41,7 +41,13 @@ func ShouldNormalizeOpenAIToolResultsForProvider(compat *config.OpenAICompatibil
 	if ShouldNormalizeOpenAIToolResultsForModel(compat, upstreamModel, requestedModel) {
 		return true
 	}
+	return IsOpenCodeGoProvider(compat, provider)
+}
 
+// IsOpenCodeGoProvider reports whether the selected OpenAI-compatible
+// provider is OpenCode Go, whose upstream has stricter payload and session
+// requirements than generic OpenAI-compatible providers.
+func IsOpenCodeGoProvider(compat *config.OpenAICompatibility, provider string) bool {
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	if strings.Contains(provider, "opencode") && strings.Contains(provider, "go") {
 		return true

@@ -4289,3 +4289,13 @@ pointer error as its `errors.Is` target because `statusErr` contains non-compara
 complete executor package passes.
 
 **Last updated:** 2026-12-23
+
+### DL098 — OpenCode Go session header
+
+OpenCode Go expects `x-opencode-session`. CPA sends it on every OpenCode Go request and on no other provider. A configured custom header wins, then the client's own header, then the session the client reported, then CPA's derived session, and last the request ID. Generated values are opaque UUIDs scoped to the caller, so raw session IDs and API keys never leave CPA.
+
+**Implementation evidence:** `internal/runtime/executor/helps/{derived_session.go,openai_compat_tool_results.go}`, `internal/runtime/executor/openai_compat_executor.go`, and their tests.
+
+**Recorded validation:** On 2026-12-26, executor tests pass, and a scripted upstream received a stable value per session on chat completions and Messages requests and none for another compatible provider. No request was made to the OpenCode Go service.
+
+**Last updated:** 2026-12-26
