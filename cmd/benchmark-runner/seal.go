@@ -18,7 +18,7 @@ import (
 
 const (
 	// sealVersion is part of the suite revision. Raise it when a change here can move scores.
-	sealVersion     = "1"
+	sealVersion     = "2"
 	sealedImageName = "cpa-benchmark-task"
 	hiddenTestsFile = "hidden-tests.tar"
 	// sealTimeout covers downloading a published image, which can take minutes.
@@ -29,6 +29,8 @@ const (
 // the published fix can pass them.
 var unfairCases = map[string]string{
 	"instance_nodebb__nodebb-a5afad27e52fd336163063ba40dcadc80233ae10-vd59a5728dfc977f44533186ace531248c2917516":               "tests need two text keys that the prompt says to replace",
+	"instance_nodebb__nodebb-0e07f3c9bace416cbab078a30eae972868c0a8a3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e":               "tests need a text key where the prompt gives only the English message",
+	"instance_internetarchive__openlibrary-111347e9583372e8ef91c82e0612ea437ae3a9c9-v2d9a6c849c60ed19fd0858ce9e40b7cc8e097e59": "tests need a title that a test in the repository rejects and the prompt never mentions",
 	"instance_internetarchive__openlibrary-798055d1a19b8fa0983153b709f460be97e33064-v13642507b4fc1f8d234172bf8129942da2c2ca26": "tests need an input field the prompt never names",
 	"instance_future-architect__vuls-5af1a227339e46c7abf3f2815e4c636a0c01098e":                                                 "tests call a function with a parameter the prompt rules out",
 }
@@ -65,6 +67,10 @@ rm -rf .git/logs .git/ORIG_HEAD .git/FETCH_HEAD
 git reflog expire --expire=now --all
 git gc -q --prune=now
 if git cat-file -e "$FIX" 2>/dev/null; then echo "the fix is still in the Git history" >&2; exit 1; fi`
+
+// loginPath keeps the image's tools on PATH in login shells, which Codex CLI uses and which
+// otherwise reset it.
+const loginPath = `mkdir -p /etc/profile.d && printf 'export PATH="%s:$PATH"\n' "$PATH" > /etc/profile.d/benchmark-path.sh`
 
 // seal prepares a task's image once and reuses it afterwards.
 func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
@@ -116,7 +122,7 @@ func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
 	if err != nil {
 		return sealedCase{}, err
 	}
-	build.Stdin = strings.NewReader("FROM " + sealed.source + "\nARG BASE=" + base + " FIX=" + fix + "\nRUN " + string(script) + "\n")
+	build.Stdin = strings.NewReader("FROM " + sealed.source + "\nARG BASE=" + base + " FIX=" + fix + "\nRUN " + string(script) + "\nRUN " + loginPath + "\n")
 	if output, errBuild := build.CombinedOutput(); errBuild != nil {
 		return sealedCase{}, fmt.Errorf("remove the fix from the task image: %w: %.600s", errBuild, output)
 	}
