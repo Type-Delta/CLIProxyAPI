@@ -4299,3 +4299,13 @@ OpenCode Go expects `x-opencode-session`. CPA sends it on every OpenCode Go requ
 **Recorded validation:** On 2026-12-26, executor tests pass, and a scripted upstream received a stable value per session on chat completions and Messages requests and none for another compatible provider. No request was made to the OpenCode Go service.
 
 **Last updated:** 2026-12-26
+
+### DL099 — Quota history survives restarts and failed probes
+
+The hourly quota-history collector waits for analytics to be ready, checking every 15 seconds, instead of losing the hour when a restart catches storage still starting. A credential whose probe or write failed is retried about 2, 5 and 12 minutes later. Rejected credentials and unsupported providers are not retried, and a 429 waits for the next hour. A credential that still fails logs one warning per hour with provider, credential index and reason. Without ClickHouse the collector stays idle.
+
+**Implementation evidence:** `internal/api/handlers/management/quota_history_collector.go` and its test, which injects the clock.
+
+**Recorded validation:** On 2026-12-26, the management handler suite passes.
+
+**Last updated:** 2026-12-26

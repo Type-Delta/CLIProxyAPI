@@ -2,11 +2,13 @@ package management
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -14,37 +16,190 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const (
+	quotaHistoryHourlyInterval    = time.Hour
+	quotaHistoryReadinessInterval = 15 * time.Second
+	quotaHistoryProbeSpacing      = time.Second
+	quotaHistoryPassTimeLayout    = "2006-01-02T15"
+	quotaHistoryWarningLogMessage = "quota history sampling failed for the hour"
+	quotaHistoryUnsupportedReason = "unsupported provider"
+	quotaHistoryProbeReason       = "probe failed after retries"
+	quotaHistoryProbeAuthReason   = "probe unauthorized"
+	quotaHistoryProbeLimitReason  = "probe rate limited"
+	quotaHistoryStoreWriteReason  = "store write failed after retries"
+)
+
+var (
+	errQuotaHistoryUnsupportedProvider = errors.New("unsupported quota provider")
+	quotaHistoryRetryOffsets           = []time.Duration{2 * time.Minute, 5 * time.Minute, 12 * time.Minute}
+)
+
+type quotaHistoryTarget struct {
+	auth     *coreauth.Auth
+	provider string
+}
+
+type quotaHistoryFailure struct {
+	target      quotaHistoryTarget
+	samples     []backend.QuotaHistorySample
+	err         error
+	kind        string
+	permanent   bool
+	stopRetries bool
+}
+
+type quotaHistoryCollector struct {
+	handler  *Handler
+	now      func() time.Time
+	wait     func(context.Context, time.Duration) bool
+	probe    func(context.Context, *coreauth.Auth, string, quotaHistoryService) ([]backend.QuotaHistorySample, error)
+	warnings map[string]struct{}
+	warnHour string
+}
+
 // RunQuotaHistoryCollector samples supported credentials hourly, spacing upstream reads.
-// Cancellation interrupts both the spacing wait and any in-flight request.
+// Analytics readiness gates the startup pass so restarts cannot skip coverage.
+// Cancellation interrupts readiness waits, spacing waits, retry waits, and any
+// in-flight request.
 func (h *Handler) RunQuotaHistoryCollector(ctx context.Context) {
 	if h == nil || h.authManager == nil {
 		return
 	}
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	for {
-		h.collectQuotaHistory(ctx)
+	newQuotaHistoryCollector(h).run(ctx)
+}
+
+func newQuotaHistoryCollector(h *Handler) *quotaHistoryCollector {
+	return &quotaHistoryCollector{
+		handler:  h,
+		now:      time.Now,
+		wait:     waitQuotaHistory,
+		probe:    h.collectQuotaHistoryCredential,
+		warnings: make(map[string]struct{}),
+	}
+}
+
+func waitQuotaHistory(ctx context.Context, delay time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if delay <= 0 {
 		select {
 		case <-ctx.Done():
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (c *quotaHistoryCollector) run(ctx context.Context) {
+	for {
+		service, ok := c.waitForReady(ctx)
+		if !ok {
 			return
-		case <-ticker.C:
+		}
+		start := c.now()
+		c.runCycle(ctx, service, start)
+		if ctx.Err() != nil {
+			return
+		}
+		next := start.Add(quotaHistoryHourlyInterval)
+		delay := next.Sub(c.now())
+		if delay < 0 {
+			delay = 0
+		}
+		if !c.wait(ctx, delay) {
+			return
 		}
 	}
 }
 
-func (h *Handler) collectQuotaHistory(ctx context.Context) {
-	service, err := h.quotaHistoryService()
+func (c *quotaHistoryCollector) waitForReady(ctx context.Context) (quotaHistoryService, bool) {
+	for {
+		service, delay, ready := c.readiness()
+		if ready {
+			return service, true
+		}
+		if !c.wait(ctx, delay) {
+			return nil, false
+		}
+	}
+}
+
+func (c *quotaHistoryCollector) readiness() (quotaHistoryService, time.Duration, bool) {
+	if c == nil || c.handler == nil {
+		return nil, quotaHistoryReadinessInterval, false
+	}
+	if c.configPermanentlyDisabled() {
+		return nil, quotaHistoryHourlyInterval, false
+	}
+	analytics := c.handler.analyticsService()
+	if analytics == nil {
+		return nil, quotaHistoryReadinessInterval, false
+	}
+	capabilities := analytics.Capabilities()
+	if !capabilities.Enabled || capabilities.State == model.StateDisabled {
+		return nil, quotaHistoryHourlyInterval, false
+	}
+	if !capabilities.Available {
+		return nil, quotaHistoryReadinessInterval, false
+	}
+	service, err := c.handler.quotaHistoryService()
 	if err != nil {
+		if errors.Is(err, cpauk.ErrDisabled) {
+			return nil, quotaHistoryHourlyInterval, false
+		}
+		return nil, quotaHistoryReadinessInterval, false
+	}
+	return service, 0, true
+}
+
+func (c *quotaHistoryCollector) configPermanentlyDisabled() bool {
+	if c == nil || c.handler == nil {
+		return false
+	}
+	c.handler.mu.Lock()
+	defer c.handler.mu.Unlock()
+	cfg := c.handler.cfg
+	return cfg != nil && (!cfg.Analytics.Enabled || strings.TrimSpace(cfg.ClickHouse.DSN) == "")
+}
+
+func (c *quotaHistoryCollector) runCycle(ctx context.Context, service quotaHistoryService, start time.Time) {
+	targets := c.targets()
+	if len(targets) == 0 {
 		return
 	}
-	capabilities := h.analyticsService().Capabilities()
-	if !capabilities.Enabled || !capabilities.Available {
-		return
-	}
-	for _, auth := range h.authManager.List() {
-		if ctx.Err() != nil {
+	failures := c.probeTargets(ctx, service, targets)
+	for _, offset := range quotaHistoryRetryOffsets {
+		if ctx.Err() != nil || !hasRetryableQuotaHistoryFailure(failures) {
+			break
+		}
+		if !c.waitUntil(ctx, start.Add(offset)) {
 			return
 		}
+		failures = c.retryFailures(ctx, service, failures)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	c.warnFailures(start, failures)
+}
+
+func (c *quotaHistoryCollector) targets() []quotaHistoryTarget {
+	if c == nil || c.handler == nil || c.handler.authManager == nil {
+		return nil
+	}
+	auths := c.handler.authManager.List()
+	targets := make([]quotaHistoryTarget, 0, len(auths))
+	for _, auth := range auths {
 		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled {
 			continue
 		}
@@ -52,19 +207,169 @@ func (h *Handler) collectQuotaHistory(ctx context.Context) {
 		if provider == "" {
 			continue
 		}
-		samples, errProbe := h.collectQuotaHistoryCredential(ctx, auth, provider, service)
-		if errProbe == nil && len(samples) > 0 {
-			if errWrite := service.RecordQuotaHistory(ctx, samples); errWrite != nil {
-				log.WithError(errWrite).Debug("quota history write failed")
+		auth.EnsureIndex()
+		targets = append(targets, quotaHistoryTarget{auth: auth, provider: provider})
+	}
+	return targets
+}
+
+func (c *quotaHistoryCollector) probeTargets(ctx context.Context, service quotaHistoryService, targets []quotaHistoryTarget) []*quotaHistoryFailure {
+	failures := make([]*quotaHistoryFailure, 0)
+	for index, target := range targets {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if index > 0 && !c.wait(ctx, quotaHistoryProbeSpacing) {
+			return nil
+		}
+		if failure := c.probeTarget(ctx, service, target); failure != nil {
+			failures = append(failures, failure)
+		}
+	}
+	return failures
+}
+
+func (c *quotaHistoryCollector) probeTarget(ctx context.Context, service quotaHistoryService, target quotaHistoryTarget) *quotaHistoryFailure {
+	samples, errProbe := c.probe(ctx, target.auth, target.provider, service)
+	if errProbe != nil {
+		failure := &quotaHistoryFailure{target: target, err: errProbe, kind: "probe"}
+		setQuotaHistoryFailurePolicy(failure)
+		return failure
+	}
+	if len(samples) == 0 {
+		return nil
+	}
+	if errWrite := service.RecordQuotaHistory(ctx, samples); errWrite != nil {
+		return &quotaHistoryFailure{target: target, samples: samples, err: errWrite, kind: "write"}
+	}
+	return nil
+}
+
+func (c *quotaHistoryCollector) retryFailures(ctx context.Context, service quotaHistoryService, failures []*quotaHistoryFailure) []*quotaHistoryFailure {
+	retained := make([]*quotaHistoryFailure, 0, len(failures))
+	for index, failure := range failures {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if index > 0 && !c.wait(ctx, quotaHistoryProbeSpacing) {
+			return nil
+		}
+		if failure == nil || failure.permanent || failure.stopRetries {
+			retained = append(retained, failure)
+			continue
+		}
+		if failure.kind == "write" {
+			if errWrite := service.RecordQuotaHistory(ctx, failure.samples); errWrite == nil {
+				continue
+			} else {
+				failure.err = errWrite
+				retained = append(retained, failure)
+				continue
 			}
 		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		samples, errProbe := c.probe(ctx, failure.target.auth, failure.target.provider, service)
+		if errProbe != nil {
+			failure.err = errProbe
+			failure.kind = "probe"
+			setQuotaHistoryFailurePolicy(failure)
+			retained = append(retained, failure)
+			continue
 		}
+		if len(samples) == 0 {
+			continue
+		}
+		if errWrite := service.RecordQuotaHistory(ctx, samples); errWrite != nil {
+			failure.samples = samples
+			failure.err = errWrite
+			failure.kind = "write"
+			retained = append(retained, failure)
+		}
+	}
+	return retained
+}
+
+func (c *quotaHistoryCollector) waitUntil(ctx context.Context, at time.Time) bool {
+	delay := at.Sub(c.now())
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
+	return c.wait(ctx, delay)
+}
+
+func hasRetryableQuotaHistoryFailure(failures []*quotaHistoryFailure) bool {
+	for _, failure := range failures {
+		if failure != nil && !failure.permanent && !failure.stopRetries {
+			return true
+		}
+	}
+	return false
+}
+
+func setQuotaHistoryFailurePolicy(failure *quotaHistoryFailure) {
+	if failure == nil || failure.err == nil {
+		return
+	}
+	message := strings.ToLower(failure.err.Error())
+	failure.permanent = errors.Is(failure.err, errQuotaHistoryUnsupportedProvider) ||
+		strings.Contains(message, "status 401") || strings.Contains(message, "status 403")
+	// The existing probe API does not expose Retry-After. A 429 is therefore
+	// conservatively deferred to the next hourly cycle instead of retrying
+	// inside a known rate-limit window.
+	failure.stopRetries = strings.Contains(message, "status 429")
+}
+
+func (c *quotaHistoryCollector) warnFailures(start time.Time, failures []*quotaHistoryFailure) {
+	if c == nil || len(failures) == 0 {
+		return
+	}
+	if c.warnings == nil {
+		c.warnings = make(map[string]struct{})
+	}
+	hour := start.UTC().Format(quotaHistoryPassTimeLayout)
+	if c.warnHour != hour {
+		clear(c.warnings)
+		c.warnHour = hour
+	}
+	for _, failure := range failures {
+		if failure == nil {
+			continue
+		}
+		authIndex := failure.target.auth.Index
+		warningKey := authIndex + "\x00" + hour
+		if _, warned := c.warnings[warningKey]; warned {
+			continue
+		}
+		c.warnings[warningKey] = struct{}{}
+		log.WithFields(log.Fields{
+			"provider":   failure.target.provider,
+			"auth_index": authIndex,
+			"reason":     quotaHistoryFailureReason(failure),
+		}).Warn(quotaHistoryWarningLogMessage)
+	}
+}
+
+func quotaHistoryFailureReason(failure *quotaHistoryFailure) string {
+	if failure == nil {
+		return quotaHistoryProbeReason
+	}
+	switch failure.kind {
+	case "write":
+		return quotaHistoryStoreWriteReason
+	}
+	if failure.err == nil {
+		return quotaHistoryProbeReason
+	}
+	if errors.Is(failure.err, errQuotaHistoryUnsupportedProvider) {
+		return quotaHistoryUnsupportedReason
+	}
+	message := strings.ToLower(failure.err.Error())
+	switch {
+	case strings.Contains(message, "status 401"), strings.Contains(message, "status 403"):
+		return quotaHistoryProbeAuthReason
+	case strings.Contains(message, "status 429"):
+		return quotaHistoryProbeLimitReason
+	default:
+		return quotaHistoryProbeReason
 	}
 }
 
@@ -103,7 +408,7 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 	case "opendesign":
 		endpoint, name = opendesignQuotaURL(auth), "OpenDesign"
 	default:
-		return nil, fmt.Errorf("unsupported quota provider")
+		return nil, errQuotaHistoryUnsupportedProvider
 	}
 	_, err = runUsageProbeWindowsWithMode(ctx, h, auth, name, endpoint, func(body []byte) ([]model.ProviderQuotaWindow, error) {
 		root := gjson.ParseBytes(body)
