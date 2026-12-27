@@ -140,11 +140,15 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 }
 
 // dockerWrapper labels task containers so leftovers can be removed, limits their
-// memory and the servers they can look up, runs the sealed image instead of the published
-// one, and replaces the
-// placeholder key with the real one from a private file. The key therefore never
-// appears in a process list.
+// memory and the servers they can reach, runs the sealed image instead of the published
+// one, and replaces the placeholder key with the real one from a private file. The key
+// therefore never appears in a process list.
+//
+// The task shares the network of a small container that first gives up its default route.
+// Blocking names alone is not enough, because a model can know a server's IP address. The
+// task has no right to change routes, so it cannot undo this.
 func dockerWrapper(workDir, memory string) string {
+	labels := `--label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID"`
 	return `#!/bin/sh
 set -eu
 [ "${1:-}" = run ] || exec docker "$@"
@@ -165,7 +169,14 @@ while [ "$count" -gt 0 ]; do
   count=$((count - 1))
 done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
-exec docker run --label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID" --memory ` + shellQuote(memory) + ` --dns 127.0.0.1 $CPA_TASK_HOSTS "$@"
+network=$(docker run -d ` + labels + ` --memory 32m --log-driver none --cap-add NET_ADMIN --dns 127.0.0.1 $CPA_TASK_HOSTS ` + monitorImage + ` sleep 2147483647)
+docker exec "$network" sh -c 'set -eu
+gateway=$(ip route | sed -n "s/^default via \([^ ]*\).*/\1/p")
+for address in "$@"; do [ "$address" = "$gateway" ] || ip route add "$address" via "$gateway"; done
+ip route del default
+ip -6 route del default 2>/dev/null || true
+if ip route | grep -q ^default; then exit 1; fi' sh $CPA_TASK_ADDRESSES
+exec docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --network "container:$network" "$@"
 `
 }
 

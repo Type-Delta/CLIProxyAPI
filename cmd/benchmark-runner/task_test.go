@@ -30,18 +30,25 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 		}
 		return path
 	}
-	write("docker", "#!/bin/sh\nprintf '%s\\n' \"$@\"\necho \"env=$OPENAI_API_KEY\"\n", 0o700)
+	write("docker", `#!/bin/sh
+case "$*" in
+  *NET_ADMIN*) echo network-1; exit ;;
+  "exec network-1 "*) [ -n "${ROUTES_FAIL:-}" ] && exit 1; echo "$*" | grep -q "192.0.2.1$" && exit ;;
+esac
+printf '%s\n' "$@"
+echo "env=$OPENAI_API_KEY"
+`, 0o700)
 	wrapper := write("wrapper", dockerWrapper("/work dir", "6g"), 0o700)
 	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "published", "-lc", "sleep; done")
 	command.Env = []string{"PATH=" + directory + ":" + os.Getenv("PATH"), "CPA_TASK_ID=t1", "CPA_TASK_KEY_FILE=" + write("key", "sk-secret", 0o600),
-		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed", "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1"}
+		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed", "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_ADDRESSES=192.0.2.1"}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
-		"--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret"}
+		"--network", "container:network-1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
 	}
@@ -49,6 +56,43 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 	other.Env = command.Env
 	if output, err = other.CombinedOutput(); err == nil {
 		t.Fatalf("a task started from an image that was not sealed: %s", output)
+	}
+	open := exec.Command(wrapper, "run", "published")
+	open.Env = append(slices.Clone(command.Env), "ROUTES_FAIL=1")
+	if output, err = open.CombinedOutput(); err == nil {
+		t.Fatalf("a task started with an open network: %s", output)
+	}
+}
+
+// A model once typed GitHub's IP address from memory and downloaded the fix.
+func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
+	if os.Getenv("CPA_BENCHMARK_RESOURCE_INTEGRATION") != "1" {
+		t.Skip("set CPA_BENCHMARK_RESOURCE_INTEGRATION=1 to run the Docker integration")
+	}
+	directory := t.TempDir()
+	wrapper, key := filepath.Join(directory, "wrapper"), filepath.Join(directory, "key")
+	for path, content := range map[string]string{wrapper: dockerWrapper(directory, "64m"), key: "sk-secret"} {
+		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { (&tools{workDir: directory}).removeContainers(context.Background(), "") })
+	command := exec.Command(wrapper, "run", "--rm", "published", "sh", "-c",
+		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`)
+	command.Env = append(os.Environ(), "CPA_TASK_ID=routes", "CPA_TASK_KEY_FILE="+key, "CPA_TASK_SOURCE_IMAGE=published",
+		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_ADDRESSES=192.0.2.1")
+	data, err := command.CombinedOutput()
+	output := string(data)
+	if err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	for _, want := range []string{"nameserver 127.0.0.1", "cpa.example", "192.0.2.1 via ", "not permitted", "Network is unreachable"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("missing %q in:\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "default via") {
+		t.Errorf("the task has a default route:\n%s", output)
 	}
 }
 
