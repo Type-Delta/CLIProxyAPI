@@ -110,6 +110,23 @@ func TestReadResult(t *testing.T) {
 	}
 }
 
+func TestTimeLimitDuringGradingIsNotAModelTimeout(t *testing.T) {
+	output := t.TempDir()
+	instance := filepath.Join(output, "instances", "one")
+	if err := os.MkdirAll(filepath.Join(instance, "test"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(instance, "result.json"), []byte(`{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`), 0o600)
+	for _, want := range []string{benchmark.ReasonTimeout, benchmark.ReasonRunnerError} {
+		got := report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
+		readResult(output, benchmark.HarnessCodex, &got)
+		if got.Reason != want {
+			t.Fatalf("got %q, want %q", got.Reason, want)
+		}
+		_ = os.WriteFile(filepath.Join(instance, "test", "test_stdout.txt"), nil, 0o600)
+	}
+}
+
 func TestReadCaseTitles(t *testing.T) {
 	suite := t.TempDir()
 	prompts := map[string]string{

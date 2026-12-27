@@ -42,7 +42,7 @@ The token can fetch tasks and report results. It cannot call models or managemen
 
 ## Read the results
 
-- **Not scored.** A task that ended because the provider or runner failed is tried up to three times, then counted separately. It never lowers the score. A timeout is not scored and not retried.
+- **Not scored.** A task that ended because the provider or runner failed is tried up to three times, then counted separately. It never lowers the score. A timeout is not scored and not retried, unless the model had finished and the time ran out during grading.
 - **Skipped.** If no credential can serve a model for two minutes, CPA skips the rest of its tasks at every effort and moves on. It waits instead for a cooldown that ends within ten minutes, or for a credential at its load limit. Skipped tasks count as not scored and appear as one entry per effort in Logs.
 - **Drop check.** CPA pools the last two completed runs and compares them with all earlier ones that used the same tasks. It reports a drop when a one-sided Fisher exact test gives p < 0.05 and the pass rate fell by at least the configured limit. A likely but smaller fall is shown as possibly lower. The first check needs three runs.
 - **Official scores.** CPA reads MarginLab's public feed at most every six hours while models are configured. The feed is free for non-commercial use with attribution. It covers all 50 tasks in their published form and its own model list, so compare the direction, not the level.

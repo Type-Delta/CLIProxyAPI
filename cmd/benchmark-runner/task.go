@@ -62,13 +62,13 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	if err == nil {
 		sealed, err = t.seal(ctx, item.assignment.Case)
 	}
-	// A task that ignores its own time limit is killed a little later.
-	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+5*time.Minute)
+	// The tool starts the whole task again when its time limit passes, so it is stopped soon after.
+	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+time.Minute)
 	defer cancel()
 	if err == nil {
 		err = t.run(limited, item, sealed, id, directory, secrets)
 	}
-	if errors.Is(limited.Err(), context.DeadlineExceeded) {
+	if errors.Is(limited.Err(), context.DeadlineExceeded) && !gradingStarted(filepath.Join(directory, "output")) {
 		result.Reason = benchmark.ReasonTimeout
 	}
 	if err != nil {
@@ -245,6 +245,13 @@ func tomlString(value string) string {
 	return string(data)
 }
 
+// gradingStarted reports whether the model finished and the hidden tests began. A time limit
+// that passes after that is the runner's failure, which CPA retries, not a slow model.
+func gradingStarted(output string) bool {
+	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "test", "test_stdout.txt"))
+	return err == nil && len(paths) > 0
+}
+
 func readResult(output string, harness benchmark.Harness, result *report) {
 	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "result.json"))
 	if err != nil || len(paths) != 1 {
@@ -277,7 +284,7 @@ func readResult(output string, harness benchmark.Harness, result *report) {
 	case "test_failed":
 		result.Outcome, result.Reason = benchmark.OutcomeFail, ""
 	default:
-		if graded.InfraFailureReason == "instance_timeout" {
+		if graded.InfraFailureReason == "instance_timeout" && !gradingStarted(output) {
 			result.Reason = benchmark.ReasonTimeout
 		}
 	}
