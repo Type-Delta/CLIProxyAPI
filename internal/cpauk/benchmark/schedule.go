@@ -32,6 +32,18 @@ const (
 var temporaryFailures = []string{"provider.overloaded", "provider.rate_limited", "provider.unavailable", "provider.timeout",
 	"provider.connection", "cached.overloaded", "cached.rate_limited", "cached.other", "cpa.network"}
 
+func (u *Usage) temporaryFailure() bool {
+	return u != nil && slices.Contains(temporaryFailures, u.LastFailure)
+}
+
+// lastTrouble is when the provider's trouble last ended the task, if that was its last try.
+func (a *Attempt) lastTrouble() time.Time {
+	if last := len(a.Discarded) - 1; last >= 0 && a.Discarded[last].Usage.temporaryFailure() {
+		return a.Discarded[last].EndedAt
+	}
+	return time.Time{}
+}
+
 type modelState struct {
 	info AvailabilityInfo
 	// since is when the model was first seen unusable without a known reset.
@@ -61,10 +73,6 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 			continue
 		}
 		state := &modelState{info: s.availabilityLocked(ctx, set, target)}
-		if retryAt := set.overloadedUntil(key); retryAt.After(now) {
-			// CPA's own cooldown after an overload is much shorter.
-			state.info.State, state.info.RetryAt = Unavailable, later(retryAt, state.info.RetryAt)
-		}
 		before := previous[key]
 		if state.info.State == Unavailable && !state.info.RetryAt.After(now) {
 			state.info.RetryAt, state.since = time.Time{}, now
@@ -87,30 +95,6 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 			s.models[key] = &modelState{info: AvailabilityInfo{State: Available, Providers: state.info.Providers}}
 		}
 	}
-}
-
-// overloadedUntil is when a model may be tried again after its provider was overloaded.
-// A task that was scored since then shows that the provider is back.
-func (s *Set) overloadedUntil(modelKey string) time.Time {
-	var failed, retryAt, scored time.Time
-	for index := range s.Attempts {
-		attempt := &s.Attempts[index]
-		if target := s.target(attempt.TargetID); target.modelKey() != modelKey {
-			continue
-		}
-		if attempt.State == AttemptDone && attempt.Outcome != OutcomeInvalid {
-			scored = later(scored, attempt.EndedAt)
-		}
-		for _, try := range attempt.Discarded {
-			if !try.RetryAt.IsZero() {
-				failed, retryAt = later(failed, try.EndedAt), later(retryAt, try.RetryAt)
-			}
-		}
-	}
-	if scored.After(failed) {
-		return time.Time{}
-	}
-	return retryAt
 }
 
 // groupLocked names the providers whose quota the target uses.
@@ -159,7 +143,8 @@ func (s *Service) startTasksLocked(ctx context.Context, set *Set, request PollRe
 
 // nextLocked picks the task to start next and says what holds it back. Providers share
 // the slots evenly, so quota is used wherever it is available. Within one provider the
-// order of the list decides.
+// order of the list decides. A task that its provider's trouble ended goes to the back of
+// the line, so a provider that fails fast cannot keep the others waiting.
 func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.Time) (*Attempt, Parallel) {
 	var running []*Attempt
 	first := make(map[string]*Attempt)
@@ -174,7 +159,7 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 			busyModels[strings.ToLower(target.Model)] = target.modelKey()
 			serialBusy = serialBusy || !target.Harness.sendsSessionID()
 		case AttemptPending:
-			if first[attempt.TargetID] == nil {
+			if before := first[attempt.TargetID]; before == nil || attempt.lastTrouble().Before(before.lastTrouble()) {
 				first[attempt.TargetID] = attempt
 			}
 		}
@@ -197,7 +182,8 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 		case serialBusy && !target.Harness.sendsSessionID():
 			held[HoldSerial] = true
 		default:
-			if count := load[s.groupLocked(target)]; next == nil || count < least {
+			count := load[s.groupLocked(target)]
+			if next == nil || count < least || (count == least && attempt.lastTrouble().Before(next.lastTrouble())) {
 				next, least = attempt, count
 			}
 		}

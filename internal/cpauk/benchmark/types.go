@@ -301,8 +301,6 @@ type Attempt struct {
 	Reason   string       `json:"reason,omitempty"`
 	// Postponed: quota ran out or the provider was overloaded, so this try does not count against maxTries.
 	Postponed bool `json:"postponed,omitempty"`
-	// RetryAt is when the model may be tried again after its provider was overloaded.
-	RetryAt time.Time `json:"retry_at,omitzero"`
 	// Interrupted: CPA restarted during this try, so a timeout may not be the model's fault.
 	Interrupted bool `json:"interrupted,omitempty"`
 	// Recorded: a full telemetry record was kept for this try.

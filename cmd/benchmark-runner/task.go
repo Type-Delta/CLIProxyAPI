@@ -237,6 +237,8 @@ func agentConfig(item task, definition string) (string, error) {
 			`name = "CLIProxyAPI"`,
 			"base_url = " + tomlString(item.cpaURL+"/v1"),
 			`wire_api = "responses"`,
+			// The wait doubles from 0.2 seconds, so twelve cover about 14 minutes of trouble.
+			`stream_max_retries = 12`,
 			`http_headers = { "x-openai-actor-authorization" = "cpa" }`,
 			// auth.command, unlike env_key, makes Codex load CPA's model catalog.
 			`auth = { command = "sh", args = ["-c", "printf %s \"$OPENAI_API_KEY\""] }`,
@@ -246,7 +248,9 @@ func agentConfig(item task, definition string) (string, error) {
 	case benchmark.HarnessClaude:
 		settings, err := json.Marshal(map[string]any{"model": model, "effortLevel": effort, "permissionMode": "acceptEdits",
 			"permissions": map[string]any{"deny": []string{"WebSearch", "WebFetch"}},
-			"env":         map[string]string{"ANTHROPIC_BASE_URL": item.cpaURL}})
+			"env": map[string]string{"ANTHROPIC_BASE_URL": item.cpaURL,
+				// Without the watchdog, Opus with an API key stops at the third overload.
+				"CLAUDE_CODE_RETRY_WATCHDOG": "1", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS": "1800000"}})
 		if err != nil {
 			return "", err
 		}

@@ -37,14 +37,16 @@ const (
 	runnerLostAfter = 15 * time.Minute
 	setTimeout      = 72 * time.Hour
 	maxTries        = 3
-	// maxPostponed bounds how often one task is repeated because quota ran out or the
-	// provider was overloaded. With overloadPause it covers ten hours of overload.
+	// maxPostponed bounds how often one task is repeated because quota ran out, and is
+	// the least number of free repeats after an overload.
 	maxPostponed = 30
-	// overloadPause is how long a model rests after its provider's trouble ended a task.
-	overloadPause = 20 * time.Minute
-	// attemptTimeout only ends tasks that are stuck. A slow provider makes a task take
-	// several times as long, and that is not the model's fault.
-	attemptTimeout = 2 * time.Hour
+	// troubleLimit is how long one task is repeated for free while its provider is
+	// overloaded. There is no pause between tries, because an overloaded provider still
+	// answers some requests and only asking again finds out which.
+	troubleLimit = 6 * time.Hour
+	// attemptTimeout only ends tasks that are stuck. The CLIs and CPA retry overloaded
+	// requests inside a task, which can make it take several times as long.
+	attemptTimeout = 4 * time.Hour
 	maxStoreBytes  = 256 << 20
 	// keptSets bounds the history, over a year and a half of runs every three days.
 	keptSets = 200
@@ -469,7 +471,7 @@ func (s *Service) settle(ctx context.Context) {
 
 // finishLocked decides the final outcome. A failed answer only counts against
 // the model when its last request succeeded; otherwise the provider cut it off.
-// When quota or the provider's capacity ran out, the try is repeated later for free.
+// When quota or the provider's capacity ran out, the try is repeated for free.
 func (s *Service) finishLocked(ctx context.Context, set *Set, attempt *Attempt, usage *Usage) {
 	attempt.Usage = usage
 	if attempt.Outcome != OutcomePass && usage != nil {
@@ -480,22 +482,30 @@ func (s *Service) finishLocked(ctx context.Context, set *Set, attempt *Attempt, 
 			attempt.Outcome, attempt.Reason = OutcomeInvalid, ReasonProviderError
 		}
 	}
-	postponed := 0
+	outOfQuota, troubles, troubleSince := 0, 0, time.Time{}
 	for index := range attempt.Discarded {
-		if attempt.Discarded[index].Postponed {
-			postponed++
+		switch try := &attempt.Discarded[index]; {
+		case !try.Postponed:
+		case try.Usage.temporaryFailure():
+			if troubleSince.IsZero() {
+				troubleSince = try.EndedAt
+			}
+			troubles++
+		default:
+			outOfQuota++
 		}
 	}
-	if attempt.Outcome == OutcomeInvalid && attempt.Reason == ReasonProviderError && postponed < maxPostponed {
-		attempt.Postponed = s.availabilityLocked(ctx, set, set.target(attempt.TargetID)).State != Available
-		if slices.Contains(temporaryFailures, usage.LastFailure) {
-			attempt.Postponed, attempt.RetryAt = true, s.options.Now().UTC().Add(overloadPause)
+	if attempt.Outcome == OutcomeInvalid && attempt.Reason == ReasonProviderError {
+		if usage.temporaryFailure() {
+			attempt.Postponed = troubles < maxPostponed || attempt.EndedAt.Sub(troubleSince) < troubleLimit
+		} else if outOfQuota < maxPostponed {
+			attempt.Postponed = s.availabilityLocked(ctx, set, set.target(attempt.TargetID)).State != Available
 		}
 	}
 	event := Event{Kind: EventTaskFinished, TargetID: attempt.TargetID, Case: attempt.Case, Result: string(attempt.Outcome),
 		Reason: attempt.Reason, Detail: attempt.Detail}
 	retry := attempt.Outcome == OutcomeInvalid && (attempt.Postponed ||
-		((attempt.Reason != ReasonTimeout || attempt.Interrupted) && attempt.Tries-postponed < maxTries))
+		((attempt.Reason != ReasonTimeout || attempt.Interrupted) && attempt.Tries-outOfQuota-troubles < maxTries))
 	if retry {
 		event.Kind = EventTaskRetried
 	}
