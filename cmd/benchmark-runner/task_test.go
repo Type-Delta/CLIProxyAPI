@@ -32,11 +32,10 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 	}
 	write("docker", `#!/bin/sh
 case "$*" in
-  *NET_ADMIN*) echo network-1; exit ;;
-  "exec network-1 "*) [ -n "${ROUTES_FAIL:-}" ] && exit 1; echo "$*" | grep -q "192.0.2.1$" && exit ;;
+  *"NET_ADMIN --network container:task-1 "*" 192.0.2.1") [ -z "${ROUTES_FAIL:-}" ]; exit ;;
 esac
-printf '%s\n' "$@"
-echo "env=$OPENAI_API_KEY"
+printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
+[ "$1" != run ] || echo task-1
 `, 0o700)
 	wrapper := write("wrapper", dockerWrapper("/work dir", "6g"), 0o700)
 	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "published", "-lc", "sleep; done")
@@ -48,7 +47,7 @@ echo "env=$OPENAI_API_KEY"
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
-		"--network", "container:network-1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret"}
+		"--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret", "task-1"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
 	}
@@ -59,7 +58,7 @@ echo "env=$OPENAI_API_KEY"
 	}
 	open := exec.Command(wrapper, "run", "published")
 	open.Env = append(slices.Clone(command.Env), "ROUTES_FAIL=1")
-	if output, err = open.CombinedOutput(); err == nil {
+	if output, err = open.CombinedOutput(); err == nil || !strings.HasSuffix(string(output), "rm\n-f\ntask-1\nenv=sk-secret\n") {
 		t.Fatalf("a task started with an open network: %s", output)
 	}
 }
@@ -77,11 +76,27 @@ func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { (&tools{workDir: directory}).removeContainers(context.Background(), "") })
-	command := exec.Command(wrapper, "run", "--rm", "published", "sh", "-c",
-		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`)
+	// The benchmark tool starts an idle container with a published port, then asks for the port.
+	command := exec.Command(wrapper, "run", "-d", "-p", "127.0.0.1::8080", "published", "httpd", "-f", "-p", "8080")
 	command.Env = append(os.Environ(), "CPA_TASK_ID=routes", "CPA_TASK_KEY_FILE="+key, "CPA_TASK_SOURCE_IMAGE=published",
 		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_ADDRESSES=192.0.2.1")
-	data, err := command.CombinedOutput()
+	command.Stderr = os.Stderr
+	container, err := command.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.TrimSpace(string(container))
+	port, err := exec.Command("docker", "port", id, "8080").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.Get("http://" + strings.TrimSpace(string(port)))
+	if err != nil {
+		t.Fatalf("the published port does not answer: %v", err)
+	}
+	_ = response.Body.Close()
+	data, err := exec.Command("docker", "exec", id, "sh", "-c",
+		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`).CombinedOutput()
 	output := string(data)
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)

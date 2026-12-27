@@ -144,9 +144,10 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 // one, and replaces the placeholder key with the real one from a private file. The key
 // therefore never appears in a process list.
 //
-// The task shares the network of a small container that first gives up its default route.
-// Blocking names alone is not enough, because a model can know a server's IP address. The
-// task has no right to change routes, so it cannot undo this.
+// The benchmark tool starts the task container idle ("run -d") and works in it afterwards.
+// In between, a helper that shares its network removes the default route. Blocking names
+// alone is not enough, because a model can know a server's IP address. The task has no right
+// to change routes, so it cannot undo this.
 func dockerWrapper(workDir, memory string) string {
 	labels := `--label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID"`
 	return `#!/bin/sh
@@ -169,14 +170,14 @@ while [ "$count" -gt 0 ]; do
   count=$((count - 1))
 done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
-network=$(docker run -d ` + labels + ` --memory 32m --log-driver none --cap-add NET_ADMIN --dns 127.0.0.1 $CPA_TASK_HOSTS ` + monitorImage + ` sleep 2147483647)
-docker exec "$network" sh -c 'set -eu
+container=$(docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --dns 127.0.0.1 $CPA_TASK_HOSTS "$@")
+docker run --rm ` + labels + ` --memory 32m --log-driver none --cap-add NET_ADMIN --network "container:$container" ` + monitorImage + ` sh -c 'set -eu
 gateway=$(ip route | sed -n "s/^default via \([^ ]*\).*/\1/p")
 for address in "$@"; do [ "$address" = "$gateway" ] || ip route add "$address" via "$gateway"; done
 ip route del default
 ip -6 route del default 2>/dev/null || true
-if ip route | grep -q ^default; then exit 1; fi' sh $CPA_TASK_ADDRESSES
-exec docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --network "container:$network" "$@"
+if ip route | grep -q ^default; then exit 1; fi' sh $CPA_TASK_ADDRESSES >&2 || { docker rm -f "$container" >&2; exit 1; }
+echo "$container"
 `
 }
 
