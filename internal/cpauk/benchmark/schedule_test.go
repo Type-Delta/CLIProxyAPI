@@ -429,7 +429,7 @@ func TestMemoryDecidesAboutTasks(t *testing.T) {
 	b.taskMB = 200
 	b.docker.MemoryAvailableMB = 1000 + 2048 + 800 - 1
 	b.want("1 MB short", b.pollFor(3*time.Minute))
-	if parallel := b.active().Parallel; parallel.Hold != HoldMemory || parallel.NeededMB != 3048 || parallel.AvailableMB != 3047 || b.active().Wait != nil {
+	if parallel := b.active().Parallel; parallel.Hold != HoldMemory || parallel.NeededMB != 3048 || parallel.AvailableMB != 3047 || parallel.ReservedMB != 800 || b.active().Wait != nil {
 		t.Fatalf("parallel = %+v", parallel)
 	}
 	settings := b.service.Status().Settings
@@ -458,7 +458,7 @@ func TestBusyProcessorHoldsTasks(t *testing.T) {
 	// The new task alone keeps the machine busy, although ten minutes average below the limit.
 	b.host.CPUPercent = 70
 	b.want("busy since the newest task", b.pollFor(2*time.Minute))
-	if parallel := b.active().Parallel; parallel.Hold != HoldCPU || parallel.CPUPercent != 70 {
+	if parallel := b.active().Parallel; parallel.Hold != HoldCPU || parallel.CPUPercent != 70 || parallel.CPUSince == nil || !parallel.CPUSince.Equal(b.service.doc.Runner.LastSeenAt.Add(-cpuWindow)) {
 		t.Fatalf("parallel = %+v", parallel)
 	}
 }

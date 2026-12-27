@@ -106,6 +106,15 @@ func TestSetSharesSlotsBetweenProvidersAndRotatesKey(t *testing.T) {
 	if err = service.Report(Report{Lease: first.Assignments[0].Lease, Outcome: OutcomePass, SessionID: "codex:1", Scan: scan}); err != nil {
 		t.Fatal(err)
 	}
+	// The row and the total must agree while the ended task waits for its usage records.
+	active := service.Status().Active
+	running, settling := 0, 0
+	for _, target := range active.Targets {
+		running, settling = running+target.Running, settling+target.Settling
+	}
+	if running != active.Parallel.Running || running != len(first.Assignments)-1 || settling != 1 {
+		t.Fatalf("running %d of %d, settling %d", running, active.Parallel.Running, settling)
+	}
 	again := poll(t, service, first.SetID, leases(first)[1:], 5)
 	if len(again.Assignments) != 1 || again.Assignments[0].Harness != HarnessCodex || again.Key != "" {
 		t.Fatalf("the free slot must go to the idle provider: %+v", again)

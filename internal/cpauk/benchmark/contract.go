@@ -88,6 +88,10 @@ type Parallel struct {
 	NeededMB    int64   `json:"needed_mb"`
 	AvailableMB int64   `json:"available_mb"`
 	CPUPercent  float64 `json:"cpu_percent"`
+	// ReservedMB is what the running tasks may still grow by. AvailableMB leaves it out.
+	ReservedMB int64 `json:"reserved_mb"`
+	// CPUSince starts the time whose average CPU use decides about the next task.
+	CPUSince *time.Time `json:"cpu_since"`
 }
 
 // What an estimate is based on.

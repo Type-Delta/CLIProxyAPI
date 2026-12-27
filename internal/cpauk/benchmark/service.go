@@ -982,9 +982,11 @@ type TargetProgress struct {
 	Total   int    `json:"total"`
 	Done    int    `json:"done"`
 	Running int    `json:"running"`
-	Passed  int    `json:"passed"`
-	Failed  int    `json:"failed"`
-	Invalid int    `json:"invalid"`
+	// Settling counts tasks that ended and wait for CPA's usage records.
+	Settling int `json:"settling"`
+	Passed   int `json:"passed"`
+	Failed   int `json:"failed"`
+	Invalid  int `json:"invalid"`
 	// Skipped is the part of Invalid given up before a try could start.
 	Skipped int `json:"skipped"`
 	// State is one of the Target* constants.
@@ -1078,7 +1080,7 @@ func (s *Service) Status() Status {
 				active.Parallel.Running++
 				progress.Running++
 			case AttemptSettling:
-				progress.Running++
+				progress.Settling++
 			case AttemptDone:
 				progress.Done++
 				switch attempt.Outcome {
@@ -1100,7 +1102,7 @@ func (s *Service) Status() Status {
 		switch {
 		case progress.Done == progress.Total:
 			progress.State = TargetDone
-		case progress.Running > 0:
+		case progress.Running+progress.Settling > 0:
 			progress.State = TargetRunning
 		case state != nil && state.info.State == Unavailable:
 			progress.State, progress.RetryAt = TargetPostponed, optionalTime(state.info.RetryAt)

@@ -235,19 +235,25 @@ func (s *Service) admitLocked(set *Set, next *Attempt, running []*Attempt, faile
 		}
 		if peak, known := s.peakLocked(attempt.Case); known {
 			// Leave what the running tasks may still grow to.
-			parallel.AvailableMB -= max(0, peak-try.memoryMB)
+			parallel.ReservedMB += max(0, peak-try.memoryMB)
 		}
 	}
+	parallel.AvailableMB -= parallel.ReservedMB
 	parallel.NeededMB = unknownTaskMB
 	if peak, known := s.peakLocked(next.Case); known {
 		parallel.NeededMB = peak + s.doc.Settings.TaskHeadroomMB
 	}
-	busy, covered := averageCPU(samples, now.Add(-cpuWindow))
+	since := now.Add(-cpuWindow)
+	busy, covered := averageCPU(samples, since)
 	parallel.CPUPercent = busy
 	if !newest.IsZero() {
 		recent, _ := averageCPU(samples, newest)
 		parallel.CPUPercent = max(busy, recent)
+		if newest.Before(since) {
+			since = newest
+		}
 	}
+	parallel.CPUSince = &since
 	switch {
 	case !measured || covered < minMeasured:
 		parallel.Hold = HoldMeasuring
