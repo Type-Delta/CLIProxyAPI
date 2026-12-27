@@ -8,7 +8,6 @@ import (
 	"math"
 	"net/http"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -76,12 +75,12 @@ func TestCaseTitlesSurviveRestart(t *testing.T) {
 	}
 }
 
-func goodUsage(context.Context, string, time.Time, time.Time) (Usage, error) {
+func goodUsage(context.Context, UsageQuery) (Usage, error) {
 	cost := int64(500_000_000)
 	return Usage{Requests: 3, TotalTokens: 100, CostNanoUSD: &cost}, nil
 }
 
-func TestSetRunsTargetsInOrderAndRotatesKey(t *testing.T) {
+func TestSetSharesSlotsBetweenProvidersAndRotatesKey(t *testing.T) {
 	service, clock, path := newTestService(t, goodUsage)
 	poll(t, service, "", nil, 0)
 	if err := service.Start(nil); err != nil {
@@ -91,8 +90,12 @@ func TestSetRunsTargetsInOrderAndRotatesKey(t *testing.T) {
 	if len(first.Assignments) != 2 || first.Key == "" || !service.KeyValid(first.Key) {
 		t.Fatalf("first poll = %+v", first)
 	}
-	if service.Policy().Allows("claude", "x") || !service.Policy().Allows("codex", "x") {
-		t.Fatal("the running target's provider must limit credentials")
+	if first.Assignments[0].Harness != HarnessCodex || first.Assignments[1].Harness != HarnessClaude {
+		t.Fatalf("each provider must get a slot: %+v", first.Assignments)
+	}
+	if service.Policy("gpt-6.2-sol").Allows("claude", "x") || !service.Policy("GPT-6.2-Sol(high)").Allows("codex", "x") ||
+		!service.Policy("claude-opus-5-6").Allows("claude", "x") {
+		t.Fatal("each model's own providers must limit its credentials")
 	}
 	// A restart keeps the key working because only its hash is stored.
 	restarted, err := New(Options{Path: path, Now: service.options.Now})
@@ -103,17 +106,16 @@ func TestSetRunsTargetsInOrderAndRotatesKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	again := poll(t, service, first.SetID, leases(first)[1:], 5)
-	if len(again.Assignments) != 0 || again.Key != "" {
-		t.Fatalf("second target started before the first finished: %+v", again)
+	if len(again.Assignments) != 1 || again.Assignments[0].Harness != HarnessCodex || again.Key != "" {
+		t.Fatalf("the free slot must go to the idle provider: %+v", again)
 	}
-	_ = service.Report(Report{Lease: first.Assignments[1].Lease, Outcome: OutcomeFail, SessionID: "codex:2"})
-	second := poll(t, service, first.SetID, nil, 5)
-	if len(second.Assignments) != 2 || second.Assignments[0].Harness != HarnessClaude || second.Key != "" {
-		t.Fatalf("second target = %+v", second)
+	_ = service.Report(Report{Lease: first.Assignments[1].Lease, Outcome: OutcomePass, SessionID: "claude:x"})
+	second := poll(t, service, first.SetID, leases(again), 5)
+	if len(second.Assignments) != 1 || second.Assignments[0].Harness != HarnessClaude || second.Key != "" {
+		t.Fatalf("second task = %+v", second)
 	}
-	for _, lease := range leases(second) {
-		_ = service.Report(Report{Lease: lease, Outcome: OutcomePass, SessionID: "claude:x"})
-	}
+	_ = service.Report(Report{Lease: again.Assignments[0].Lease, Outcome: OutcomeFail, SessionID: "codex:2"})
+	_ = service.Report(Report{Lease: second.Assignments[0].Lease, Outcome: OutcomePass, SessionID: "claude:x"})
 	clock.advance(settleDelay)
 	service.settle(context.Background())
 	service.advance()
@@ -135,7 +137,7 @@ func TestSetRunsTargetsInOrderAndRotatesKey(t *testing.T) {
 
 func TestProviderFailuresAreRetriedAndNeverScored(t *testing.T) {
 	cost := int64(1_000_000_000)
-	service, clock, _ := newTestService(t, func(context.Context, string, time.Time, time.Time) (Usage, error) {
+	service, clock, _ := newTestService(t, func(context.Context, UsageQuery) (Usage, error) {
 		return Usage{Requests: 2, CostNanoUSD: &cost, LastRequestFailed: true}, nil
 	})
 	poll(t, service, "", nil, 0)
@@ -416,7 +418,7 @@ func TestModelEntryRunsEachEffortOnSelectedProviders(t *testing.T) {
 		t.Fatalf("targets = %v", ids)
 	}
 	for provider, want := range map[string]bool{"claude": true, "Kiro": true, "antigravity": false} {
-		if service.Policy().Allows(provider, "x") != want {
+		if service.Policy("claude-opus-5-6").Allows(provider, "x") != want {
 			t.Errorf("%s allowed = %v", provider, !want)
 		}
 	}
@@ -433,6 +435,7 @@ func TestSettingsValidation(t *testing.T) {
 		"zone":        func(s *Settings) { s.TimeZone = "Mars/Base" },
 		"tasks":       func(s *Settings) { s.TaskCount = 51 },
 		"concurrency": func(s *Settings) { s.Concurrency = 9 },
+		"headroom":    func(s *Settings) { s.TaskHeadroomMB = 16385 },
 		"cost":        func(s *Settings) { s.MaxCostUSD = math.NaN() },
 	}
 	for name, mutate := range mutations {
@@ -497,8 +500,8 @@ func TestHistoryIsBounded(t *testing.T) {
 func TestAntigravityTasksRunAloneAndMatchUsageByTime(t *testing.T) {
 	var sessions []string
 	var from, to time.Time
-	service, clock, _ := newTestService(t, func(_ context.Context, session string, start, end time.Time) (Usage, error) {
-		sessions, from, to = append(sessions, session), start, end
+	service, clock, _ := newTestService(t, func(_ context.Context, query UsageQuery) (Usage, error) {
+		sessions, from, to = append(sessions, query.SessionID+query.Model), query.Start, query.End
 		return Usage{Requests: 1}, nil
 	})
 	settings := testSettings()
@@ -523,70 +526,11 @@ func TestAntigravityTasksRunAloneAndMatchUsageByTime(t *testing.T) {
 	ended := clock.now
 	clock.advance(settleDelay)
 	service.settle(context.Background())
-	if len(sessions) != 1 || sessions[0] != "" || !from.Equal(started) || !to.Equal(ended) {
+	if len(sessions) != 1 || sessions[0] != "gemini-4-neon-high" || !from.Equal(started) || !to.Equal(ended) {
 		t.Fatalf("usage read = %v %s-%s", sessions, from, to)
 	}
 	if attempt := service.doc.Sets[0].Attempts[0]; attempt.State != AttemptDone || attempt.Outcome != OutcomeFail {
 		t.Fatalf("attempt = %+v", attempt)
-	}
-}
-
-func TestModelWithoutCredentialIsSkippedAtEveryEffort(t *testing.T) {
-	service, clock, _ := newTestService(t, goodUsage)
-	settings := testSettings()
-	settings.Models = []ModelEntry{
-		{Model: "gpt-6.3-astra", Providers: []string{"codex"}, Efforts: []string{"medium", "high"}},
-		{Model: "claude-opus-5-6", Efforts: []string{"high"}},
-	}
-	if err := service.UpdateSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-	state := map[string]Availability{"gpt-6.3-astra": AvailableSoon}
-	service.options.Availability = func(_ context.Context, model string, policy *Policy) Availability {
-		if model == "gpt-6.3-astra" && !slices.Equal(policy.Providers, []string{"codex"}) {
-			t.Errorf("policy = %+v", policy)
-		}
-		return state[model]
-	}
-	poll(t, service, "", nil, 0)
-	if err := service.Start(nil); err != nil {
-		t.Fatal(err)
-	}
-	expect := func(step string, count int, model string) PollResponse {
-		t.Helper()
-		response := poll(t, service, "", nil, 1)
-		if len(response.Assignments) != count || (count > 0 && response.Assignments[0].Model != model) || (count == 0 && response.Key != "") {
-			t.Fatalf("%s: %+v", step, response)
-		}
-		return response
-	}
-	expect("short cooldown", 0, "")
-	clock.advance(skipAfter * 5)
-	expect("a short cooldown never skips", 0, "")
-	state["gpt-6.3-astra"] = Available
-	lease := leases(expect("recovered", 1, "gpt-6.3-astra"))[0]
-	if err := service.Report(Report{Lease: lease, Outcome: OutcomePass, SessionID: "codex:1"}); err != nil {
-		t.Fatal(err)
-	}
-	clock.advance(settleDelay)
-	service.settle(context.Background())
-	state["gpt-6.3-astra"] = Unavailable
-	expect("grace period", 0, "")
-	clock.advance(skipAfter - time.Second)
-	expect("still in the grace period", 0, "")
-	clock.advance(time.Second)
-	expect("next model", 1, "claude-opus-5-6")
-
-	targets := service.Status().Active.Targets
-	for index, want := range []TargetProgress{{Total: 2, Done: 2, Passed: 1, Invalid: 1, Skipped: 1}, {Total: 2, Done: 2, Invalid: 2, Skipped: 2}, {Total: 2, Running: 1}} {
-		want.Target = targets[index].Target
-		if !reflect.DeepEqual(targets[index], want) {
-			t.Errorf("target %d = %+v", index, targets[index])
-		}
-	}
-	logs := service.Logs(LogQuery{Result: "skipped", Page: 1, PageSize: 50})
-	if logs.Total != 2 || logs.Entries[0].Case != "" || logs.Entries[0].Reason != ReasonNoCredential || logs.Entries[0].ID == logs.Entries[1].ID || logs.Totals.Invalid != 0 {
-		t.Errorf("logs = %+v", logs)
 	}
 }
 

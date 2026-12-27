@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -43,8 +44,8 @@ func (h *Handler) EnableBenchmarks(path string) error {
 		return config.BenchmarkAPIKey, service.KeyValid(token)
 	})
 	if h.authManager != nil {
-		h.authManager.SetClientKeyRule(config.APIKeyID(config.BenchmarkAPIKey), func() *coreauth.ClientKeyRule {
-			policy := service.Policy()
+		h.authManager.SetClientKeyRule(config.APIKeyID(config.BenchmarkAPIKey), func(model string) *coreauth.ClientKeyRule {
+			policy := service.Policy(model)
 			if !policy.Restricts() {
 				return nil
 			}
@@ -101,47 +102,61 @@ func (h *Handler) ensureBenchmarkKey() error {
 	return nil
 }
 
-// benchmarkShortWait is the longest cooldown a benchmark waits for.
-const benchmarkShortWait = 10 * time.Minute
-
 // benchmarkAvailability asks the router which credentials would accept the model.
-func (h *Handler) benchmarkAvailability(ctx context.Context, model string, policy *benchmark.Policy) benchmark.Availability {
+func (h *Handler) benchmarkAvailability(ctx context.Context, model string, policy *benchmark.Policy) benchmark.AvailabilityInfo {
+	info := benchmark.AvailabilityInfo{State: benchmark.Unavailable}
 	if h.authManager == nil {
-		return benchmark.Unavailable
+		return info
 	}
 	trace, err := h.authManager.DryRunRoute(ctx, routing.DryRunRequest{Model: model, KeyID: config.APIKeyID(config.BenchmarkAPIKey)})
 	if err != nil {
 		log.WithError(err).Warn("failed to check benchmark credentials")
-		return benchmark.AvailableSoon
+		info.State = benchmark.AvailableSoon
+		return info
 	}
-	state := benchmark.Unavailable
 	for _, candidate := range trace.Candidates {
 		credential, ok := h.authManager.GetByID(candidate.ID)
-		if !ok || !policy.Allows(credential.SchedulingProvider(), candidate.ID) {
+		if !ok {
 			continue
 		}
-		wait := time.Until(time.UnixMilli(candidate.UntilMs))
+		provider := credential.SchedulingProvider()
+		if !policy.Allows(provider, candidate.ID) {
+			continue
+		}
+		switch candidate.Gate {
+		case "", routing.GateCooldown, routing.GateQuota, routing.GateReserve, routing.GateLoadLimit:
+			// Only these can serve the model now or once their limit resets.
+			if !slices.Contains(info.Providers, provider) {
+				info.Providers = append(info.Providers, provider)
+			}
+		}
 		switch {
 		case candidate.Gate == "":
-			return benchmark.Available
-		case candidate.Gate == routing.GateLoadLimit, candidate.UntilMs > 0 && wait < benchmarkShortWait:
-			state = benchmark.AvailableSoon
+			info.State = benchmark.Available
+		case candidate.Gate == routing.GateLoadLimit:
+			if info.State == benchmark.Unavailable {
+				info.State = benchmark.AvailableSoon
+			}
+		case candidate.UntilMs > 0:
+			if reset := time.UnixMilli(candidate.UntilMs).UTC(); info.RetryAt.IsZero() || reset.Before(info.RetryAt) {
+				info.RetryAt = reset
+			}
 		}
 	}
-	return state
+	slices.Sort(info.Providers)
+	return info
 }
 
-// benchmarkUsage totals what CPA recorded for one benchmark session, or for the
-// whole period without one.
-func (h *Handler) benchmarkUsage(ctx context.Context, sessionID string, start, end time.Time) (benchmark.Usage, error) {
+// benchmarkUsage totals what CPA recorded for one benchmark task.
+func (h *Handler) benchmarkUsage(ctx context.Context, request benchmark.UsageQuery) (benchmark.Usage, error) {
 	service, err := h.analyticsServiceForRead()
 	if err != nil {
 		return benchmark.Usage{}, err
 	}
-	query := model.Query{SchemaVersion: model.APISchemaVersion, Operation: model.OperationEvents, Start: start.UTC(), End: end.UTC(),
+	query := model.Query{SchemaVersion: model.APISchemaVersion, Operation: model.OperationEvents, Start: request.Start.UTC(), End: request.End.UTC(),
 		TimeZone: "UTC", KeyIDs: []string{config.APIKeyID(config.BenchmarkAPIKey)}, PageSize: model.MaxPageSize}
-	if sessionID != "" {
-		filter, errFilter := json.Marshal([]string{sessionID})
+	if request.SessionID != "" {
+		filter, errFilter := json.Marshal([]string{request.SessionID})
 		if errFilter != nil {
 			return benchmark.Usage{}, errFilter
 		}
@@ -158,6 +173,9 @@ func (h *Handler) benchmarkUsage(ctx context.Context, sessionID string, start, e
 		}
 		for index := range page.Events {
 			event := &page.Events[index]
+			if request.SessionID == "" && !sessionlessBenchmarkRequest(event, request.Model) {
+				continue
+			}
 			usage.Requests++
 			usage.InputTokens += event.Tokens.Input
 			usage.CachedTokens += event.Tokens.Cached
@@ -191,6 +209,13 @@ func (h *Handler) benchmarkUsage(ctx context.Context, sessionID string, start, e
 		usage.CostNanoUSD = &cost
 	}
 	return usage, nil
+}
+
+// sessionlessBenchmarkRequest tells a task whose CLI names no session from other models'
+// tasks at the same time. Its CLI may add the effort to the model name.
+func sessionlessBenchmarkRequest(event *model.Event, target string) bool {
+	return event.SessionID == nil || *event.SessionID == "" ||
+		strings.HasPrefix(strings.ToLower(event.Model), strings.ToLower(target))
 }
 
 func writeBenchmarkError(c *gin.Context, err error) {
@@ -241,7 +266,7 @@ type benchmarkKeyInfo struct {
 	Active bool `json:"active"`
 }
 
-func (h *Handler) writeBenchmarkStatus(c *gin.Context, service *benchmark.Service) {
+func (h *Handler) benchmarkStatus(service *benchmark.Service) benchmarkStatusResponse {
 	status := service.Status()
 	key := benchmarkKeyInfo{ID: config.APIKeyID(config.BenchmarkAPIKey), Active: status.KeyActive}
 	h.mu.Lock()
@@ -253,7 +278,11 @@ func (h *Handler) writeBenchmarkStatus(c *gin.Context, service *benchmark.Servic
 		}
 	}
 	h.mu.Unlock()
-	c.JSON(http.StatusOK, benchmarkStatusResponse{Status: status, Key: key})
+	return benchmarkStatusResponse{Status: status, Key: key}
+}
+
+func (h *Handler) writeBenchmarkStatus(c *gin.Context, service *benchmark.Service) {
+	c.JSON(http.StatusOK, h.benchmarkStatus(service))
 }
 
 // GetBenchmarks returns settings, progress, runner and key state.
@@ -311,12 +340,114 @@ func (h *Handler) GetBenchmarkLogs(c *gin.Context) {
 		Result: c.Query("result"), Page: page, PageSize: pageSize}))
 }
 
+// GetBenchmarkTelemetry returns the measurements and events kept for one log row.
+func (h *Handler) GetBenchmarkTelemetry(c *gin.Context) {
+	service := h.requireBenchmarks(c)
+	if service == nil {
+		return
+	}
+	record, ok := service.Telemetry(c.Query("id"))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not_found", "message": "no telemetry was kept for this task"})
+		return
+	}
+	c.JSON(http.StatusOK, record)
+}
+
+const (
+	benchmarkStatusInterval = time.Second
+	benchmarkStatusRefresh  = 5 * time.Second
+	benchmarkPingInterval   = 15 * time.Second
+)
+
+// StreamBenchmarks follows the benchmark over SSE: the status whenever it changed, and
+// each new resource sample and event. Access is checked again like in StreamLiveRequests.
+func (h *Handler) StreamBenchmarks(c *gin.Context) {
+	service := h.requireBenchmarks(c)
+	if service == nil {
+		return
+	}
+	stillAllowed, ok := h.streamAccess(c)
+	if !ok {
+		return
+	}
+	past, updates, unsubscribe := service.Subscribe()
+	defer unsubscribe()
+	c.Header("Content-Type", "text/event-stream")
+	c.Header("X-Accel-Buffering", "no")
+	lastSent := time.Now()
+	send := func(message any) bool {
+		data, err := json.Marshal(message)
+		if err != nil {
+			log.WithError(err).Error("failed to encode a benchmark update")
+			return false
+		}
+		if !stillAllowed() {
+			return false
+		}
+		if _, err = fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+			return false
+		}
+		c.Writer.Flush()
+		lastSent = time.Now()
+		return true
+	}
+	var lastStatus []byte
+	sendStatus := func() bool {
+		status := h.benchmarkStatus(service)
+		data, err := json.Marshal(status)
+		if err == nil && bytes.Equal(data, lastStatus) {
+			return true
+		}
+		lastStatus = data
+		return send(gin.H{"type": "status", "status": status})
+	}
+	sendData := func(update benchmark.StreamUpdate, reset bool) bool {
+		if (reset || len(update.Samples) > 0) &&
+			!send(gin.H{"type": "samples", "reset": reset, "samples": append([]benchmark.ResourceSample{}, update.Samples...)}) {
+			return false
+		}
+		return (!reset && len(update.Events) == 0) ||
+			send(gin.H{"type": "events", "reset": reset, "events": append([]benchmark.Event{}, update.Events...)})
+	}
+	if !sendStatus() || !sendData(past, true) {
+		return
+	}
+	ticker := time.NewTicker(benchmarkStatusInterval)
+	defer ticker.Stop()
+	stale, checked := false, time.Now()
+	for {
+		select {
+		case <-c.Request.Context().Done():
+			return
+		case update, open := <-updates:
+			if !open || !sendData(update, false) {
+				return
+			}
+			stale = true
+		case now := <-ticker.C:
+			// Estimates and the runner's silence change without an update.
+			if stale || now.Sub(checked) >= benchmarkStatusRefresh {
+				stale, checked = false, now
+				if !sendStatus() {
+					return
+				}
+			}
+			if now.Sub(lastSent) >= benchmarkPingInterval && !send(gin.H{"type": "ping"}) {
+				return
+			}
+		}
+	}
+}
+
+// PutBenchmarkSettings replaces the settings. Clients that do not know the headroom
+// setting keep its value.
 func (h *Handler) PutBenchmarkSettings(c *gin.Context) {
 	service := h.requireBenchmarks(c)
 	if service == nil {
 		return
 	}
-	var settings benchmark.Settings
+	settings := benchmark.Settings{TaskHeadroomMB: service.Status().Settings.TaskHeadroomMB}
 	if !decodeBenchmarkBody(c, &settings) {
 		return
 	}

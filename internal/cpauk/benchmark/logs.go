@@ -17,22 +17,27 @@ type LogQuery struct {
 
 // LogEntry is one try of one task, or a target's skipped tasks, which have no case.
 type LogEntry struct {
-	ID         string     `json:"id"`
-	SetID      string     `json:"set_id"`
-	Trigger    string     `json:"trigger"`
-	Target     Target     `json:"target"`
-	Case       string     `json:"case"`
-	Repeat     int        `json:"repeat"`
-	Try        int        `json:"try"`
-	Result     string     `json:"result"`
-	Reason     string     `json:"reason,omitempty"`
-	Retried    bool       `json:"retried"`
-	CLIVersion string     `json:"cli_version"`
-	SessionID  string     `json:"session_id"`
-	StartedAt  time.Time  `json:"started_at"`
-	EndedAt    *time.Time `json:"ended_at"`
-	AgentMS    int64      `json:"agent_ms"`
-	Usage      *Usage     `json:"usage"`
+	ID      string `json:"id"`
+	SetID   string `json:"set_id"`
+	Trigger string `json:"trigger"`
+	Target  Target `json:"target"`
+	Case    string `json:"case"`
+	Repeat  int    `json:"repeat"`
+	Try     int    `json:"try"`
+	Result  string `json:"result"`
+	Reason  string `json:"reason,omitempty"`
+	// Postponed: quota ran out, so this try did not count.
+	Postponed    bool           `json:"postponed"`
+	Detail       string         `json:"detail,omitempty"`
+	Resources    *TaskResources `json:"resources"`
+	HasTelemetry bool           `json:"has_telemetry"`
+	Retried      bool           `json:"retried"`
+	CLIVersion   string         `json:"cli_version"`
+	SessionID    string         `json:"session_id"`
+	StartedAt    time.Time      `json:"started_at"`
+	EndedAt      *time.Time     `json:"ended_at"`
+	AgentMS      int64          `json:"agent_ms"`
+	Usage        *Usage         `json:"usage"`
 }
 
 type LogTotals struct {
@@ -52,12 +57,13 @@ type LogPage struct {
 }
 
 // Logs lists every started try, newest first, including discarded ones. Tasks skipped
-// for lack of a credential share one entry per target.
+// without a try share one entry per target and reason.
 func (s *Service) Logs(query LogQuery) LogPage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	matches := make([]LogEntry, 0)
-	for _, set := range s.doc.Sets {
+	for position, set := range s.doc.Sets {
+		recorded := position >= len(s.doc.Sets)-telemetrySets
 		if query.SetID != "" && set.ID != query.SetID {
 			continue
 		}
@@ -67,8 +73,8 @@ func (s *Service) Logs(query LogQuery) LogPage {
 			if query.TargetID != "" && attempt.TargetID != query.TargetID {
 				continue
 			}
-			for position := range attempt.Discarded {
-				entry := logEntry(set, &attempt.Discarded[position])
+			for discarded := range attempt.Discarded {
+				entry := logEntry(set, &attempt.Discarded[discarded], recorded)
 				entry.Retried = true
 				if query.matches(entry) {
 					matches = append(matches, entry)
@@ -78,12 +84,12 @@ func (s *Service) Logs(query LogQuery) LogPage {
 				continue
 			}
 			if attempt.skipped() {
-				if _, listed := skipped[attempt.TargetID]; listed {
+				if _, listed := skipped[attempt.logID(set.ID)]; listed {
 					continue
 				}
-				skipped[attempt.TargetID] = struct{}{}
+				skipped[attempt.logID(set.ID)] = struct{}{}
 			}
-			if entry := logEntry(set, attempt); query.matches(entry) {
+			if entry := logEntry(set, attempt, recorded); query.matches(entry) {
 				matches = append(matches, entry)
 			}
 		}
@@ -124,7 +130,7 @@ func (q LogQuery) matches(entry LogEntry) bool {
 	}
 }
 
-func logEntry(set *Set, attempt *Attempt) LogEntry {
+func logEntry(set *Set, attempt *Attempt, recorded bool) LogEntry {
 	result := string(attempt.Outcome)
 	if attempt.State != AttemptDone {
 		result = "running"
@@ -133,12 +139,13 @@ func logEntry(set *Set, attempt *Attempt) LogEntry {
 		}
 	}
 	if attempt.skipped() {
-		return LogEntry{ID: set.ID + ":skipped:" + attempt.TargetID, SetID: set.ID, Trigger: set.Trigger,
+		return LogEntry{ID: attempt.logID(set.ID), SetID: set.ID, Trigger: set.Trigger,
 			Target: set.target(attempt.TargetID), Result: "skipped", Reason: attempt.Reason,
-			StartedAt: attempt.EndedAt, EndedAt: optionalTime(attempt.EndedAt)}
+			StartedAt: attempt.EndedAt, EndedAt: optionalTime(attempt.EndedAt), HasTelemetry: attempt.Recorded && recorded}
 	}
 	return LogEntry{ID: attempt.lease(set.ID), SetID: set.ID, Trigger: set.Trigger, Target: set.target(attempt.TargetID),
 		Case: attempt.Case, Repeat: attempt.Repeat, Try: attempt.Tries, Result: result, Reason: attempt.Reason,
 		CLIVersion: attempt.CLIVersion, SessionID: attempt.SessionID, StartedAt: attempt.StartedAt,
-		EndedAt: optionalTime(attempt.EndedAt), AgentMS: attempt.AgentMS, Usage: attempt.Usage}
+		EndedAt: optionalTime(attempt.EndedAt), AgentMS: attempt.AgentMS, Usage: attempt.Usage, Postponed: attempt.Postponed,
+		Detail: attempt.Detail, Resources: attempt.Resources, HasTelemetry: attempt.Recorded && recorded}
 }

@@ -11,10 +11,11 @@ import (
 )
 
 type runner struct {
-	client *client
-	tools  *tools
-	host   string
-	cpaURL string
+	client    *client
+	tools     *tools
+	host      string
+	cpaURL    string
+	resources *resourceSampler
 
 	setID    string
 	key      string
@@ -39,6 +40,7 @@ func (r *runner) loop(ctx context.Context) error {
 			return ctx.Err()
 		case lease := <-r.finished:
 			delete(r.active, lease)
+			r.resources.untrackTask(lease)
 			timer.Reset(0)
 			continue
 		case <-timer.C:
@@ -74,8 +76,10 @@ func (r *runner) deliver(ctx context.Context, result report) {
 }
 
 func (r *runner) poll(ctx, taskCtx context.Context) error {
+	resources, resourceErr, token := r.resources.snapshot()
 	request := benchmark.PollRequest{Host: r.host, Version: runnerVersion, SuiteRevision: r.tools.suiteRevision(), Cases: r.tools.cases, CaseTitles: r.tools.titles,
-		SetID: r.setID, Running: make([]string, 0, len(r.active)), FreeSlots: maxRunningTasks - len(r.active)}
+		SetID: r.setID, Running: make([]string, 0, len(r.active)), FreeSlots: maxRunningTasks - len(r.active),
+		MeasuresResources: true, Resources: resources, ResourceError: resourceErr}
 	for lease := range r.active {
 		request.Running = append(request.Running, lease)
 	}
@@ -83,6 +87,7 @@ func (r *runner) poll(ctx, taskCtx context.Context) error {
 	if err != nil {
 		return err
 	}
+	r.resources.acknowledge(token)
 	for _, lease := range response.Cancel {
 		if cancel := r.active[lease]; cancel != nil {
 			log.WithField("lease", lease).Info("stopping task")
@@ -117,6 +122,7 @@ func (r *runner) poll(ctx, taskCtx context.Context) error {
 func (r *runner) start(ctx context.Context, assignment benchmark.Assignment, version string) {
 	taskCtx, cancel := context.WithCancel(ctx)
 	r.active[assignment.Lease] = cancel
+	r.resources.trackTask(assignment.Lease)
 	task := task{assignment: assignment, cliVersion: version, key: r.key, cpaURL: r.cpaURL}
 	log.WithFields(log.Fields{"lease": assignment.Lease, "model": assignment.Model, "effort": assignment.Effort, "case": assignment.Case}).Info("task started")
 	r.tasks.Go(func() {

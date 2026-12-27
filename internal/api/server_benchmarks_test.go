@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -134,5 +135,114 @@ func TestBenchmarkRunnerFlow(t *testing.T) {
 	}
 	if got := edit(`{"index":1,"label":"bench","limits":{"max-requests":5},"config_revision":"REV"}`); got != http.StatusOK {
 		t.Fatalf("editing label and limits = %d", got)
+	}
+}
+
+func TestBenchmarkStream(t *testing.T) {
+	const managementKey = "benchmark-stream-key"
+	t.Setenv("MANAGEMENT_PASSWORD", managementKey)
+	server := newTestServerWithConfig(t, &proxyconfig.Config{SDKConfig: sdkconfig.SDKConfig{
+		APIKeys: []proxyconfig.APIKeyEntry{{Key: "test-key"}}}})
+	if err := os.WriteFile(server.configFilePath, []byte("access:\n  api-keys:\n    - \"test-key\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := httptest.NewServer(server.engine)
+	// The test's context ends first, which closes the stream.
+	t.Cleanup(live.Close)
+	call := func(method, path, token, body string) *http.Response {
+		t.Helper()
+		request, err := http.NewRequestWithContext(t.Context(), method, live.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = response.Body.Close() })
+		return response
+	}
+	const base = "/v8/management/analytics/benchmarks"
+	for _, token := range []string{"", "test-key"} {
+		if got := call(http.MethodGet, base+"/stream", token, ""); got.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("the stream accepted %q: %d", token, got.StatusCode)
+		}
+	}
+	if got := call(http.MethodGet, base+"/logs/telemetry?id=missing:1:1", managementKey, ""); got.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing telemetry = %d", got.StatusCode)
+	}
+	stream := call(http.MethodGet, base+"/stream", managementKey, "")
+	if stream.StatusCode != http.StatusOK || !strings.HasPrefix(stream.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("stream = %d %v", stream.StatusCode, stream.Header)
+	}
+	lines := bufio.NewScanner(stream.Body)
+	lines.Buffer(nil, 1<<20)
+	next := func() map[string]any {
+		t.Helper()
+		for lines.Scan() {
+			if data, found := strings.CutPrefix(lines.Text(), "data: "); found {
+				var message map[string]any
+				if err := json.Unmarshal([]byte(data), &message); err != nil {
+					t.Fatal(err)
+				}
+				return message
+			}
+		}
+		t.Fatalf("the stream ended: %v", lines.Err())
+		return nil
+	}
+	status, samples, events := next(), next(), next()
+	settings, _ := status["status"].(map[string]any)["settings"].(map[string]any)
+	if status["type"] != "status" || settings["task_headroom_mb"] != float64(2048) {
+		t.Fatalf("status = %v", status)
+	}
+	if samples["type"] != "samples" || samples["reset"] != true || events["type"] != "events" || events["reset"] != true {
+		t.Fatalf("samples = %v, events = %v", samples, events)
+	}
+	var paired struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(call(http.MethodPost, base+"/runner-token", managementKey, `{}`).Body).Decode(&paired); err != nil {
+		t.Fatal(err)
+	}
+	poll := `{"host":"box","version":"1.1.0","suite_revision":"rev","cases":["a"],"running":[],"free_slots":1,"measures_resources":true,` +
+		`"resources":{"host":{"cpu_percent":12.5,"cpus":12,"memory_total_mb":32768,"memory_available_mb":20000},"tasks":[]}}`
+	if got := call(http.MethodPost, "/v8/benchmark-runner/poll", paired.Token, poll); got.StatusCode != http.StatusOK {
+		t.Fatalf("poll = %d", got.StatusCode)
+	}
+	seen := map[string]bool{}
+	for !seen["samples"] || !seen["runner_online"] || !seen["online status"] {
+		message := next()
+		switch message["type"] {
+		case "samples":
+			sample := message["samples"].([]any)[0].(map[string]any)
+			if message["reset"] != false || sample["host"].(map[string]any)["cpu_percent"] != 12.5 || sample["at"] == "0001-01-01T00:00:00Z" {
+				t.Fatalf("sample = %v", message)
+			}
+			seen["samples"] = true
+		case "events":
+			seen[message["events"].([]any)[0].(map[string]any)["kind"].(string)] = true
+		case "status":
+			runner := message["status"].(map[string]any)["runner"].(map[string]any)
+			seen["online status"] = seen["online status"] || runner["online"] == true
+		}
+	}
+	// Clients that do not know the headroom setting must not reset it.
+	put := func(extra string) float64 {
+		t.Helper()
+		body := `{"models":[],"interval_days":7,"start_time":"02:00","time_zone":"UTC","task_count":1,"repeats":1,"concurrency":1,"drop_percent":30` + extra + `}`
+		var saved struct {
+			Settings struct {
+				Headroom float64 `json:"task_headroom_mb"`
+			} `json:"settings"`
+		}
+		if err := json.NewDecoder(call(http.MethodPut, base+"/settings", managementKey, body).Body).Decode(&saved); err != nil {
+			t.Fatal(err)
+		}
+		return saved.Settings.Headroom
+	}
+	if set, kept := put(`,"task_headroom_mb":512`), put(""); set != 512 || kept != 512 {
+		t.Fatalf("headroom = %v, then %v", set, kept)
 	}
 }

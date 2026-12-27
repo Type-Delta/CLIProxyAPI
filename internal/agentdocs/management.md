@@ -138,7 +138,9 @@ ascending.
 | `DELETE /v8/management/analytics/jobs/:job_id` | Cancel maintenance job | Path `job_id`; 204 on success |
 | `GET /v8/management/analytics/benchmarks` | Read benchmark settings, progress, runner and key state | No params |
 | `GET /v8/management/analytics/benchmarks/results` | Read scores per run, drop checks and public scores | No params |
-| `GET /v8/management/analytics/benchmarks/logs` | List task tries, newest first | Optional `set_id`, `target_id`, `result` (`pass`, `fail`, `invalid`, `running`, `retried`), `page`, `page_size` up to 200 |
+| `GET /v8/management/analytics/benchmarks/logs` | List task tries, newest first | Optional `set_id`, `target_id`, `result` (`pass`, `fail`, `invalid`, `running`, `retried`, `skipped`), `page`, `page_size` up to 200 |
+| `GET /v8/management/analytics/benchmarks/logs/telemetry` | Read the resource samples and events kept for a task that failed, was invalid or was skipped | `id` of a log row with `has_telemetry`; 404 when nothing was kept |
+| `GET /v8/management/analytics/benchmarks/stream` | Stream benchmark status, resource samples and events via SSE | JSON messages with `type`: `status`, `samples` and `events` (`reset:true` replaces what the client has), `ping`; reconnect after a slow client is disconnected |
 | `GET /v8/management/analytics/benchmarks/models` | List models that can be benchmarked and their providers | No params |
 | `PUT /v8/management/analytics/benchmarks/settings` | Replace benchmark settings | JSON with every field returned under `settings`; each entry in `models` has `model`, `providers` (empty lets CPA choose), `efforts` and `scheduled` |
 | `POST /v8/management/analytics/benchmarks/run` | Start a run now; it spends real model usage | JSON `target_ids`; empty runs every model |

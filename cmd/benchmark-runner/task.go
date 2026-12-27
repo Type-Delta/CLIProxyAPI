@@ -41,10 +41,11 @@ type task struct {
 // execute runs one task in its own container and reads the graded result.
 func (t *tools) execute(ctx context.Context, item task) report {
 	result := report{Lease: item.assignment.Lease, Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
-	id := strings.ReplaceAll(item.assignment.Lease, ":", "-")
+	id := taskID(item.assignment.Lease)
 	directory := filepath.Join(t.workDir, "runs", id)
 	secrets, err := os.MkdirTemp(t.secretsDir(), "task-*")
 	if err != nil {
+		result.Detail = cleanDetail(err.Error(), t.workDir, item.key)
 		log.WithError(err).Error("failed to create a private directory")
 		return result
 	}
@@ -62,7 +63,7 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	if err == nil {
 		sealed, err = t.seal(ctx, item.assignment.Case)
 	}
-	// The tool starts the whole task again when its time limit passes, so it is stopped soon after.
+	// The tool enforces the limit itself; this stops it if it does not.
 	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+time.Minute)
 	defer cancel()
 	if err == nil {
@@ -70,12 +71,18 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	}
 	if errors.Is(limited.Err(), context.DeadlineExceeded) && !gradingStarted(filepath.Join(directory, "output")) {
 		result.Reason = benchmark.ReasonTimeout
+		if result.Detail == "" {
+			result.Detail = "task exceeded its time limit"
+		}
 	}
 	if err != nil {
+		if result.Detail == "" {
+			result.Detail = cleanDetail(err.Error(), t.workDir, item.key)
+		}
 		log.WithError(err).WithField("lease", item.assignment.Lease).Warn("benchmark tool returned an error")
 	}
 	if ctx.Err() == nil {
-		readResult(filepath.Join(directory, "output"), item.assignment.Harness, &result)
+		readResult(filepath.Join(directory, "output"), item.assignment.Harness, &result, t.workDir, item.key)
 	}
 	return result
 }
@@ -116,7 +123,8 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 		filepath.Join(suite, "preamble-prompt.md"): string(preamble),
 		filepath.Join(suite, "suite.toml"):         fmt.Sprintf("kind = \"test_suite\"\nname = %q\ncases = [%q]\n", suiteName, assignment.Case),
 		filepath.Join(agent, "config.toml"):        config,
-		filepath.Join(directory, "eval.toml"): fmt.Sprintf("kind = \"eval_config\"\nname = \"cpa\"\nmax_concurrency = 1\nfail_fast = false\nsamples_per_case = 1\ninstance_timeout_seconds = %d\n",
+		// CPA repeats failed tasks itself, once their quota is back.
+		filepath.Join(directory, "eval.toml"): fmt.Sprintf("kind = \"eval_config\"\nname = \"cpa\"\nmax_concurrency = 1\nfail_fast = false\nsamples_per_case = 1\nretry_count = 0\ninstance_timeout_seconds = %d\n",
 			assignment.TimeoutSeconds),
 		keyFile: item.key,
 	}
@@ -252,9 +260,22 @@ func gradingStarted(output string) bool {
 	return err == nil && len(paths) > 0
 }
 
-func readResult(output string, harness benchmark.Harness, result *report) {
+func taskID(lease string) string {
+	return strings.ReplaceAll(lease, ":", "-")
+}
+
+func readResult(output string, harness benchmark.Harness, result *report, redactions ...string) {
 	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "result.json"))
-	if err != nil || len(paths) != 1 {
+	if err != nil {
+		setResultDetail(result, cleanDetail("inspect results: "+err.Error(), redactions...))
+		return
+	}
+	if len(paths) == 0 {
+		setResultDetail(result, "result.json was not found")
+		return
+	}
+	if len(paths) != 1 {
+		setResultDetail(result, fmt.Sprintf("found %d result.json files", len(paths)))
 		return
 	}
 	var graded struct {
@@ -264,9 +285,16 @@ func readResult(output string, harness benchmark.Harness, result *report) {
 		AgentStartedAt     time.Time `json:"agent_started_at"`
 		AgentEndedAt       time.Time `json:"agent_ended_at"`
 	}
-	if data, errRead := os.ReadFile(paths[0]); errRead != nil || json.Unmarshal(data, &graded) != nil {
+	data, errRead := os.ReadFile(paths[0])
+	if errRead != nil {
+		setResultDetail(result, cleanDetail("read result.json: "+errRead.Error(), redactions...))
 		return
 	}
+	if err = json.Unmarshal(data, &graded); err != nil {
+		setResultDetail(result, "result.json was invalid")
+		return
+	}
+	result.Detail = ""
 	result.CLIVersion = cleanVersion(graded.InstalledVersion)
 	if duration := graded.AgentEndedAt.Sub(graded.AgentStartedAt); !graded.AgentStartedAt.IsZero() && duration > 0 {
 		result.AgentMS = duration.Milliseconds()
@@ -287,6 +315,20 @@ func readResult(output string, harness benchmark.Harness, result *report) {
 		if graded.InfraFailureReason == "instance_timeout" && !gradingStarted(output) {
 			result.Reason = benchmark.ReasonTimeout
 		}
+		if graded.FinalState == "" {
+			graded.FinalState = "unknown"
+		}
+		detail := "final state " + graded.FinalState
+		if graded.InfraFailureReason != "" {
+			detail += ": " + graded.InfraFailureReason
+		}
+		setResultDetail(result, cleanDetail(detail, redactions...))
+	}
+}
+
+func setResultDetail(result *report, detail string) {
+	if result.Detail == "" {
+		result.Detail = detail
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 )
 
 const (
+	setIDLayout  = "20060102T150405Z"
 	tickInterval = 10 * time.Second
 	// settleDelay gives CPA's asynchronous usage records time to arrive.
 	settleDelay = 20 * time.Second
@@ -36,13 +37,12 @@ const (
 	runnerLostAfter = 15 * time.Minute
 	setTimeout      = 72 * time.Hour
 	maxTries        = 3
-	attemptTimeout  = 30 * time.Minute
-	maxStoreBytes   = 256 << 20
+	// maxPostponed bounds how often one task is repeated because quota ran out.
+	maxPostponed   = 10
+	attemptTimeout = 30 * time.Minute
+	maxStoreBytes  = 256 << 20
 	// keptSets bounds the history, over a year and a half of runs every three days.
 	keptSets = 200
-	// skipAfter is how long a model must stay without a usable credential before it
-	// is skipped, so a restart or token refresh does not drop it.
-	skipAfter = 2 * time.Minute
 )
 
 var (
@@ -51,9 +51,17 @@ var (
 	ErrRunnerUnknown = errors.New("benchmark runner token is invalid")
 )
 
-// UsageReader sums CPA's own records for one benchmark session. An empty session
-// ID covers every benchmark request in the period.
-type UsageReader func(ctx context.Context, sessionID string, start, end time.Time) (Usage, error)
+// UsageQuery selects one task's requests among everything the benchmark key sent.
+type UsageQuery struct {
+	// SessionID is empty for a CLI that names no session. Its requests are those of
+	// Model in the period, and those without any session.
+	SessionID  string
+	Model      string
+	Start, End time.Time
+}
+
+// UsageReader sums CPA's own records for one task.
+type UsageReader func(ctx context.Context, query UsageQuery) (Usage, error)
 
 // Options connects the service to the rest of CPA.
 type Options struct {
@@ -64,7 +72,7 @@ type Options struct {
 	EnsureKey func() error
 	// Availability reports whether a credential within policy can serve the model.
 	// It runs with the service locked. Nil means every model is available.
-	Availability func(ctx context.Context, model string, policy *Policy) Availability
+	Availability func(ctx context.Context, model string, policy *Policy) AvailabilityInfo
 	// HTTPClient fetches the public feed. Nil disables fetching.
 	HTTPClient *http.Client
 	Now        func() time.Time
@@ -88,37 +96,56 @@ type Availability int
 
 const (
 	Available Availability = iota
-	// AvailableSoon means a short cooldown or a full load limit is in the way.
+	// AvailableSoon means a full load limit is in the way.
 	AvailableSoon
 	Unavailable
 )
 
-// Policy limits which credentials the live benchmark key may use.
+type AvailabilityInfo struct {
+	State Availability
+	// RetryAt is the earliest known time a cooling credential is usable again.
+	RetryAt time.Time
+	// Providers could serve the model, whether or not they are usable now.
+	Providers []string
+}
+
+// Policy limits which credentials the live benchmark key may use for one model.
 type Policy struct {
 	Providers []string
 	Excluded  []string
 }
 
+// keyPolicies is the lock-free view of every model's policy in the active set.
+type keyPolicies struct {
+	models map[string]*Policy
+	// other covers models no target names, such as a CLI's helper model.
+	other *Policy
+}
+
 // Service owns benchmark settings, the active set and its history.
 type Service struct {
+	// startedAt gives the runner time to return, because its last poll is rarely saved.
+	startedAt time.Time
 	mu        sync.Mutex
 	options   Options
 	doc       document
 	keyHash   atomic.Pointer[string]
-	policy    atomic.Pointer[Policy]
+	policies  atomic.Pointer[keyPolicies]
 	nextFetch time.Time
 	fetchErr  string
 	wake      chan struct{}
-	// blockedModel has had no usable credential since blockedSince.
-	blockedModel string
-	blockedSince time.Time
+	// models is the last availability check of each model in the active set.
+	models map[string]*modelState
+	// parallel is the last decision about starting another task.
+	parallel Parallel
+	live     liveState
 }
 
 func New(options Options) (*Service, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	service := &Service{options: options, doc: document{SchemaVersion: 1, Settings: defaultSettings()}, wake: make(chan struct{}, 1)}
+	service := &Service{startedAt: options.Now(), options: options, doc: document{SchemaVersion: 1, Settings: defaultSettings()}, wake: make(chan struct{}, 1)}
 	if options.Path != "" {
 		if err := service.load(); err != nil {
 			return nil, err
@@ -154,6 +181,13 @@ func (s *Service) load() error {
 		return fmt.Errorf("benchmark settings: %w", err)
 	}
 	s.doc = doc
+	if set := s.activeLocked(); set != nil {
+		for index := range set.Attempts {
+			if attempt := &set.Attempts[index]; attempt.State == AttemptRunning {
+				attempt.Interrupted = true
+			}
+		}
+	}
 	return nil
 }
 
@@ -166,13 +200,21 @@ func (s *Service) persistLocked() error {
 	if err != nil {
 		return fmt.Errorf("encode benchmark state: %w", err)
 	}
-	directory := filepath.Dir(s.options.Path)
-	if err = os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("create benchmark directory: %w", err)
+	if err = writeFileAtomic(s.options.Path, data); err != nil {
+		return fmt.Errorf("write benchmark state: %w", err)
+	}
+	return nil
+}
+
+// writeFileAtomic replaces a private file, so a crash never leaves half of one.
+func writeFileAtomic(path string, data []byte) error {
+	directory := filepath.Dir(path)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create directory: %w", err)
 	}
 	temporary, err := os.CreateTemp(directory, ".benchmarks-*")
 	if err != nil {
-		return fmt.Errorf("create benchmark temporary file: %w", err)
+		return fmt.Errorf("create temporary file: %w", err)
 	}
 	name := temporary.Name()
 	_, err = temporary.Write(data)
@@ -186,13 +228,12 @@ func (s *Service) persistLocked() error {
 		err = os.Chmod(name, 0o600)
 	}
 	if err == nil {
-		err = os.Rename(name, s.options.Path)
+		err = os.Rename(name, path)
 	}
 	if err != nil {
 		_ = os.Remove(name)
-		return fmt.Errorf("write benchmark state: %w", err)
 	}
-	return nil
+	return err
 }
 
 // saveLocked persists background progress, where there is no caller to tell.
@@ -206,18 +247,60 @@ func (s *Service) saveLocked() {
 func (s *Service) publishLocked() {
 	hash := s.doc.KeyHash
 	s.keyHash.Store(&hash)
-	policy := &Policy{}
-	if set := s.activeLocked(); set != nil {
-		policy.Excluded = set.Excluded
-		for index := range set.Attempts {
-			attempt := &set.Attempts[index]
-			if attempt.State == AttemptRunning {
-				policy.Providers = set.target(attempt.TargetID).Providers
-				break
-			}
+	s.policies.Store(s.policiesLocked())
+	s.notifyLocked(StreamUpdate{})
+}
+
+// policiesLocked gives each model of the active set the providers its targets chose. A
+// running target decides alone, because targets that disagree about one model never overlap.
+func (s *Service) policiesLocked() *keyPolicies {
+	policies := &keyPolicies{models: make(map[string]*Policy), other: &Policy{}}
+	set := s.activeLocked()
+	if set == nil {
+		return policies
+	}
+	running := make(map[string]struct{})
+	for index := range set.Attempts {
+		if attempt := &set.Attempts[index]; attempt.State == AttemptRunning {
+			running[attempt.TargetID] = struct{}{}
 		}
 	}
-	s.policy.Store(policy)
+	merge := func(targets []Target) *Policy {
+		policy := &Policy{Excluded: set.Excluded}
+		for _, target := range targets {
+			if len(target.Providers) == 0 {
+				policy.Providers = nil
+				break
+			}
+			policy.Providers = append(policy.Providers, target.Providers...)
+		}
+		slices.Sort(policy.Providers)
+		policy.Providers = slices.Compact(policy.Providers)
+		return policy
+	}
+	var active []Target
+	byModel := make(map[string][]Target)
+	for _, target := range set.Targets {
+		name := strings.ToLower(target.Model)
+		byModel[name] = append(byModel[name], target)
+		if _, busy := running[target.ID]; busy {
+			active = append(active, target)
+		}
+	}
+	for name, targets := range byModel {
+		var busy []Target
+		for _, target := range active {
+			if strings.EqualFold(target.Model, name) {
+				busy = append(busy, target)
+			}
+		}
+		if len(busy) > 0 {
+			targets = busy
+		}
+		policies.models[name] = merge(targets)
+	}
+	policies.other = merge(active)
+	return policies
 }
 
 // KeyValid reports whether token is the current benchmark key.
@@ -229,8 +312,21 @@ func (s *Service) KeyValid(token string) bool {
 	return hash != nil && *hash != "" && hashMatches(*hash, token)
 }
 
-// Policy returns the credential limits of the task running now.
-func (s *Service) Policy() *Policy { return s.policy.Load() }
+// Policy returns the credential limits for one requested model. A thinking suffix, or an
+// effort in the name as Antigravity sends it, does not change the model.
+func (s *Service) Policy(model string) *Policy {
+	policies := s.policies.Load()
+	name, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(model)), "(")
+	if policy := policies.models[name]; policy != nil {
+		return policy
+	}
+	if cut := strings.LastIndexByte(name, '-'); cut > 0 && slices.Contains(Efforts, name[cut+1:]) {
+		if policy := policies.models[name[:cut]]; policy != nil {
+			return policy
+		}
+	}
+	return policies.other
+}
 
 // Restricts reports whether any credential could be off limits.
 func (p *Policy) Restricts() bool {
@@ -298,6 +394,7 @@ func (s *Service) Run(ctx context.Context) {
 func (s *Service) tick(ctx context.Context) {
 	s.settle(ctx)
 	s.advance()
+	s.flushTelemetry()
 	s.refreshPublic(ctx)
 }
 
@@ -305,6 +402,7 @@ func (s *Service) tick(ctx context.Context) {
 func (s *Service) settle(ctx context.Context) {
 	type job struct {
 		setID, session string
+		model          string
 		id, tries      int
 		start, end     time.Time
 		byTime         bool
@@ -316,8 +414,9 @@ func (s *Service) settle(ctx context.Context) {
 		for index := range set.Attempts {
 			attempt := &set.Attempts[index]
 			if attempt.State == AttemptSettling && now.Sub(attempt.EndedAt) >= settleDelay {
-				jobs = append(jobs, job{set.ID, attempt.SessionID, attempt.ID, attempt.Tries, attempt.StartedAt, attempt.EndedAt,
-					!set.target(attempt.TargetID).Harness.sendsSessionID()})
+				target := set.target(attempt.TargetID)
+				jobs = append(jobs, job{set.ID, attempt.SessionID, target.Model, attempt.ID, attempt.Tries, attempt.StartedAt, attempt.EndedAt,
+					!target.Harness.sendsSessionID()})
 			}
 		}
 	}
@@ -325,12 +424,12 @@ func (s *Service) settle(ctx context.Context) {
 	for _, item := range jobs {
 		var usage *Usage
 		if s.options.Usage != nil && (item.session != "" || item.byTime) {
-			start, end, session := item.start.Add(-time.Minute), item.end.Add(time.Minute), item.session
+			query := UsageQuery{SessionID: item.session, Model: item.model, Start: item.start.Add(-time.Minute), End: item.end.Add(time.Minute)}
 			if item.byTime {
-				start, end, session = item.start, item.end, ""
+				query.SessionID, query.Start, query.End = "", item.start, item.end
 			}
 			readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			read, err := s.options.Usage(readCtx, session, start, end)
+			read, err := s.options.Usage(readCtx, query)
 			cancel()
 			if err != nil {
 				if now.Sub(item.end) < settleTimeout {
@@ -348,7 +447,7 @@ func (s *Service) settle(ctx context.Context) {
 		if set != nil && set.ID == item.setID {
 			attempt := &set.Attempts[item.id]
 			if attempt.State == AttemptSettling && attempt.Tries == item.tries {
-				finishAttempt(attempt, usage)
+				s.finishLocked(ctx, set, attempt, usage)
 				s.saveLocked()
 			}
 		}
@@ -356,9 +455,10 @@ func (s *Service) settle(ctx context.Context) {
 	}
 }
 
-// finishAttempt decides the final outcome. A failed answer only counts against
+// finishLocked decides the final outcome. A failed answer only counts against
 // the model when its last request succeeded; otherwise the provider cut it off.
-func finishAttempt(attempt *Attempt, usage *Usage) {
+// When it did so because no credential was free, the try is repeated later for free.
+func (s *Service) finishLocked(ctx context.Context, set *Set, attempt *Attempt, usage *Usage) {
 	attempt.Usage = usage
 	if attempt.Outcome != OutcomePass && usage != nil {
 		switch {
@@ -368,18 +468,33 @@ func finishAttempt(attempt *Attempt, usage *Usage) {
 			attempt.Outcome, attempt.Reason = OutcomeInvalid, ReasonProviderError
 		}
 	}
-	if attempt.Outcome == OutcomeInvalid && attempt.Reason != ReasonTimeout && attempt.Tries < maxTries {
-		retryAttempt(attempt)
-		return
+	postponed := 0
+	for index := range attempt.Discarded {
+		if attempt.Discarded[index].Postponed {
+			postponed++
+		}
+	}
+	if attempt.Outcome == OutcomeInvalid && attempt.Reason == ReasonProviderError && postponed < maxPostponed {
+		attempt.Postponed = s.availabilityLocked(ctx, set, set.target(attempt.TargetID)).State != Available
+	}
+	event := Event{Kind: EventTaskFinished, TargetID: attempt.TargetID, Case: attempt.Case, Result: string(attempt.Outcome),
+		Reason: attempt.Reason, Detail: attempt.Detail}
+	retry := attempt.Outcome == OutcomeInvalid && (attempt.Postponed ||
+		((attempt.Reason != ReasonTimeout || attempt.Interrupted) && attempt.Tries-postponed < maxTries))
+	if retry {
+		event.Kind = EventTaskRetried
+	}
+	s.eventLocked(event)
+	if attempt.Outcome != OutcomePass {
+		s.recordTryLocked(set, attempt)
 	}
 	attempt.State = AttemptDone
-}
-
-func retryAttempt(attempt *Attempt) {
-	discarded := *attempt
-	discarded.State, discarded.Discarded = AttemptDone, nil
-	*attempt = Attempt{ID: attempt.ID, TargetID: attempt.TargetID, Case: attempt.Case, Repeat: attempt.Repeat,
-		State: AttemptPending, Tries: attempt.Tries, Discarded: append(attempt.Discarded, discarded)}
+	if retry {
+		discarded := *attempt
+		discarded.Discarded = nil
+		*attempt = Attempt{ID: attempt.ID, TargetID: attempt.TargetID, Case: attempt.Case, Repeat: attempt.Repeat,
+			State: AttemptPending, Tries: attempt.Tries, Discarded: append(attempt.Discarded, discarded)}
+	}
 }
 
 // advance ends finished sets, disables idle keys and starts due schedules.
@@ -387,6 +502,7 @@ func (s *Service) advance() {
 	now := s.options.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.trackRunnerLocked(now)
 	if set := s.activeLocked(); set != nil {
 		running, open := 0, 0
 		for index := range set.Attempts {
@@ -406,7 +522,7 @@ func (s *Service) advance() {
 			s.endSetLocked(set, SetFailed, "time_limit")
 		case set.MaxCostUSD > 0 && float64(set.costNanoUSD())/1e9 >= set.MaxCostUSD:
 			s.endSetLocked(set, SetCancelled, "cost_limit")
-		case s.doc.KeyHash != "" && (now.Sub(s.doc.Runner.LastSeenAt) > runnerLostAfter || (s.doc.Paused && running == 0)):
+		case s.doc.KeyHash != "" && (min(now.Sub(s.doc.Runner.LastSeenAt), now.Sub(s.startedAt)) > runnerLostAfter || (running == 0 && (s.doc.Paused || set.Wait != nil))):
 			s.doc.KeyHash = ""
 		default:
 			return
@@ -431,8 +547,9 @@ func (s *Service) advance() {
 }
 
 func (s *Service) endSetLocked(set *Set, state SetState, reason string) {
-	set.State, set.Reason, set.EndedAt = state, reason, s.options.Now().UTC()
+	set.State, set.Reason, set.EndedAt, set.Wait = state, reason, s.options.Now().UTC(), nil
 	s.doc.KeyHash = ""
+	s.eventLocked(Event{Kind: EventRunEnded, Result: string(state), Reason: reason})
 }
 
 func (s *Service) logAssessmentsLocked(set *Set) {
@@ -463,7 +580,7 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 	// The suite's order is fixed and already mixes its repositories, so the
 	// first N tasks give every set the same comparable subset.
 	cases := s.doc.Runner.Cases[:min(settings.TaskCount, len(s.doc.Runner.Cases))]
-	set := &Set{ID: now.Format("20060102T150405Z"), Trigger: trigger, State: SetRunning, StartedAt: now,
+	set := &Set{ID: now.Format(setIDLayout), Trigger: trigger, State: SetRunning, StartedAt: now,
 		SuiteRevision: s.doc.Runner.SuiteRevision, TaskCount: len(cases), Repeats: settings.Repeats,
 		Concurrency: settings.Concurrency, Excluded: slices.Clone(settings.ExcludedCredentials),
 		MaxCostUSD: settings.MaxCostUSD, Targets: slices.Clone(targets)}
@@ -477,6 +594,9 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 	}
 	s.doc.Sets = append(s.doc.Sets[max(0, len(s.doc.Sets)-keptSets+1):], set)
 	s.doc.KeyHash = ""
+	s.models, s.parallel = nil, Parallel{}
+	s.live.prune = true
+	s.eventLocked(Event{Kind: EventRunStarted, Reason: trigger})
 	return nil
 }
 
@@ -608,6 +728,13 @@ type PollRequest struct {
 	SetID     string   `json:"set_id"`
 	Running   []string `json:"running"`
 	FreeSlots int      `json:"free_slots"`
+	// MeasuresResources is false for runners too old to report resources. Only the
+	// configured limit applies to them.
+	MeasuresResources bool `json:"measures_resources,omitempty"`
+	// Resources is what was measured since the previous poll. Nil when nothing was yet.
+	Resources *ResourceSample `json:"resources,omitempty"`
+	// ResourceError says why measuring fails.
+	ResourceError string `json:"resource_error,omitempty"`
 }
 
 type Assignment struct {
@@ -659,6 +786,7 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 	runner.SuiteRevision, runner.Cases = request.SuiteRevision, slices.Clone(request.Cases)
 	runner.CaseTitles = titles
 	runner.LastSeenAt = s.options.Now().UTC()
+	s.trackRunnerLocked(runner.LastSeenAt)
 
 	set := s.activeLocked()
 	if set != nil && set.SuiteRevision != runner.SuiteRevision {
@@ -666,8 +794,7 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 		s.endSetLocked(set, SetCancelled, "suite_changed")
 		set, dirty = nil, true
 	}
-	leases := make(map[string]struct{})
-	runningTarget, running := "", 0
+	leases := make(map[string]*Attempt)
 	if set != nil {
 		for index := range set.Attempts {
 			attempt := &set.Attempts[index]
@@ -678,13 +805,11 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 			if !slices.Contains(request.Running, lease) {
 				attempt.Outcome, attempt.Reason = OutcomeInvalid, ReasonRunnerLost
 				attempt.EndedAt = runner.LastSeenAt
-				finishAttempt(attempt, nil)
+				s.finishLocked(ctx, set, attempt, nil)
 				dirty = true
 				continue
 			}
-			leases[lease] = struct{}{}
-			runningTarget = attempt.TargetID
-			running++
+			leases[lease] = attempt
 		}
 	}
 	for _, lease := range request.Running {
@@ -692,46 +817,16 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 			response.Cancel = append(response.Cancel, lease)
 		}
 	}
-	if set != nil && !s.doc.Paused {
-		slots, checked := min(request.FreeSlots, set.Concurrency-running), ""
-		for index := range set.Attempts {
-			if slots <= 0 {
-				break
-			}
-			attempt := &set.Attempts[index]
-			if attempt.State != AttemptPending {
-				continue
-			}
-			// The credential policy follows the running target, so targets never overlap.
-			if runningTarget != "" && attempt.TargetID != runningTarget {
-				break
-			}
-			target := set.target(attempt.TargetID)
-			if model := targetID(target.Model, target.Providers, ""); model != checked {
-				if !s.modelReadyLocked(ctx, set, target, model) {
-					if attempt.State == AttemptPending {
-						break
-					}
-					dirty = true
-					continue
-				}
-				checked = model
-			}
-			if !target.Harness.sendsSessionID() && running+len(response.Assignments) > 0 {
-				break
-			}
-			runningTarget = attempt.TargetID
-			attempt.State, attempt.StartedAt = AttemptRunning, runner.LastSeenAt
-			attempt.Tries++
-			response.Assignments = append(response.Assignments, Assignment{Lease: attempt.lease(set.ID), Case: attempt.Case,
-				Harness: target.Harness, Model: target.Model, Effort: target.Effort, TimeoutSeconds: int(attemptTimeout / time.Second)})
-			slots--
-			dirty = true
-		}
-	}
+	s.recordSampleLocked(request, leases, runner.LastSeenAt)
 	if set != nil {
+		if s.doc.Paused {
+			s.parallel = Parallel{}
+			dirty = s.setWaitLocked(set, nil) || dirty
+		} else {
+			dirty = s.startTasksLocked(ctx, set, request, &response) || dirty
+		}
 		response.SetID = set.ID
-		busy := running+len(response.Assignments) > 0
+		busy := len(leases)+len(response.Assignments) > 0
 		if busy && (s.doc.KeyHash == "" || request.SetID != set.ID) {
 			key, err := newToken("sk-cpa-bench-")
 			if err != nil {
@@ -745,38 +840,10 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 		if err := s.persistLocked(); err != nil {
 			return PollResponse{}, err
 		}
+	} else {
+		s.notifyLocked(StreamUpdate{})
 	}
 	return response, nil
-}
-
-// modelReadyLocked reports whether the target's model can be tested now. A model that
-// stays without a usable credential loses its remaining tasks at every effort.
-func (s *Service) modelReadyLocked(ctx context.Context, set *Set, target Target, model string) bool {
-	state := Available
-	if s.options.Availability != nil {
-		state = s.options.Availability(ctx, target.Model, &Policy{Providers: target.Providers, Excluded: set.Excluded})
-	}
-	if state != Unavailable {
-		s.blockedModel = ""
-		return state == Available
-	}
-	now := s.options.Now()
-	if s.blockedModel != model {
-		s.blockedModel, s.blockedSince = model, now
-	}
-	if now.Sub(s.blockedSince) < skipAfter {
-		return false
-	}
-	s.blockedModel = ""
-	for index := range set.Attempts {
-		attempt := &set.Attempts[index]
-		if other := set.target(attempt.TargetID); attempt.State == AttemptPending && targetID(other.Model, other.Providers, "") == model {
-			attempt.State, attempt.Outcome, attempt.Reason, attempt.EndedAt = AttemptDone, OutcomeInvalid, ReasonNoCredential, now.UTC()
-		}
-	}
-	log.WithFields(log.Fields{"model": target.Model, "providers": target.Providers}).Warn("benchmark skipped a model without a usable credential")
-	s.wakeUp()
-	return false
 }
 
 // Report is the runner's result for one lease.
@@ -787,6 +854,8 @@ type Report struct {
 	SessionID  string  `json:"session_id,omitempty"`
 	CLIVersion string  `json:"cli_version,omitempty"`
 	AgentMS    int64   `json:"agent_ms,omitempty"`
+	// Detail is a short explanation of an invalid result.
+	Detail string `json:"detail,omitempty"`
 }
 
 // Report stores a result. Results for replaced leases are ignored.
@@ -825,7 +894,11 @@ func (s *Service) Report(report Report) error {
 	attempt.State = AttemptSettling
 	attempt.Outcome, attempt.Reason = report.Outcome, report.Reason
 	attempt.SessionID, attempt.CLIVersion, attempt.AgentMS = report.SessionID, report.CLIVersion, report.AgentMS
+	if detail := []rune(report.Detail); len(detail) > 0 {
+		attempt.Detail = string(detail[:min(len(detail), 300)])
+	}
 	attempt.EndedAt = s.options.Now().UTC()
+	attempt.Resources = s.live.finishTry(report.Lease)
 	return s.persistLocked()
 }
 
@@ -866,19 +939,25 @@ type TargetProgress struct {
 	Passed  int    `json:"passed"`
 	Failed  int    `json:"failed"`
 	Invalid int    `json:"invalid"`
-	// Skipped is the part of Invalid given up because no credential was usable.
+	// Skipped is the part of Invalid given up before a try could start.
 	Skipped int `json:"skipped"`
+	// State is one of the Target* constants.
+	State    string     `json:"state"`
+	RetryAt  *time.Time `json:"retry_at"`
+	Estimate *Estimate  `json:"estimate"`
 }
 
 type ActiveSet struct {
-	ID            string           `json:"id"`
-	Trigger       string           `json:"trigger"`
-	StartedAt     time.Time        `json:"started_at"`
-	CurrentTarget string           `json:"current_target"`
-	Total         int              `json:"total"`
-	Done          int              `json:"done"`
-	CostUSD       float64          `json:"cost_usd"`
-	Targets       []TargetProgress `json:"targets"`
+	ID        string           `json:"id"`
+	Trigger   string           `json:"trigger"`
+	StartedAt time.Time        `json:"started_at"`
+	Total     int              `json:"total"`
+	Done      int              `json:"done"`
+	CostUSD   float64          `json:"cost_usd"`
+	Targets   []TargetProgress `json:"targets"`
+	Wait      *Wait            `json:"wait"`
+	Parallel  Parallel         `json:"parallel"`
+	Estimate  *Estimate        `json:"estimate"`
 }
 
 type RunnerStatus struct {
@@ -917,12 +996,20 @@ func (s *Service) Status() Status {
 	status := Status{Settings: settings, Paused: s.doc.Paused, NextRunAt: optionalTime(s.doc.NextRunAt), KeyActive: s.doc.KeyHash != "",
 		Runner: RunnerStatus{Configured: runner.TokenHash != "", LastSeenAt: optionalTime(runner.LastSeenAt), Host: runner.Host,
 			Version: runner.Version, SuiteRevision: runner.SuiteRevision, TaskCount: len(runner.Cases),
-			Online: !runner.LastSeenAt.IsZero() && s.options.Now().Sub(runner.LastSeenAt) <= runnerOnlineWindow}}
+			Online: s.runnerOnlineLocked(s.options.Now())}}
 	set := s.activeLocked()
 	if set == nil {
 		return status
 	}
-	active := &ActiveSet{ID: set.ID, Trigger: set.Trigger, StartedAt: set.StartedAt, Total: len(set.Attempts), CostUSD: float64(set.costNanoUSD()) / 1e9}
+	active := &ActiveSet{ID: set.ID, Trigger: set.Trigger, StartedAt: set.StartedAt, Total: len(set.Attempts), CostUSD: float64(set.costNanoUSD()) / 1e9,
+		Parallel: s.parallel}
+	if set.Wait != nil {
+		wait := *set.Wait
+		active.Wait = &wait
+	}
+	active.Parallel.Running, active.Parallel.Limit = 0, set.Concurrency
+	estimates, whole := s.estimateLocked(set)
+	active.Estimate = whole
 	for _, target := range set.Targets {
 		progress := TargetProgress{Target: target}
 		for index := range set.Attempts {
@@ -932,7 +1019,10 @@ func (s *Service) Status() Status {
 			}
 			progress.Total++
 			switch attempt.State {
-			case AttemptRunning, AttemptSettling:
+			case AttemptRunning:
+				active.Parallel.Running++
+				progress.Running++
+			case AttemptSettling:
 				progress.Running++
 			case AttemptDone:
 				progress.Done++
@@ -950,8 +1040,17 @@ func (s *Service) Status() Status {
 			}
 		}
 		active.Done += progress.Done
-		if active.CurrentTarget == "" && progress.Done < progress.Total {
-			active.CurrentTarget = target.ID
+		progress.Estimate = estimates[target.ID]
+		state := s.models[target.modelKey()]
+		switch {
+		case progress.Done == progress.Total:
+			progress.State = TargetDone
+		case progress.Running > 0:
+			progress.State = TargetRunning
+		case state != nil && state.info.State == Unavailable:
+			progress.State, progress.RetryAt = TargetPostponed, optionalTime(state.info.RetryAt)
+		default:
+			progress.State = TargetPending
 		}
 		active.Targets = append(active.Targets, progress)
 	}
@@ -1020,13 +1119,18 @@ func (s *Service) Results() Results {
 	return results
 }
 
-// assessLocked compares completed sets that ran the same tasks as the newest one.
+// assessLocked compares sets that ran the same tasks as the newest one. A set that is
+// still running counts once every task of this target is done.
 func (s *Service) assessLocked(id string) Assessment {
 	var scores []Score
 	var reference *Set
 	for index := len(s.doc.Sets) - 1; index >= 0; index-- {
 		set := s.doc.Sets[index]
-		if set.State != SetCompleted || set.target(id).ID == "" {
+		if (set.State != SetCompleted && set.State != SetRunning) || set.target(id).ID == "" {
+			continue
+		}
+		result := summarizeTarget(set, set.target(id))
+		if result.Graded+result.Invalid < result.Planned {
 			continue
 		}
 		if reference == nil {
@@ -1035,7 +1139,7 @@ func (s *Service) assessLocked(id string) Assessment {
 		if set.SuiteRevision != reference.SuiteRevision || set.TaskCount != reference.TaskCount {
 			continue
 		}
-		if result := summarizeTarget(set, set.target(id)); result.Graded*2 >= result.Planned {
+		if result.Graded*2 >= result.Planned {
 			scores = append(scores, result.Score)
 		}
 	}

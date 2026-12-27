@@ -88,6 +88,8 @@ func (s *Server) registerManagementV8Routes() {
 	analytics.GET("/benchmarks/results", s.mgmt.GetBenchmarkResults)
 	analytics.GET("/benchmarks/models", s.mgmt.GetBenchmarkModels)
 	analytics.GET("/benchmarks/logs", s.mgmt.GetBenchmarkLogs)
+	analytics.GET("/benchmarks/logs/telemetry", s.mgmt.GetBenchmarkTelemetry)
+	analytics.GET("/benchmarks/stream", s.mgmt.StreamBenchmarks)
 	analytics.PUT("/benchmarks/settings", s.mgmt.PutBenchmarkSettings)
 	analytics.POST("/benchmarks/run", s.mgmt.RunBenchmarks)
 	analytics.POST("/benchmarks/pause", s.mgmt.PauseBenchmarks)

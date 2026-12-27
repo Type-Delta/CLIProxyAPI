@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	runnerVersion   = "1.0.0"
+	runnerVersion   = "1.1.0"
 	pollInterval    = 10 * time.Second
 	maxPollBackoff  = 2 * time.Minute
 	maxRunningTasks = 8
@@ -74,7 +74,10 @@ func run() error {
 	}
 	host, _ := os.Hostname()
 	log.WithFields(log.Fields{"suite": tools.suiteRevision(), "tasks": len(tools.cases)}).Info("benchmark runner ready")
+	resources := newResourceSampler(tools)
+	stopResources := resources.start(ctx)
+	defer stopResources()
 	runner := &runner{client: newClient(parsed.String(), token), tools: tools, host: host, cpaURL: parsed.String(),
-		active: make(map[string]context.CancelFunc), finished: make(chan string, maxRunningTasks)}
+		resources: resources, active: make(map[string]context.CancelFunc), finished: make(chan string, maxRunningTasks)}
 	return runner.loop(ctx)
 }

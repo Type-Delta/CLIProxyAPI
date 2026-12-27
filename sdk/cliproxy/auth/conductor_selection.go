@@ -599,17 +599,22 @@ func authSelectionEligibilityForRequest(ctx context.Context, opts cliproxyexecut
 }
 
 // keyEligibilityForRequest is authSelectionEligibilityForRequest plus the
-// credentials the requesting client key may not use.
-func (m *Manager) keyEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options) authSelectionEligibility {
+// credentials the requesting client key may not use. model is used when the request
+// metadata does not name one.
+func (m *Manager) keyEligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options, model string) authSelectionEligibility {
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
-	eligibility.keyRule = m.clientKeyRule(eligibility.clientKeyID)
+	requested, _ := opts.Metadata[cliproxyexecutor.RequestedModelMetadataKey].(string)
+	if requested == "" {
+		requested = model
+	}
+	eligibility.keyRule = m.clientKeyRule(eligibility.clientKeyID, requested)
 	return eligibility
 }
 
 // eligibilityForRequest is keyEligibilityForRequest plus this manager's
 // quota-reserve filter for the requesting client key.
 func (m *Manager) eligibilityForRequest(ctx context.Context, opts cliproxyexecutor.Options, model string) authSelectionEligibility {
-	eligibility := m.keyEligibilityForRequest(ctx, opts)
+	eligibility := m.keyEligibilityForRequest(ctx, opts, model)
 	eligibility.quotaReserve = m
 	eligibility.requestModel = model
 	return eligibility
@@ -3183,8 +3188,8 @@ func (m *Manager) useSchedulerFastPath(clientKeyID string) bool {
 	}
 	// The scheduler index cannot apply per-request quota-reserve bypass, so held
 	// credentials route through the legacy candidate loops. The same holds for a
-	// client key that may not use every credential.
-	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve() && !m.hasLoadLimits() && m.clientKeyRule(clientKeyID) == nil
+	// client key with a rule, which can differ per model.
+	return isBuiltInSelector(m.Selector()) && !m.hasHeldQuotaReserve() && !m.hasLoadLimits() && !m.hasClientKeyRule(clientKeyID)
 }
 
 func (m *Manager) hasLoadLimits() bool {
@@ -4713,7 +4718,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	eligibility := m.keyEligibilityForRequest(ctx, opts)
+	eligibility := m.keyEligibilityForRequest(ctx, opts, model)
 	// Reserve-held credentials are excluded from request selection but still
 	// participate in pool cooldown projection below, where their reset is
 	// merged with credential cooldowns to report the earliest recovery.

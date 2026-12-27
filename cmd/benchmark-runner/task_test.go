@@ -87,9 +87,9 @@ func TestReadResult(t *testing.T) {
 		{"pass", `{"final_state":"succeeded","installed_version":"codex-cli 0.180.0","agent_started_at":"2026-12-26T10:00:00Z","agent_ended_at":"2026-12-26T10:01:00Z"}`,
 			`{"session_id":"abc"}`, report{Outcome: benchmark.OutcomePass, CLIVersion: "0.180.0", SessionID: "codex:abc", AgentMS: 60000}},
 		{"fail", `{"final_state":"test_failed","installed_version":"2.1.358 (Claude Code)"}`, ``, report{Outcome: benchmark.OutcomeFail, CLIVersion: "2.1.358"}},
-		{"timeout", `{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonTimeout}},
-		{"agent failure", `{"final_state":"infra_failed","infra_failure_reason":"agent_failed"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}},
-		{"broken file", `{`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}},
+		{"timeout", `{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonTimeout, Detail: "final state infra_failed: instance_timeout"}},
+		{"agent failure", `{"final_state":"infra_failed","infra_failure_reason":"agent_failed"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError, Detail: "final state infra_failed: agent_failed"}},
+		{"broken file", `{`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError, Detail: "result.json was invalid"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -199,14 +199,17 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", work+":"+os.Getenv("PATH"))
-	// The kill comes five minutes after the task's own limit.
-	assignment := benchmark.Assignment{Lease: "s:0:1", Case: "one", Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -299}
+	// The kill comes one minute after the task's own limit.
+	assignment := benchmark.Assignment{Lease: "s:0:1", Case: "one", Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -59}
 	if result := runTools.execute(context.Background(), task{assignment: assignment, key: "k"}); result.Outcome != benchmark.OutcomeInvalid || result.Reason != benchmark.ReasonTimeout {
 		t.Fatalf("result = %+v", result)
 	}
 	prepared, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "tests", "config.json"))
 	if err != nil || strings.Contains(string(prepared), "git checkout") || !strings.Contains(string(prepared), "tar -xf /tests/"+hiddenTestsFile) {
 		t.Errorf("the grader does not use the saved tests: %v %s", err, prepared)
+	}
+	if eval, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "eval.toml")); err != nil || !strings.Contains(string(eval), "retry_count = 0\n") {
+		t.Errorf("the tool must not repeat tasks itself: %v %s", err, eval)
 	}
 	if left, err := os.ReadDir(runTools.secretsDir()); err != nil || len(left) != 0 {
 		t.Fatalf("key files left: %v %v", left, err)

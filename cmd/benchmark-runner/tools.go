@@ -45,14 +45,16 @@ var marginChecksums = map[string]string{
 }
 
 type tools struct {
-	workDir string
-	margin  string
-	docker  string
-	evals   string
-	suite   string
-	cases   []string
-	titles  map[string]string
-	sealing sync.Mutex
+	workDir   string
+	margin    string
+	docker    string
+	dockerCLI string
+	dockerVM  bool
+	evals     string
+	suite     string
+	cases     []string
+	titles    map[string]string
+	sealing   sync.Mutex
 }
 
 func (t *tools) suiteRevision() string {
@@ -90,15 +92,22 @@ func (t *tools) saveVersions(setID string, versions map[benchmark.Harness]string
 }
 
 func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
-	for _, command := range []string{"docker", "git"} {
-		if _, err := exec.LookPath(command); err != nil {
-			return nil, fmt.Errorf("%s is required: %w", command, err)
-		}
+	dockerCLI, err := exec.LookPath("docker")
+	if err != nil {
+		return nil, fmt.Errorf("docker is required: %w", err)
 	}
-	if output, err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("docker is not usable: %w: %.300s", err, output)
+	if _, err = exec.LookPath("git"); err != nil {
+		return nil, fmt.Errorf("git is required: %w", err)
+	}
+	if output, errInfo := limitedOutput(ctx, resourceCommandTimeout, dockerCLI, "info", "--format", "{{.ServerVersion}}"); errInfo != nil {
+		return nil, fmt.Errorf("docker is not usable: %w: %.300s", errInfo, output)
+	}
+	dockerVM, err := dockerRunsInVM(ctx, dockerCLI)
+	if err != nil {
+		return nil, fmt.Errorf("inspect Docker kernel: %w", err)
 	}
 	t := &tools{workDir: workDir, margin: filepath.Join(workDir, "bin", "margin-"+marginVersion), docker: filepath.Join(workDir, "bin", "docker-task"),
+		dockerCLI: dockerCLI, dockerVM: dockerVM,
 		evals: filepath.Join(workDir, "evals-"+evalsCommit[:12]), suite: filepath.Join(workDir, "suites-"+suitesCommit[:12], suiteName)}
 	// A crash leaves the running tasks' key files behind.
 	if err := os.RemoveAll(t.secretsDir()); err != nil {

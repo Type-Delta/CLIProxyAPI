@@ -12,17 +12,32 @@ The published task images contain the finished fix in their Git history, and som
 
 One **run** covers every selected model. Each model does the same first N tasks of the suite, and each task is tried several times. A model can run at several efforts, and each effort does the full set of tasks and keeps its own history. You can limit a model to some providers or let CPA choose. Changing the providers starts a new history.
 
+## What runs when
+
+**Parallel tasks** is a limit, not a target. Providers share the slots evenly: the next task goes to the provider with the fewest running tasks, and within one provider the model list decides. Antigravity runs one task at a time.
+
+The runner reports the CPU and memory of its machine, of the Docker virtual machine if there is one, and of each task. CPA starts one task, measures it for at least a minute, and starts another only when all of this holds:
+
+- The CPU averaged at most 60% over the last 10 minutes and since the newest task began working.
+- The free memory covers the highest use seen for that task plus **memory headroom per task** (2 GB by default), after leaving running tasks room to grow. Before anything was measured, 4 GB must be free.
+
+If measuring fails, one task runs at a time. A runner too old to report resources only has the limit.
+
+When a model's quota runs out, CPA postpones it, runs the others and returns to it when quota is back. A try that ended this way does not use up one of its three tries, up to ten times per task. When nothing can run at all, the run waits up to three hours for quota or for the machine to calm down, then skips what is left. A model whose quota returns later than that is skipped once the others are done.
+
+A restart of CPA does not end a run. The runner finishes its tasks and delivers the results later, and a task that timed out during the restart is repeated. A restart of the runner loses its running tasks, which start over.
+
 ## The benchmark key
 
 CPA adds an entry labeled `benchmark` to the client key list. Its key ID never changes, so routing rules, limits, analytics and logs treat it like any other key. Its configured `key` is a fixed name, `cpa-managed:benchmark`, and cannot be used to log in.
 
-For each run CPA generates a temporary value, gives it to the runner once and stores only its hash. The value stops working when the run ends, when a paused run has no running tasks, when the runner is silent for 15 minutes, or when you replace the runner token. You can change the entry's label and limits, but not its value.
+For each run CPA generates a temporary value, gives it to the runner once and stores only its hash. The value stops working when the run ends, when a paused run has no running tasks, when a run waits without running tasks, when the runner is silent for 15 minutes, or when you replace the runner token. Replacing the token stops running tasks; they start over once the runner has the new one. You can change the entry's label and limits, but not its value.
 
 At least one ordinary client key must exist. Without one, CPA accepts anonymous requests and could not tell benchmark traffic apart.
 
 ## Set up a runner
 
-The runner needs Docker, Git, about 6 GB of memory for each parallel task and disk space for the task images.
+The runner needs Docker, Git, at least 4 GB of free memory for the first task and disk space for the task images.
 
 ```sh
 go build -o benchmark-runner ./cmd/benchmark-runner
@@ -43,9 +58,11 @@ The token can fetch tasks and report results. It cannot call models or managemen
 ## Read the results
 
 - **Not scored.** A task that ended because the provider or runner failed is tried up to three times, then counted separately. It never lowers the score. A timeout is not scored and not retried, unless the model had finished and the time ran out during grading.
-- **Skipped.** If no credential can serve a model for two minutes, CPA skips the rest of its tasks at every effort and moves on. It waits instead for a cooldown that ends within ten minutes, or for a credential at its load limit. Skipped tasks count as not scored and appear as one entry per effort in Logs.
-- **Drop check.** CPA pools the last two completed runs and compares them with all earlier ones that used the same tasks. It reports a drop when a one-sided Fisher exact test gives p < 0.05 and the pass rate fell by at least the configured limit. A likely but smaller fall is shown as possibly lower. The first check needs three runs.
+- **Skipped.** CPA skips a model's remaining tasks when nothing else can run and it has had no usable credential for two minutes, its quota does not return in time, or the machine stays too busy. Skipped tasks count as not scored and appear as one entry per effort in Logs.
+- **Benching.** Results appear as soon as a task finishes. A model shows Benching until all its tasks in the running run are done, then its drop check applies without waiting for the other models.
+- **Drop check.** CPA pools the last two runs and compares them with all earlier ones that used the same tasks. It reports a drop when a one-sided Fisher exact test gives p < 0.05 and the pass rate fell by at least the configured limit. A likely but smaller fall is shown as possibly lower. The first check needs three runs.
+- **Time left.** CPA plays the rest of the run forward with the speed of the same model and effort in this run, then in earlier runs, then of other models. It is unknown until the first task finishes.
 - **Official scores.** CPA reads MarginLab's public feed at most every six hours while models are configured. The feed is free for non-commercial use with attribution. It covers all 50 tasks in their published form and its own model list, so compare the direction, not the level.
 - **Cost, tokens and time.** Cost and tokens come from CPA's own usage records for the task's session. Antigravity sends no session ID, so its tasks run one at a time and CPA matches them by time. Time is how long the CLI worked.
 
-Results are stored in `benchmarks.json` beside the analytics state directory. CPA keeps the newest 200 runs.
+Results are stored in `benchmarks.json` beside the analytics state directory. CPA keeps the newest 200 runs. For tasks that failed, were not scored or were skipped, it also keeps resource samples and events in `benchmark-telemetry` for the newest 20 runs. Every measured task keeps its average and highest use.

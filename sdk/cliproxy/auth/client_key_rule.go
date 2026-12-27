@@ -31,13 +31,14 @@ func (r *ClientKeyRule) rejects(auth *Auth) bool {
 
 type clientKeyRuleSource struct {
 	keyID   string
-	current func() *ClientKeyRule
+	current func(model string) *ClientKeyRule
 }
 
 // SetClientKeyRule applies the rule current returns to requests made with the client
-// key keyID. Other keys are unaffected. current runs for every selection and returns
-// nil while nothing is rejected. A nil current removes the rule.
-func (m *Manager) SetClientKeyRule(keyID string, current func() *ClientKeyRule) {
+// key keyID. Other keys are unaffected. current runs for every selection with the model
+// the client asked for, and returns nil when nothing is rejected. A nil current removes
+// the rule.
+func (m *Manager) SetClientKeyRule(keyID string, current func(model string) *ClientKeyRule) {
 	if m == nil {
 		return
 	}
@@ -49,15 +50,22 @@ func (m *Manager) SetClientKeyRule(keyID string, current func() *ClientKeyRule) 
 	m.clientKeyRules.Store(&clientKeyRuleSource{keyID: keyID, current: current})
 }
 
-func (m *Manager) clientKeyRule(keyID string) *ClientKeyRule {
-	if m == nil || keyID == "" {
+func (m *Manager) clientKeyRule(keyID, model string) *ClientKeyRule {
+	if !m.hasClientKeyRule(keyID) {
 		return nil
+	}
+	if source := m.clientKeyRules.Load(); source != nil {
+		return source.current(model)
+	}
+	return nil
+}
+
+func (m *Manager) hasClientKeyRule(keyID string) bool {
+	if m == nil || keyID == "" {
+		return false
 	}
 	source := m.clientKeyRules.Load()
-	if source == nil || source.keyID != keyID {
-		return nil
-	}
-	return source.current()
+	return source != nil && source.keyID == keyID
 }
 
 // addClientKeyRule records the client key's rule and the candidates it rejects as the

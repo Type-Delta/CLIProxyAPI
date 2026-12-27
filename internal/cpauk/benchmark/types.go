@@ -33,7 +33,7 @@ func HarnessForModel(model string) Harness {
 }
 
 // sendsSessionID reports whether the CLI names its session in every request.
-// Usage of the others is matched by time, so their tasks run one at a time.
+// Usage of the others is matched by time and model, so their tasks run one at a time.
 func (h Harness) sendsSessionID() bool { return h != HarnessAntigravity }
 
 // Efforts lists the reasoning levels a target may use, weakest first.
@@ -48,6 +48,9 @@ type Target struct {
 	Effort    string   `json:"effort"`
 	Harness   Harness  `json:"harness"`
 }
+
+// modelKey is shared by every effort of one model with the same provider choice.
+func (t Target) modelKey() string { return targetID(t.Model, t.Providers, "") }
 
 func targetID(model string, providers []string, effort string) string {
 	if len(providers) == 0 {
@@ -115,9 +118,13 @@ type Settings struct {
 	StartTime string `json:"start_time"`
 	TimeZone  string `json:"time_zone"`
 	// TaskCount tasks run Repeats times each for every target.
-	TaskCount   int `json:"task_count"`
-	Repeats     int `json:"repeats"`
+	TaskCount int `json:"task_count"`
+	Repeats   int `json:"repeats"`
+	// Concurrency is the most tasks that may run at once. Fewer run while the
+	// runner's machine is busy or short of memory.
 	Concurrency int `json:"concurrency"`
+	// TaskHeadroomMB stays free on top of the memory the next task is expected to use.
+	TaskHeadroomMB int64 `json:"task_headroom_mb"`
 	// ExcludedCredentials lists credential IDs the benchmark must not use.
 	ExcludedCredentials []string `json:"excluded_credentials"`
 	// DropPercent is the relative fall in pass rate reported as a drop.
@@ -131,7 +138,7 @@ const MaxTaskCount = 50
 
 func defaultSettings() Settings {
 	return Settings{Models: []ModelEntry{}, IntervalDays: 7, StartTime: "02:00", TimeZone: "UTC",
-		TaskCount: 8, Repeats: 3, Concurrency: 2, ExcludedCredentials: []string{}, DropPercent: 30}
+		TaskCount: 8, Repeats: 3, Concurrency: 2, TaskHeadroomMB: 2048, ExcludedCredentials: []string{}, DropPercent: 30}
 }
 
 func (s *Settings) normalize() error {
@@ -170,6 +177,9 @@ func (s *Settings) normalize() error {
 	}
 	if s.Concurrency < 1 || s.Concurrency > 8 {
 		return fmt.Errorf("concurrency must be between 1 and 8")
+	}
+	if s.TaskHeadroomMB < 0 || s.TaskHeadroomMB > 16384 {
+		return fmt.Errorf("task_headroom_mb must be between 0 and 16384")
 	}
 	if s.DropPercent < 5 || s.DropPercent > 90 {
 		return fmt.Errorf("drop_percent must be between 5 and 90")
@@ -256,6 +266,10 @@ const (
 	ReasonRunnerLost    = "runner_lost"
 	// ReasonNoCredential marks tasks skipped because no credential could serve the model.
 	ReasonNoCredential = "no_credential"
+	// ReasonQuotaExhausted marks tasks skipped because quota did not return in time.
+	ReasonQuotaExhausted = "quota_exhausted"
+	// ReasonHostBusy marks tasks skipped because the runner's machine stayed too busy.
+	ReasonHostBusy = "host_busy"
 )
 
 // Usage is what CPA recorded for one attempt's session.
@@ -276,26 +290,44 @@ type Usage struct {
 }
 
 type Attempt struct {
-	ID         int          `json:"id"`
-	TargetID   string       `json:"target_id"`
-	Case       string       `json:"case"`
-	Repeat     int          `json:"repeat"`
-	State      AttemptState `json:"state"`
-	Outcome    Outcome      `json:"outcome,omitempty"`
-	Reason     string       `json:"reason,omitempty"`
-	Tries      int          `json:"tries"`
-	SessionID  string       `json:"session_id,omitempty"`
-	CLIVersion string       `json:"cli_version,omitempty"`
-	StartedAt  time.Time    `json:"started_at,omitzero"`
-	EndedAt    time.Time    `json:"ended_at,omitzero"`
-	AgentMS    int64        `json:"agent_ms,omitempty"`
-	Usage      *Usage       `json:"usage,omitempty"`
+	ID       int          `json:"id"`
+	TargetID string       `json:"target_id"`
+	Case     string       `json:"case"`
+	Repeat   int          `json:"repeat"`
+	State    AttemptState `json:"state"`
+	Outcome  Outcome      `json:"outcome,omitempty"`
+	Reason   string       `json:"reason,omitempty"`
+	// Postponed: no credential was free any more after this try, so it does not count against maxTries.
+	Postponed bool `json:"postponed,omitempty"`
+	// Interrupted: CPA restarted during this try, so a timeout may not be the model's fault.
+	Interrupted bool `json:"interrupted,omitempty"`
+	// Recorded: a full telemetry record was kept for this try.
+	Recorded   bool           `json:"recorded,omitempty"`
+	Tries      int            `json:"tries"`
+	SessionID  string         `json:"session_id,omitempty"`
+	CLIVersion string         `json:"cli_version,omitempty"`
+	StartedAt  time.Time      `json:"started_at,omitzero"`
+	EndedAt    time.Time      `json:"ended_at,omitzero"`
+	AgentMS    int64          `json:"agent_ms,omitempty"`
+	Detail     string         `json:"detail,omitempty"`
+	Resources  *TaskResources `json:"resources,omitempty"`
+	Usage      *Usage         `json:"usage,omitempty"`
 	// Discarded holds earlier invalid tries, oldest first.
 	Discarded []Attempt `json:"discarded,omitempty"`
 }
 
 // skipped reports whether the task was given up before a try could start.
-func (a *Attempt) skipped() bool { return a.Reason == ReasonNoCredential }
+func (a *Attempt) skipped() bool {
+	return a.Reason == ReasonNoCredential || a.Reason == ReasonQuotaExhausted || a.Reason == ReasonHostBusy
+}
+
+// logID names the attempt's row in the logs. Skipped tasks share one row.
+func (a *Attempt) logID(setID string) string {
+	if a.skipped() {
+		return setID + ":skipped:" + a.Reason + ":" + a.TargetID
+	}
+	return a.lease(setID)
+}
 
 func (a *Attempt) lease(setID string) string {
 	return fmt.Sprintf("%s:%d:%d", setID, a.ID, a.Tries)
@@ -315,6 +347,7 @@ type Set struct {
 	Concurrency   int       `json:"concurrency"`
 	Excluded      []string  `json:"excluded_credentials,omitempty"`
 	MaxCostUSD    float64   `json:"max_cost_usd,omitempty"`
+	Wait          *Wait     `json:"wait,omitempty"`
 	Targets       []Target  `json:"targets"`
 	Attempts      []Attempt `json:"attempts"`
 }

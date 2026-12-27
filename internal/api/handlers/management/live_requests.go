@@ -53,10 +53,10 @@ func (h *Handler) managementServing() bool {
 	return available == nil || available()
 }
 
-// StreamLiveRequests follows the live registry over SSE. The caller is checked again at open and
-// whenever management access settings change, and the stream ends before its next frame once the
-// key is revoked or the Management API stops serving (Home mode, no management secret).
-func (h *Handler) StreamLiveRequests(c *gin.Context) {
+// streamAccess checks a stream's caller. The returned function reports whether the caller may
+// still read: it checks again whenever management access settings change, and ends the stream once
+// the key is revoked or the Management API stops serving (Home mode, no management secret).
+func (h *Handler) streamAccess(c *gin.Context) (func() bool, bool) {
 	clientIP := c.ClientIP()
 	localClient := clientIP == "127.0.0.1" || clientIP == "::1"
 	provided := providedManagementKey(c)
@@ -65,6 +65,26 @@ func (h *Handler) StreamLiveRequests(c *gin.Context) {
 	authState := h.managementAuthState()
 	if _, allowed, status, message := h.checkManagementScope(clientIP, localClient, provided, false); !allowed {
 		c.AbortWithStatusJSON(status, gin.H{"error": message})
+		return nil, false
+	}
+	return func() bool {
+		if !h.managementServing() {
+			return false
+		}
+		if state := h.managementAuthState(); state != authState {
+			if _, allowed, _, _ := h.checkManagementScope(clientIP, localClient, provided, false); !allowed {
+				return false
+			}
+			authState = state
+		}
+		return true
+	}, true
+}
+
+// StreamLiveRequests follows the live registry over SSE until the caller loses access.
+func (h *Handler) StreamLiveRequests(c *gin.Context) {
+	stillAllowed, ok := h.streamAccess(c)
+	if !ok {
 		return
 	}
 	frames, unsubscribe := livehandle.Default.Subscribe(h.decorateLiveRequests)
@@ -77,17 +97,8 @@ func (h *Handler) StreamLiveRequests(c *gin.Context) {
 		case <-c.Request.Context().Done():
 			return
 		case frame, ok := <-frames:
-			if !ok {
+			if !ok || !stillAllowed() {
 				return
-			}
-			if !h.managementServing() {
-				return
-			}
-			if state := h.managementAuthState(); state != authState {
-				if _, allowed, _, _ := h.checkManagementScope(clientIP, localClient, provided, false); !allowed {
-					return
-				}
-				authState = state
 			}
 			if _, err := c.Writer.Write(frame); err != nil {
 				return

@@ -41,7 +41,8 @@ func readOnlyManagementRoute(c *gin.Context) bool {
 		"/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing",
 		"/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas",
 		"/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query",
-		"/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/models":
+		"/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/models",
+		"/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream":
 		return true
 	}
 	return false
