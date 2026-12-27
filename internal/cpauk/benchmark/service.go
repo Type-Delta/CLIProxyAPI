@@ -60,10 +60,7 @@ var (
 
 // UsageQuery selects one task's requests among everything the benchmark key sent.
 type UsageQuery struct {
-	// SessionID is empty for a CLI that names no session. Its requests are those of
-	// Model in the period, and those without any session.
 	SessionID  string
-	Model      string
 	Start, End time.Time
 }
 
@@ -416,10 +413,8 @@ func (s *Service) tick(ctx context.Context) {
 func (s *Service) settle(ctx context.Context) {
 	type job struct {
 		setID, session string
-		model          string
 		id, tries      int
 		start, end     time.Time
-		byTime         bool
 	}
 	now := s.options.Now()
 	s.mu.Lock()
@@ -428,20 +423,15 @@ func (s *Service) settle(ctx context.Context) {
 		for index := range set.Attempts {
 			attempt := &set.Attempts[index]
 			if attempt.State == AttemptSettling && now.Sub(attempt.EndedAt) >= settleDelay {
-				target := set.target(attempt.TargetID)
-				jobs = append(jobs, job{set.ID, attempt.SessionID, target.Model, attempt.ID, attempt.Tries, attempt.StartedAt, attempt.EndedAt,
-					!target.Harness.sendsSessionID()})
+				jobs = append(jobs, job{set.ID, attempt.SessionID, attempt.ID, attempt.Tries, attempt.StartedAt, attempt.EndedAt})
 			}
 		}
 	}
 	s.mu.Unlock()
 	for _, item := range jobs {
 		var usage *Usage
-		if s.options.Usage != nil && (item.session != "" || item.byTime) {
-			query := UsageQuery{SessionID: item.session, Model: item.model, Start: item.start.Add(-time.Minute), End: item.end.Add(time.Minute)}
-			if item.byTime {
-				query.SessionID, query.Start, query.End = "", item.start, item.end
-			}
+		if s.options.Usage != nil && item.session != "" {
+			query := UsageQuery{SessionID: item.session, Start: item.start.Add(-time.Minute), End: item.end.Add(time.Minute)}
 			readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			read, err := s.options.Usage(readCtx, query)
 			cancel()

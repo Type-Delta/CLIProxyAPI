@@ -72,8 +72,6 @@ const (
 	HoldMeasuring = "measuring"
 	HoldMemory    = "memory"
 	HoldCPU       = "cpu"
-	// HoldSerial: only tasks of a CLI that allows one task at a time are left, and one is running.
-	HoldSerial = "serial"
 	// HoldQuota: every task left belongs to a model without quota.
 	HoldQuota = "quota"
 	// HoldDraining: every task left uses a model that is running under a different provider choice.

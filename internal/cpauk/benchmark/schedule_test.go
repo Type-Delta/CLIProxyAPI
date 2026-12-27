@@ -148,12 +148,9 @@ func TestProvidersRunAtTheSameTime(t *testing.T) {
 	}
 }
 
-func TestSerialModelNeitherBlocksNorIsBlocked(t *testing.T) {
-	b := newBench(t, 8, entry("gemini-4-neon", "medium", "high"), entry("gpt-6.2-sol", "high"))
-	b.want("start", b.poll(), "gemini-4-neon", "gpt-6.2-sol", "gpt-6.2-sol")
-	if hold := b.active().Parallel.Hold; hold != HoldSerial {
-		t.Fatalf("hold = %q", hold)
-	}
+func TestAntigravityTasksRunTogether(t *testing.T) {
+	b := newBench(t, 8, entry("gemini-4-neon", "medium"), entry("gpt-6.2-sol", "high"))
+	b.want("start", b.poll(), "gemini-4-neon", "gpt-6.2-sol", "gemini-4-neon", "gpt-6.2-sol")
 }
 
 func TestSameModelWithDifferentProvidersNeverOverlaps(t *testing.T) {
@@ -599,27 +596,6 @@ func TestEstimates(t *testing.T) {
 		if got := time.Duration(active.Estimate.RemainingSeconds) * time.Second; got != 3*task || active.Targets[2].Estimate != nil {
 			t.Fatalf("remaining = %s, %+v", got, active.Targets[2].Estimate)
 		}
-	}
-}
-
-func TestSerialTasksAloneDoNotLowerTheParallelEstimate(t *testing.T) {
-	set := &Set{Concurrency: 4, Targets: []Target{{ID: "g", Harness: HarnessAntigravity}, {ID: "c", Harness: HarnessCodex}}}
-	start := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
-	add := func(id string, minute int) {
-		at := start.Add(time.Duration(minute) * time.Minute)
-		set.Attempts = append(set.Attempts, Attempt{TargetID: id, State: AttemptDone, StartedAt: at, EndedAt: at.Add(10 * time.Minute)})
-	}
-	for index := range parallelTries {
-		add("g", 100+10*index)
-	}
-	if got := parallelism(set); got != 4 {
-		t.Fatalf("only serial tasks: %d", got)
-	}
-	for index := range parallelTries {
-		add("c", 10*(index/3))
-	}
-	if got := parallelism(set); got != 3 {
-		t.Fatalf("three Codex tasks at once: %d", got)
 	}
 }
 

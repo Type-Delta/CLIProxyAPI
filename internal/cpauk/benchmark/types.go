@@ -32,10 +32,6 @@ func HarnessForModel(model string) Harness {
 	}
 }
 
-// sendsSessionID reports whether the CLI names its session in every request.
-// Usage of the others is matched by time and model, so their tasks run one at a time.
-func (h Harness) sendsSessionID() bool { return h != HarnessAntigravity }
-
 // Efforts lists the reasoning levels a target may use, weakest first.
 var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
 

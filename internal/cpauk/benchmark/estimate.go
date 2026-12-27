@@ -99,12 +99,6 @@ func parallelism(set *Set) int {
 		}
 	}
 	slices.SortFunc(recent, func(a, b *Attempt) int { return b.EndedAt.Compare(a.EndedAt) })
-	// A CLI that runs one task at a time says nothing about the machine while it is alone.
-	recent = slices.DeleteFunc(slices.Clone(recent), func(attempt *Attempt) bool {
-		return !set.target(attempt.TargetID).Harness.sendsSessionID() && !slices.ContainsFunc(recent, func(other *Attempt) bool {
-			return other != attempt && other.StartedAt.Before(attempt.EndedAt) && attempt.StartedAt.Before(other.EndedAt)
-		})
-	})
 	recent = recent[:min(len(recent), parallelTries)]
 	if len(recent) < parallelTries/2 {
 		return set.Concurrency
@@ -182,14 +176,13 @@ func (s *Service) estimateLocked(set *Set) (map[string]*Estimate, *Estimate) {
 	clock := time.Duration(0)
 	for {
 		for len(running) < slots {
-			load, serial := make(map[string]int), false
+			load := make(map[string]int)
 			for _, busy := range running {
 				load[busy.queue.group]++
-				serial = serial || !busy.queue.target.Harness.sendsSessionID()
 			}
 			var next *queue
 			for _, entry := range queues {
-				if entry.pending == 0 || entry.ready > clock || (serial && !entry.target.Harness.sendsSessionID()) {
+				if entry.pending == 0 || entry.ready > clock {
 					continue
 				}
 				if next == nil || load[entry.group] < load[next.group] {

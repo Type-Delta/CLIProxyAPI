@@ -154,15 +154,13 @@ func (h *Handler) benchmarkUsage(ctx context.Context, request benchmark.UsageQue
 	if err != nil {
 		return benchmark.Usage{}, err
 	}
-	query := model.Query{SchemaVersion: model.APISchemaVersion, Operation: model.OperationEvents, Start: request.Start.UTC(), End: request.End.UTC(),
-		TimeZone: "UTC", KeyIDs: []string{config.APIKeyID(config.BenchmarkAPIKey)}, PageSize: model.MaxPageSize}
-	if request.SessionID != "" {
-		filter, errFilter := json.Marshal([]string{request.SessionID})
-		if errFilter != nil {
-			return benchmark.Usage{}, errFilter
-		}
-		query.Filters = map[string]json.RawMessage{"session_id": filter}
+	filter, err := json.Marshal([]string{request.SessionID})
+	if err != nil {
+		return benchmark.Usage{}, err
 	}
+	query := model.Query{SchemaVersion: model.APISchemaVersion, Operation: model.OperationEvents, Start: request.Start.UTC(), End: request.End.UTC(),
+		TimeZone: "UTC", KeyIDs: []string{config.APIKeyID(config.BenchmarkAPIKey)}, PageSize: model.MaxPageSize,
+		Filters: map[string]json.RawMessage{"session_id": filter}}
 	var usage benchmark.Usage
 	var cost int64
 	priced := false
@@ -174,9 +172,6 @@ func (h *Handler) benchmarkUsage(ctx context.Context, request benchmark.UsageQue
 		}
 		for index := range page.Events {
 			event := &page.Events[index]
-			if request.SessionID == "" && !sessionlessBenchmarkRequest(event, request.Model) {
-				continue
-			}
 			usage.Requests++
 			usage.InputTokens += event.Tokens.Input
 			usage.CachedTokens += event.Tokens.Cached
@@ -213,13 +208,6 @@ func (h *Handler) benchmarkUsage(ctx context.Context, request benchmark.UsageQue
 		usage.CostNanoUSD = &cost
 	}
 	return usage, nil
-}
-
-// sessionlessBenchmarkRequest tells a task whose CLI names no session from other models'
-// tasks at the same time. Its CLI may add the effort to the model name.
-func sessionlessBenchmarkRequest(event *model.Event, target string) bool {
-	return event.SessionID == nil || *event.SessionID == "" ||
-		strings.HasPrefix(strings.ToLower(event.Model), strings.ToLower(target))
 }
 
 func writeBenchmarkError(c *gin.Context, err error) {

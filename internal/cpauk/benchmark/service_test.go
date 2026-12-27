@@ -502,43 +502,6 @@ func TestHistoryIsBounded(t *testing.T) {
 	}
 }
 
-func TestAntigravityTasksRunAloneAndMatchUsageByTime(t *testing.T) {
-	var sessions []string
-	var from, to time.Time
-	service, clock, _ := newTestService(t, func(_ context.Context, query UsageQuery) (Usage, error) {
-		sessions, from, to = append(sessions, query.SessionID+query.Model), query.Start, query.End
-		return Usage{Requests: 1}, nil
-	})
-	settings := testSettings()
-	settings.Models = []ModelEntry{{Model: "gemini-4-neon-high", Efforts: []string{"high"}}}
-	if err := service.UpdateSettings(settings); err != nil {
-		t.Fatal(err)
-	}
-	poll(t, service, "", nil, 0)
-	if err := service.Start(nil); err != nil {
-		t.Fatal(err)
-	}
-	response := poll(t, service, "", nil, 5)
-	started := clock.now
-	if len(response.Assignments) != 1 {
-		t.Fatalf("assignments = %d", len(response.Assignments))
-	}
-	clock.advance(time.Minute)
-	if again := poll(t, service, response.SetID, leases(response), 5); len(again.Assignments) != 0 {
-		t.Fatal("a second task overlapped the first")
-	}
-	_ = service.Report(Report{Lease: response.Assignments[0].Lease, Outcome: OutcomeFail})
-	ended := clock.now
-	clock.advance(settleDelay)
-	service.settle(context.Background())
-	if len(sessions) != 1 || sessions[0] != "gemini-4-neon-high" || !from.Equal(started) || !to.Equal(ended) {
-		t.Fatalf("usage read = %v %s-%s", sessions, from, to)
-	}
-	if attempt := service.doc.Sets[0].Attempts[0]; attempt.State != AttemptDone || attempt.Outcome != OutcomeFail {
-		t.Fatalf("attempt = %+v", attempt)
-	}
-}
-
 func TestSuiteChangeEndsTheRun(t *testing.T) {
 	service, _, _ := newTestService(t, goodUsage)
 	poll(t, service, "", nil, 0)

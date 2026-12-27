@@ -10,6 +10,10 @@ import (
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
+// TaskHeader carries the session named by a managed key's suffix. It is the header
+// Antigravity CLI itself uses when it is signed in, so its session is read as usual.
+const TaskHeader = "X-Http-Session-Id"
+
 // ManagedKeyResolver maps a CPA-issued temporary key to its managed entry's name.
 type ManagedKeyResolver func(token string) (principal string, ok bool)
 
@@ -26,12 +30,15 @@ func SetManagedKeyResolver(resolver ManagedKeyResolver) {
 	managedKeyResolver.Store(&resolver)
 }
 
-func resolveManagedKey(token string) (string, bool) {
+// resolveManagedKey also accepts "<key>.<session>", for a CLI that names no session itself.
+func resolveManagedKey(token string) (principal, session string, ok bool) {
 	resolver := managedKeyResolver.Load()
 	if resolver == nil {
-		return "", false
+		return "", "", false
 	}
-	return (*resolver)(token)
+	token, session, _ = strings.Cut(token, ".")
+	principal, ok = (*resolver)(token)
+	return principal, session, ok
 }
 
 // Register ensures the config-access provider is available to the access manager.
@@ -117,7 +124,10 @@ func (p *provider) Authenticate(_ context.Context, r *http.Request) (*sdkaccess.
 		principal := candidate.value
 		_, ok := p.keys[candidate.value]
 		if !ok {
-			principal, ok = resolveManagedKey(candidate.value)
+			var session string
+			if principal, session, ok = resolveManagedKey(candidate.value); ok && session != "" {
+				r.Header.Set(TaskHeader, session)
+			}
 		}
 		if ok {
 			return &sdkaccess.Result{

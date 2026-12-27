@@ -6,29 +6,9 @@ import (
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
-
-func TestSessionlessBenchmarkRequest(t *testing.T) {
-	session, empty := "codex:1", ""
-	tests := []struct {
-		name  string
-		event model.Event
-		want  bool
-	}{
-		{"own model with the effort in its name", model.Event{Model: "gemini-4-neon-high", SessionID: &session}, true},
-		{"own model without a session", model.Event{Model: "gemini-4-neon"}, true},
-		{"helper model without a session", model.Event{Model: "gemini-4-flash", SessionID: &empty}, true},
-		{"another task running at the same time", model.Event{Model: "gpt-6.2-sol", SessionID: &session}, false},
-	}
-	for _, test := range tests {
-		if got := sessionlessBenchmarkRequest(&test.event, "gemini-4-neon"); got != test.want {
-			t.Errorf("%s: got %v", test.name, got)
-		}
-	}
-}
 
 // The scheduler spreads tasks over provider groups, so a provider that cannot serve the model
 // must not count as one of its providers.

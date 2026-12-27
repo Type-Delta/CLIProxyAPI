@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
@@ -618,6 +620,12 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 			if result != nil {
 				principal = result.Principal
 			}
+			if principal == config.BenchmarkAPIKey {
+				restrictBenchmarkKey(c)
+				if c.IsAborted() {
+					return
+				}
+			}
 			trackLiveRequest(c, principal)
 			return
 		}
@@ -647,6 +655,68 @@ func accessAuthMiddleware(manager *sdkaccess.Manager, realtimeError bool) gin.Ha
 		}
 		c.AbortWithStatusJSON(statusCode, gin.H{"error": err.Message})
 	}
+}
+
+// benchmarkRoutes are the only endpoints the benchmark key may use: what the three CLIs call.
+// Others could search the web on the server, or carry requests that are not checked for it.
+var benchmarkRoutes = map[string]bool{
+	"GET /v1/models": true, "POST /v1/responses": true, "POST /v1/responses/compact": true,
+	"POST /v1/messages": true, "POST /v1/messages/count_tokens": true,
+	"GET /v1beta/models": true, "GET /v1beta/models/*action": true, "POST /v1beta/models/*action": true,
+}
+
+// restrictBenchmarkKey keeps benchmark tasks from finding a published fix through CPA. Codex CLI
+// and Claude Code have settings that turn web search off. Antigravity CLI has none, but its
+// search is a Gemini request of its own, so the task goes on without it.
+func restrictBenchmarkKey(c *gin.Context) {
+	refuse := func(status int, name, message string) {
+		c.AbortWithStatusJSON(status, gin.H{"error": gin.H{"code": status, "message": message, "status": name}})
+	}
+	if !benchmarkRoutes[c.Request.Method+" "+c.FullPath()] {
+		closeUnconsumedRequestOnAbort(c)
+		refuse(http.StatusForbidden, "PERMISSION_DENIED", "benchmark tasks cannot use this endpoint")
+		return
+	}
+	if c.Request.Method != http.MethodPost {
+		return
+	}
+	body, err := handlers.ReadRequestBody(c)
+	if err != nil {
+		closeUnconsumedRequestOnAbort(c)
+		refuse(http.StatusBadRequest, "INVALID_ARGUMENT", "could not read the request")
+		return
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	c.Request.ContentLength = int64(len(body))
+	search := hasWebTool(ojson.GetBytes(body, "tools"))
+	// Codex can also add tools in the middle of a conversation.
+	for _, item := range ojson.GetBytes(body, "input").Array() {
+		search = search || hasWebTool(item.Get("tools"))
+	}
+	if search {
+		refuse(http.StatusForbidden, "PERMISSION_DENIED", "web search is off for benchmark tasks")
+	}
+}
+
+// hasWebTool reports whether a provider would search or open pages for one of the tools. Gemini
+// names such a tool by its field and the others by its type, which may end in a date. A
+// function of the client's own does not count, whatever its name.
+func hasWebTool(tools ojson.Result) bool {
+	for _, tool := range tools.Array() {
+		names := []string{tool.Get("type").String()}
+		for name := range tool.Map() {
+			names = append(names, name)
+		}
+		for _, name := range names {
+			name = strings.ToLower(strings.ReplaceAll(name, "_", ""))
+			for _, web := range []string{"websearch", "webfetch", "googlesearch", "urlcontext"} {
+				if strings.HasPrefix(name, web) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func realtimeAuthMiddleware(manager *sdkaccess.Manager, handler *codexlive.Handler) gin.HandlerFunc {

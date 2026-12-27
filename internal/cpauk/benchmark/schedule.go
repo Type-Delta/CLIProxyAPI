@@ -148,7 +148,7 @@ func (s *Service) startTasksLocked(ctx context.Context, set *Set, request PollRe
 func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.Time) (*Attempt, Parallel) {
 	var running []*Attempt
 	first := make(map[string]*Attempt)
-	load, busyModels, serialBusy := make(map[string]int), make(map[string]string), false
+	load, busyModels := make(map[string]int), make(map[string]string)
 	for index := range set.Attempts {
 		attempt := &set.Attempts[index]
 		switch attempt.State {
@@ -157,7 +157,6 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 			running = append(running, attempt)
 			load[s.groupLocked(target)]++
 			busyModels[strings.ToLower(target.Model)] = target.modelKey()
-			serialBusy = serialBusy || !target.Harness.sendsSessionID()
 		case AttemptPending:
 			if before := first[attempt.TargetID]; before == nil || attempt.lastTrouble().Before(before.lastTrouble()) {
 				first[attempt.TargetID] = attempt
@@ -179,8 +178,6 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 			held[HoldQuota] = true
 		case sameModel && busy != target.modelKey():
 			held[HoldDraining] = true
-		case serialBusy && !target.Harness.sendsSessionID():
-			held[HoldSerial] = true
 		default:
 			count := load[s.groupLocked(target)]
 			if next == nil || count < least || (count == least && attempt.lastTrouble().Before(next.lastTrouble())) {
@@ -189,7 +186,7 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 		}
 	}
 	if next == nil {
-		for _, hold := range []string{HoldSerial, HoldDraining, HoldQuota} {
+		for _, hold := range []string{HoldDraining, HoldQuota} {
 			if held[hold] {
 				parallel.Hold = hold
 				break

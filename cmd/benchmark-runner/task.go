@@ -69,6 +69,9 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+time.Minute)
 	defer cancel()
 	if err == nil {
+		if item.assignment.Harness == benchmark.HarnessAntigravity {
+			result.SessionID = "agy:" + id
+		}
 		go limitGrading(limited, cancel, filepath.Join(directory, "output"), 15*time.Second, gradingLimit)
 		err = t.run(limited, item, sealed, id, directory, secrets)
 	}
@@ -143,7 +146,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 		// CPA repeats failed tasks itself, once their quota is back.
 		filepath.Join(directory, "eval.toml"): fmt.Sprintf("kind = \"eval_config\"\nname = \"cpa\"\nmax_concurrency = 1\nfail_fast = false\nsamples_per_case = 1\nretry_count = 0\ninstance_timeout_seconds = %d\n",
 			assignment.TimeoutSeconds),
-		keyFile: item.key,
+		keyFile: taskKey(item, id),
 	}
 	for path, content := range files {
 		if err = os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -216,8 +219,8 @@ func checkCodexCatalog(ctx context.Context, item task) error {
 }
 
 // agentConfig points each official CLI at CPA and turns off its web tools, which could
-// find a task's published fix. Antigravity can only be stopped from opening pages, not
-// from searching. Names and versions are quoted, so values from CPA cannot add settings.
+// find a task's published fix. Antigravity can only be stopped from opening pages here;
+// CPA refuses its searches. Names and versions are quoted, so values from CPA cannot add settings.
 func agentConfig(item task, definition string) (string, error) {
 	assignment := item.assignment
 	model, effort := assignment.Model, assignment.Effort
@@ -378,8 +381,16 @@ func setResultDetail(result *report, detail string) {
 	}
 }
 
-// sessionPrefix matches how CPA names each CLI's sessions in its records.
-// Antigravity sends no session ID in API-key mode.
+// taskKey adds the task to the key for Antigravity, which sends no session ID in API-key
+// mode. CPA reads the task as the session, so tasks running together stay apart.
+func taskKey(item task, id string) string {
+	if item.assignment.Harness == benchmark.HarnessAntigravity {
+		return item.key + "." + id
+	}
+	return item.key
+}
+
+// sessionPrefix matches how CPA names the sessions of the CLIs that send one.
 var sessionPrefix = map[benchmark.Harness]string{
 	benchmark.HarnessClaude: "claude:",
 	benchmark.HarnessCodex:  "codex:",

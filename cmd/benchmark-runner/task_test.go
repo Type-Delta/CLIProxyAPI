@@ -192,6 +192,14 @@ func TestCodexFollowsCPACatalog(t *testing.T) {
 	}
 }
 
+func TestOnlyAntigravityKeysNameTheTask(t *testing.T) {
+	for harness, want := range map[benchmark.Harness]string{benchmark.HarnessCodex: "k", benchmark.HarnessClaude: "k", benchmark.HarnessAntigravity: "k.s-0-1"} {
+		if got := taskKey(task{assignment: benchmark.Assignment{Harness: harness}, key: "k"}, taskID("s:0:1")); got != want {
+			t.Errorf("%s: %q", harness, got)
+		}
+	}
+}
+
 func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the runner needs a POSIX shell")
