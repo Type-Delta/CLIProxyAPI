@@ -241,6 +241,25 @@ func TestReadSuiteCasesKeepsOrderAndSkipsUnfairTasks(t *testing.T) {
 	}
 }
 
+func TestAntigravityFitsAlpine(t *testing.T) {
+	directory := t.TempDir()
+	definition, script := filepath.Join(directory, "definition.toml"), filepath.Join(directory, "hooks", "lib", "agy.js")
+	_ = os.MkdirAll(filepath.Dir(script), 0o700)
+	_ = os.WriteFile(definition, []byte("[toolchains.node]\nminimum = \"20\"\npreferred = \"24\"\n"), 0o600)
+	_ = os.WriteFile(script, []byte("return `linux_${arch}${isMusl() ? \"_musl\" : \"\"}`;"), 0o600)
+	for range 2 {
+		if err := fitAntigravityToAlpine(directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if data, _ := os.ReadFile(definition); string(data) != "[toolchains.node]\nminimum = \"18\"\npreferred = \"24\"\n" {
+		t.Errorf("definition = %q", data)
+	}
+	if data, _ := os.ReadFile(script); string(data) != "return `linux_${arch}${\"\"}`;" {
+		t.Errorf("script = %q", data)
+	}
+}
+
 func TestCodexFollowsCPACatalog(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" || r.URL.Query().Get("client_version") != "0.180.0" || r.Header.Get("Authorization") != "Bearer sk-secret" {

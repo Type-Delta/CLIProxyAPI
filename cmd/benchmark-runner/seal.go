@@ -22,20 +22,27 @@ import (
 
 const (
 	// sealVersion is part of the suite revision. Raise it when a change here can move scores.
-	sealVersion     = "2"
+	sealVersion     = "3"
 	sealedImageName = "cpa-benchmark-task"
 	hiddenTestsFile = "hidden-tests.tar"
 	// sealTimeout covers downloading a published image, which can take minutes.
 	sealTimeout = 30 * time.Minute
 )
 
-// unfairCases need something their prompt does not ask for, so only a model that finds
-// the published fix can pass them.
+// unfairCases cannot be passed from the prompt alone. Their tests need something the prompt
+// does not ask for, or fail with the published fix as well.
 var unfairCases = map[string]string{
 	"instance_nodebb__nodebb-a5afad27e52fd336163063ba40dcadc80233ae10-vd59a5728dfc977f44533186ace531248c2917516":               "tests need two text keys that the prompt says to replace",
 	"instance_nodebb__nodebb-0e07f3c9bace416cbab078a30eae972868c0a8a3-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e":               "tests need a text key where the prompt gives only the English message",
+	"instance_ansible__ansible-5f4e332e3762999d94af27746db29ff1729252c1-v0f01c69f1e2528b935359cfe578530722bca2c59":             "the grader copies the repository, so five required tests with its old path in their names never match",
+	"instance_nodebb__nodebb-bd80d36e0dcf78cd4360791a82966078b3a07712-v4fbcfae8b15e4ce5d132c408bca69ebb9cf146ed":               "tests give background exports ten seconds, which a busy machine exceeds with the published fix as well",
 	"instance_internetarchive__openlibrary-111347e9583372e8ef91c82e0612ea437ae3a9c9-v2d9a6c849c60ed19fd0858ce9e40b7cc8e097e59": "tests need a title that a test in the repository rejects and the prompt never mentions",
 	"instance_internetarchive__openlibrary-798055d1a19b8fa0983153b709f460be97e33064-v13642507b4fc1f8d234172bf8129942da2c2ca26": "tests need an input field the prompt never names",
+	"instance_qutebrowser__qutebrowser-70248f256f93ed9b1984494d0a1a919ddd774892-v2ef375ac784985212b1805e1d0431dc8f1b3c171":     "tests need an error message the prompt never gives",
+	"instance_qutebrowser__qutebrowser-473a15f7908f2bb6d670b0e908ab34a28d8cf7e2-v363c8a7e5ccdf6968fc7ab84a2053ac78036691d":     "the grader requires a test that the repository expects to fail, so the published fix fails too",
+	"instance_navidrome__navidrome-89b12b34bea5687c70e4de2109fd1e7330bb2ba2":                                                   "tests need the exact text of an error message the prompt only describes",
+	"instance_protonmail__webclients-6e1873b06df6529a469599aa1d69d3b18f7d9d37":                                                 "tests need a full stop that the prompt's exact sentence lacks, and fail in the last hour of a day",
+	"instance_future-architect__vuls-a76302c11174ca081f656c63a000ffa746e350af":                                                 "the fix needs a newer library, which a task without Internet access cannot download",
 	"instance_future-architect__vuls-5af1a227339e46c7abf3f2815e4c636a0c01098e":                                                 "tests call a function with a parameter the prompt rules out",
 }
 
@@ -110,6 +117,13 @@ if git cat-file -e "$FIX" 2>/dev/null; then echo "the fix is still in the Git hi
 // otherwise reset it.
 const loginPath = `mkdir -p /etc/profile.d && printf 'export PATH="%s:$PATH"\n' "$PATH" > /etc/profile.d/benchmark-path.sh`
 
+// alpineSetup prepares Alpine images for the CLIs, because a running task cannot reach
+// Alpine's servers. It installs Node.js, which the benchmark tool would otherwise do there,
+// and the C library that Antigravity CLI needs.
+const alpineSetup = `--mount=type=bind,from=debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c,source=/lib/x86_64-linux-gnu,target=/mnt/glibc ` +
+	`if command -v apk >/dev/null; then apk add --no-cache nodejs npm && mkdir -p /lib/x86_64-linux-gnu /lib64 && ` +
+	`cp -a /mnt/glibc/. /lib/x86_64-linux-gnu/ && ln -sf /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2; fi`
+
 // seal prepares a task's image once and reuses it afterwards.
 func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
 	t.sealing.Lock()
@@ -135,6 +149,16 @@ func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
 		return sealed, nil
 	}
 	log.WithField("case", name).Info("preparing the task image")
+	// Docker Hub sometimes does not answer in time, which would otherwise cost a try.
+	for try := 1; exec.CommandContext(ctx, "docker", "image", "inspect", sealed.source).Run() != nil; try++ {
+		output, errPull := exec.CommandContext(ctx, "docker", "pull", "-q", sealed.source).CombinedOutput()
+		if errPull == nil {
+			break
+		}
+		if try == 4 {
+			return sealedCase{}, fmt.Errorf("download the task image: %w: %.600s", errPull, output)
+		}
+	}
 	if err = os.MkdirAll(filepath.Dir(sealed.tests), 0o700); err != nil {
 		return sealedCase{}, err
 	}
@@ -156,11 +180,12 @@ func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
 		return sealedCase{}, fmt.Errorf("save the hidden tests: %w: %.300s", err, problems.String())
 	}
 	build := exec.CommandContext(ctx, "docker", "build", "-q", "-t", sealed.image, "-")
+	build.Env = append(os.Environ(), "DOCKER_BUILDKIT=1") // alpineSetup needs it
 	script, err := json.Marshal([]string{"sh", "-c", sealScript})
 	if err != nil {
 		return sealedCase{}, err
 	}
-	build.Stdin = strings.NewReader("FROM " + sealed.source + "\nARG BASE=" + base + " FIX=" + fix + "\nRUN " + string(script) + "\nRUN " + loginPath + "\n")
+	build.Stdin = strings.NewReader("FROM " + sealed.source + "\nARG BASE=" + base + " FIX=" + fix + "\nRUN " + string(script) + "\nRUN " + loginPath + "\nRUN " + alpineSetup + "\n")
 	if output, errBuild := build.CombinedOutput(); errBuild != nil {
 		return sealedCase{}, fmt.Errorf("remove the fix from the task image: %w: %.600s", errBuild, output)
 	}

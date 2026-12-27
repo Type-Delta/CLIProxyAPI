@@ -124,6 +124,9 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 	if err := checkout(ctx, evalsRepo, evalsCommit, t.evals, "configs"); err != nil {
 		return nil, err
 	}
+	if err := fitAntigravityToAlpine(filepath.Join(t.evals, "configs", "agent-definitions", string(benchmark.HarnessAntigravity))); err != nil {
+		return nil, err
+	}
 	if err := checkout(ctx, suitesRepo, suitesCommit, filepath.Dir(t.suite), suiteName); err != nil {
 		return nil, err
 	}
@@ -345,6 +348,28 @@ func checkout(ctx context.Context, repository, commit, target, directory string)
 		}
 	}
 	return os.Rename(temporary, target)
+}
+
+// fitAntigravityToAlpine changes Antigravity CLI's setup so it works in Alpine images. It
+// accepts Node.js 18, the newest that Alpine 3.17 and 3.18 have, and always installs the
+// glibc build, because Google no longer publishes the one for Alpine. See alpineSetup.
+func fitAntigravityToAlpine(directory string) error {
+	for _, change := range []struct{ file, old, new string }{
+		{"definition.toml", "minimum = \"20\"", "minimum = \"18\""},
+		{filepath.Join("hooks", "lib", "agy.js"), "isMusl() ? \"_musl\" : \"\"", "\"\""},
+	} {
+		path := filepath.Join(directory, change.file)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read Antigravity's setup: %w", err)
+		}
+		if changed := strings.Replace(string(data), change.old, change.new, 1); changed != string(data) {
+			if err = os.WriteFile(path, []byte(changed), 0o600); err != nil {
+				return fmt.Errorf("change Antigravity's setup: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 var suiteCasePattern = regexp.MustCompile(`(?m)^\s*"([A-Za-z0-9._-]+)",?\s*$`)
