@@ -440,6 +440,27 @@ func TestMemoryDecidesAboutTasks(t *testing.T) {
 	b.want("a smaller headroom applies at once", b.poll(), "claude-opus-5-6")
 }
 
+func TestEndedTaskReservesNothing(t *testing.T) {
+	b := newBench(t, 4, entry("gpt-6.2-sol", "high"), entry("claude-opus-5-6", "high"))
+	b.measure = true
+	b.docker = &ResourcePool{CPUPercent: 20, CPUs: 8, MemoryTotalMB: 20000, MemoryAvailableMB: 4000}
+	b.want("no room for the first task", b.pollFor(2*time.Minute))
+	b.docker.MemoryAvailableMB = 4096
+	b.want("enough", b.poll(), "gpt-6.2-sol")
+	b.docker.MemoryAvailableMB = 3000
+	b.taskMB = 1000
+	b.pollFor(30 * time.Second)
+	b.taskMB = 200
+	b.want("no room for the second", b.pollFor(3*time.Minute))
+	if parallel := b.active().Parallel; parallel.Running != 1 || parallel.ReservedMB != 800 || parallel.CPUSince == nil {
+		t.Fatalf("parallel = %+v", parallel)
+	}
+	b.finish(OutcomePass)
+	if parallel := b.active().Parallel; parallel.Running != 0 || parallel.ReservedMB != 0 || parallel.CPUSince != nil {
+		t.Fatalf("after the task ended: parallel = %+v", parallel)
+	}
+}
+
 func TestBusyProcessorHoldsTasks(t *testing.T) {
 	b := newBench(t, 4, entry("gpt-6.2-sol", "high"), entry("claude-opus-5-6", "high"))
 	b.measure = true

@@ -929,6 +929,8 @@ func (s *Service) Report(report Report) error {
 	attempt.Scan = report.Scan.clean()
 	attempt.EndedAt = s.options.Now().UTC()
 	attempt.Resources = s.live.finishTry(report.Lease)
+	// The last check still counted this task. The next poll checks again.
+	s.parallel = Parallel{}
 	return s.persistLocked()
 }
 
