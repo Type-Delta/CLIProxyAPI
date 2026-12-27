@@ -49,27 +49,29 @@ var installHosts = map[benchmark.Harness][]string{
 	benchmark.HarnessAntigravity: {"antigravity-cli-auto-updater-974169037036.us-central1.run.app", "storage.googleapis.com"},
 }
 
-// allowedHosts lists the only names a task container can resolve, as Docker --add-host
-// options, and the only addresses it can reach. The published fixes are on GitHub, its mirrors and the package registries of
-// each language, so blocking known sites one by one does not keep a model from them.
-func allowedHosts(ctx context.Context, harness benchmark.Harness, cpaURL string) (options, addresses string, err error) {
+// allowedHosts lists the only names a task container can resolve and connect to, also as
+// Docker --add-host options, and the only addresses it can reach. The published fixes are on
+// GitHub, its mirrors and the package registries of each language, so blocking known sites
+// one by one does not keep a model from them.
+func allowedHosts(ctx context.Context, harness benchmark.Harness, cpaURL string) (options, names, addresses string, err error) {
 	address, err := url.Parse(cpaURL)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	for _, host := range slices.Concat([]string{address.Hostname()}, nodeHosts, installHosts[harness]) {
+		names += "," + host
 		if net.ParseIP(host) != nil {
 			addresses += " " + host
 			continue
 		}
 		found, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
 		if err != nil {
-			return "", "", fmt.Errorf("look up a server the task needs: %w", err)
+			return "", "", "", fmt.Errorf("look up a server the task needs: %w", err)
 		}
 		options += " --add-host " + host + ":" + found[0].String()
 		addresses += " " + found[0].String()
 	}
-	return options, addresses, nil
+	return options, strings.TrimPrefix(names, ","), addresses, nil
 }
 
 // sealedCase is a task whose image no longer contains the published fix.

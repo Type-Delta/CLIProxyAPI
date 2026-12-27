@@ -115,7 +115,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	if err = os.WriteFile(promptPath, taskIDPattern.ReplaceAll(prompt, nil), 0o600); err != nil {
 		return err
 	}
-	hosts, addresses, err := allowedHosts(ctx, assignment.Harness, item.cpaURL)
+	hosts, names, addresses, err := allowedHosts(ctx, assignment.Harness, item.cpaURL)
 	if err != nil {
 		return err
 	}
@@ -170,7 +170,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	command.Dir = directory
 	command.Env = []string{"HOME=" + filepath.Join(t.workDir, "home"), "PATH=" + os.Getenv("PATH"),
 		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile,
-		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image, "CPA_TASK_HOSTS=" + hosts, "CPA_TASK_ADDRESSES=" + addresses}
+		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image, "CPA_TASK_HOSTS=" + hosts, "CPA_TASK_NAMES=" + names, "CPA_TASK_ADDRESSES=" + addresses}
 	for _, name := range []string{"DOCKER_HOST", "DOCKER_DEFAULT_PLATFORM"} {
 		if value := os.Getenv(name); value != "" {
 			command.Env = append(command.Env, name+"="+value)

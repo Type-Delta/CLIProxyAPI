@@ -32,7 +32,9 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 	}
 	write("docker", `#!/bin/sh
 case "$*" in
-  *"NET_ADMIN --network container:task-1 "*" 192.0.2.1") [ -z "${ROUTES_FAIL:-}" ]; exit ;;
+  version*) echo arm64; exit ;;
+  *"NET_ADMIN --network container:task-1 "*" cpa.example") echo proxy-1; exit ;;
+  "exec proxy-1 "*" 192.0.2.1") [ -z "${ROUTES_FAIL:-}" ]; exit ;;
 esac
 printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
 [ "$1" != run ] || echo task-1
@@ -40,7 +42,7 @@ printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
 	wrapper := write("wrapper", dockerWrapper("/work dir", "6g"), 0o700)
 	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "published", "-lc", "sleep; done")
 	command.Env = []string{"PATH=" + directory + ":" + os.Getenv("PATH"), "CPA_TASK_ID=t1", "CPA_TASK_KEY_FILE=" + write("key", "sk-secret", 0o600),
-		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed", "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_ADDRESSES=192.0.2.1"}
+		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed", "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_NAMES=cpa.example", "CPA_TASK_ADDRESSES=192.0.2.1"}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
@@ -78,32 +80,36 @@ func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { (&tools{workDir: directory}).removeContainers(context.Background(), "") })
+	docker := func(arguments ...string) string {
+		output, err := exec.Command("docker", arguments...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker %v: %v: %s", arguments, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	server := docker("run", "-d", "--rm", "--label", containerLabel+"="+directory, monitorImage, "sh", "-c", "echo from-cpa >index.html; exec httpd -f -p 8080")
+	address := docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", server)
 	// The benchmark tool starts an idle container with a published port, then asks for the port.
 	command := exec.Command(wrapper, "run", "-d", "-p", "127.0.0.1::8080", "published", "httpd", "-f", "-p", "8080")
 	command.Env = append(os.Environ(), "CPA_TASK_ID=routes", "CPA_TASK_KEY_FILE="+key, "CPA_TASK_SOURCE_IMAGE=published",
-		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1", "CPA_TASK_ADDRESSES=192.0.2.1")
+		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:"+address, "CPA_TASK_NAMES=cpa.example", "CPA_TASK_ADDRESSES="+address)
 	command.Stderr = os.Stderr
 	container, err := command.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := strings.TrimSpace(string(container))
-	port, err := exec.Command("docker", "port", id, "8080").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	response, err := http.Get("http://" + strings.TrimSpace(string(port)))
+	response, err := http.Get("http://" + docker("port", id, "8080"))
 	if err != nil {
 		t.Fatalf("the published port does not answer: %v", err)
 	}
 	_ = response.Body.Close()
-	data, err := exec.Command("docker", "exec", id, "sh", "-c",
-		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; wget -T 2 http://203.0.113.9/ 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`).CombinedOutput()
-	output := string(data)
-	if err != nil {
-		t.Fatalf("%v: %s", err, output)
-	}
-	for _, want := range []string{"nameserver 127.0.0.1", "cpa.example", "192.0.2.1 via ", "not permitted", "Network is unreachable", "permission denied"} {
+	output := docker("exec", id, "sh", "-c", `cat /etc/resolv.conf /etc/hosts; ip route
+wget -T 5 -q -O - http://cpa.example:8080/ 2>&1
+echo "by address: $(wget -T 5 -q -O - http://`+address+`:8080/ 2>&1)"
+echo "elsewhere: $(wget -T 5 -q -O - http://203.0.113.9/ 2>&1)"
+ip route add default via 172.17.0.1 2>&1; ping -c 1 -W 2 `+address+` 2>&1; true`)
+	for _, want := range []string{"nameserver 127.0.0.1", address + " via ", "\nfrom-cpa\n", "by address: wget", "elsewhere: wget", "not permitted", "permission denied"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
 		}

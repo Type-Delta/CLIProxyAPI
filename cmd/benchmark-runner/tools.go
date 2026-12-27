@@ -139,16 +139,21 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 	return t, nil
 }
 
+// proxyImage checks the host names a task connects to.
+const proxyImage = "gogost/gost:3.3.3@sha256:f266f957c6e4f8d433ed23202a5745fa4969d08f3f0ef034fb9357345e16ad67"
+
 // dockerWrapper labels task containers so leftovers can be removed, limits their
 // memory and the servers they can reach, runs the sealed image instead of the published
 // one, and replaces the placeholder key with the real one from a private file. The key
 // therefore never appears in a process list.
 //
 // The benchmark tool starts the task container idle ("run -d") and works in it afterwards.
-// In between, a helper that shares its network removes the default route. Blocking names
-// alone is not enough, because a model can know a server's IP address. The task has no right
-// to change routes or send raw packets, so it cannot get around this. The helper has no
-// label, because the resource sampler would lose a reading when a container it listed ends.
+// In between, a second container joins its network and limits it in two ways, following
+// Harbor's egress sidecar. Routes lead only to the allowed addresses, because a model can
+// know a server's IP address. A proxy then reads the host name in each connection, because
+// a content network serves GitHub mirrors from the same addresses as the allowed servers.
+// The task has no right to change routes or rules or to send raw packets, and it loses its
+// network if the proxy stops.
 func dockerWrapper(workDir, memory string) string {
 	labels := `--label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID"`
 	return `#!/bin/sh
@@ -172,12 +177,37 @@ while [ "$count" -gt 0 ]; do
 done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
 container=$(docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --cap-drop NET_RAW --dns 127.0.0.1 $CPA_TASK_HOSTS "$@")
-docker run --rm --memory 32m --log-driver none --cap-add NET_ADMIN --network "container:$container" ` + monitorImage + ` sh -c 'set -eu
+limit() {
+  proxy=$(docker run -d ` + labels + ` --platform "linux/$(docker version --format "{{.Server.Arch}}")" --memory 128m --log-driver none --cap-add NET_ADMIN --network "container:$container" --entrypoint sh ` + proxyImage + ` -c 'cat >/tmp/proxy.yaml <<END
+services:
+- name: task
+  addr: ":12345"
+  bypass: allowed
+  metadata: {so_mark: 114514}
+  handler: {type: red, metadata: {sniffing: true, sniffing.timeout: 5s, sniffing.fallback: true}}
+  listener: {type: red}
+bypasses:
+- name: allowed
+  whitelist: true
+  matchers: [$1]
+END
+exec gost -C /tmp/proxy.yaml' sh "$CPA_TASK_NAMES") &&
+  docker exec "$proxy" sh -c 'set -eu
 gateway=$(ip route | sed -n "s/^default via \([^ ]*\).*/\1/p")
-for address in "$@"; do [ "$address" = "$gateway" ] || ip route add "$address" via "$gateway"; done
+for address in "$@"; do [ "$address" = "$gateway" ] || ip route replace "$address" via "$gateway"; done
 ip route del default
 ip -6 route del default 2>/dev/null || true
-if ip route | grep -q ^default; then exit 1; fi' sh $CPA_TASK_ADDRESSES >&2 || { docker rm -f "$container" >&2; exit 1; }
+if ip route | grep -q ^default; then exit 1; fi
+nft -f - <<END
+table inet task {
+  chain names { type nat hook output priority dstnat - 1; meta mark 114514 return; fib daddr type local return; meta l4proto tcp redirect to :12345; }
+  chain others { type filter hook output priority filter; meta mark 114514 accept; fib daddr type local accept; meta l4proto != tcp reject; }
+}
+END
+for _ in $(seq 100); do nc -z 127.0.0.1 12345 && exit; sleep 0.1; done
+exit 1' sh $CPA_TASK_ADDRESSES
+}
+limit >&2 || { docker rm -f "$container" >&2; exit 1; }
 echo "$container"
 `
 }
