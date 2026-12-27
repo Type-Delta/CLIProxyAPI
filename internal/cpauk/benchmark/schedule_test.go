@@ -231,6 +231,60 @@ func TestPostponedTriesDoNotCountButAreBounded(t *testing.T) {
 	}
 }
 
+func TestOverloadRestsTheModelAndKeepsItsTries(t *testing.T) {
+	b := newBench(t, 2, entry("gpt-6.2-sol", "high"), entry("claude-opus-5-6", "high"))
+	b.want("start", b.poll(), "gpt-6.2-sol", "claude-opus-5-6")
+	overloaded := func() {
+		b.usage = Usage{Requests: 5, LastRequestFailed: true, LastFailure: "provider.overloaded"}
+		// CPA's own cooldown ends long before the pause.
+		b.quota["gpt-6.2-sol"] = AvailabilityInfo{State: Unavailable, RetryAt: b.clock.now.Add(time.Minute)}
+		b.finish(OutcomeFail)
+		b.usage, b.quota["gpt-6.2-sol"] = Usage{Requests: 1}, AvailabilityInfo{}
+	}
+	overloaded()
+	b.want("other models go on", b.poll(), "claude-opus-5-6")
+	if progress := b.active().Targets[0]; progress.State != TargetPostponed || progress.RetryAt == nil {
+		t.Fatalf("progress = %+v", progress)
+	}
+	b.finish(OutcomePass)
+	b.finish(OutcomePass)
+	b.poll()
+	if active := b.active(); active == nil || active.Targets[0].State != TargetPostponed || active.Wait == nil {
+		t.Fatalf("the run must wait for the provider: %+v", active)
+	}
+	for range maxTries {
+		b.clock.advance(overloadPause)
+		if started := b.poll(); len(started) != 2 {
+			t.Fatalf("started = %v", started)
+		}
+		overloaded()
+		overloaded()
+		b.want("rest", b.poll())
+	}
+	b.clock.advance(overloadPause)
+	b.want("the provider is back", b.poll(), "gpt-6.2-sol", "gpt-6.2-sol")
+	overloaded()
+	b.finish(OutcomePass)
+	b.want("a scored task ends the pause", b.poll(), "gpt-6.2-sol")
+	b.finish(OutcomePass)
+	b.service.advance()
+	if target := b.service.Results().Sets[0].Targets[0]; target.Passed != 2 || target.Invalid != 0 {
+		t.Fatalf("target = %+v", target)
+	}
+}
+
+func TestLastingErrorsAreNotRepeatedForHours(t *testing.T) {
+	b := newBench(t, 1, entry("gpt-6.2-sol", "high"))
+	b.usage = Usage{Requests: 5, LastRequestFailed: true, LastFailure: "client.unsupported_parameter"}
+	for range maxTries {
+		b.want("try", b.poll(), "gpt-6.2-sol")
+		b.finish(OutcomeFail)
+	}
+	if attempt := b.service.doc.Sets[0].Attempts[0]; attempt.State != AttemptDone || attempt.Outcome != OutcomeInvalid {
+		t.Fatalf("attempt = %+v", attempt)
+	}
+}
+
 func TestFullLoadLimitPostpones(t *testing.T) {
 	b := newBench(t, 1, entry("gpt-6.2-sol", "high"))
 	b.usage = Usage{Requests: 5, LastRequestFailed: true}

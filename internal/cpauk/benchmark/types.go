@@ -287,6 +287,8 @@ type Usage struct {
 	CredentialIDs []string `json:"credential_ids,omitempty"`
 	// LastRequestFailed is true when the session's final upstream request failed.
 	LastRequestFailed bool `json:"last_request_failed,omitempty"`
+	// LastFailure is the failure class of that request.
+	LastFailure string `json:"last_failure,omitempty"`
 }
 
 type Attempt struct {
@@ -297,8 +299,10 @@ type Attempt struct {
 	State    AttemptState `json:"state"`
 	Outcome  Outcome      `json:"outcome,omitempty"`
 	Reason   string       `json:"reason,omitempty"`
-	// Postponed: no credential was free any more after this try, so it does not count against maxTries.
+	// Postponed: quota ran out or the provider was overloaded, so this try does not count against maxTries.
 	Postponed bool `json:"postponed,omitempty"`
+	// RetryAt is when the model may be tried again after its provider was overloaded.
+	RetryAt time.Time `json:"retry_at,omitzero"`
 	// Interrupted: CPA restarted during this try, so a timeout may not be the model's fault.
 	Interrupted bool `json:"interrupted,omitempty"`
 	// Recorded: a full telemetry record was kept for this try.

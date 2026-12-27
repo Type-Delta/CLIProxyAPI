@@ -26,6 +26,8 @@ const (
 	// keptRuns is how many finished task logs stay on disk for debugging.
 	keptRuns  = 50
 	stopGrace = 30 * time.Second
+	// gradingLimit ends hidden tests that hang. They normally take under five minutes.
+	gradingLimit = 20 * time.Minute
 )
 
 // keyVariables are the variables the official CLIs read their API key from.
@@ -67,8 +69,10 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+time.Minute)
 	defer cancel()
 	if err == nil {
+		go limitGrading(limited, cancel, filepath.Join(directory, "output"), 15*time.Second, gradingLimit)
 		err = t.run(limited, item, sealed, id, directory, secrets)
 	}
+	stopped := limited.Err() != nil
 	if errors.Is(limited.Err(), context.DeadlineExceeded) && !gradingStarted(filepath.Join(directory, "output")) {
 		result.Reason = benchmark.ReasonTimeout
 		if result.Detail == "" {
@@ -82,7 +86,7 @@ func (t *tools) execute(ctx context.Context, item task) report {
 		log.WithError(err).WithField("lease", item.assignment.Lease).Warn("benchmark tool returned an error")
 	}
 	if ctx.Err() == nil {
-		readResult(filepath.Join(directory, "output"), item.assignment.Harness, &result, t.workDir, item.key)
+		readResult(filepath.Join(directory, "output"), item.assignment.Harness, stopped, &result, t.workDir, item.key)
 		result.Scan = scanTranscript(filepath.Join(directory, "output"), item.assignment.Case, sealed.fix, t.workDir, item.key)
 	}
 	return result
@@ -273,11 +277,32 @@ func gradingStarted(output string) bool {
 	return err == nil && len(paths) > 0
 }
 
+// limitGrading stops the task when its hidden tests run longer than limit.
+func limitGrading(ctx context.Context, stop context.CancelFunc, output string, interval, limit time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for !gradingStarted(output) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(limit):
+		log.WithField("task", filepath.Base(filepath.Dir(output))).Warn("the hidden tests did not finish in time")
+		stop()
+	}
+}
+
 func taskID(lease string) string {
 	return strings.ReplaceAll(lease, ":", "-")
 }
 
-func readResult(output string, harness benchmark.Harness, result *report, redactions ...string) {
+// readResult fills result from the tool's files. A stopped task keeps its invalid outcome,
+// because interrupted hidden tests can look like failed ones.
+func readResult(output string, harness benchmark.Harness, stopped bool, result *report, redactions ...string) {
 	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "result.json"))
 	if err != nil {
 		setResultDetail(result, cleanDetail("inspect results: "+err.Error(), redactions...))
@@ -318,6 +343,10 @@ func readResult(output string, harness benchmark.Harness, result *report, redact
 	if data, errRead := os.ReadFile(filepath.Join(filepath.Dir(paths[0]), "trajectory.json")); errRead == nil &&
 		json.Unmarshal(data, &trajectory) == nil && trajectory.SessionID != "" && sessionPrefix[harness] != "" {
 		result.SessionID = sessionPrefix[harness] + trajectory.SessionID
+	}
+	if stopped {
+		setResultDetail(result, "the task was stopped at its time limit")
+		return
 	}
 	switch graded.FinalState {
 	case "succeeded":

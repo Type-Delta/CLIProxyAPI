@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/failureclass"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -197,7 +198,10 @@ func (h *Handler) benchmarkUsage(ctx context.Context, request benchmark.UsageQue
 			}
 			if !event.RequestedAt.Before(last) {
 				last = event.RequestedAt
-				usage.LastRequestFailed = !event.Succeeded
+				usage.LastRequestFailed, usage.LastFailure = !event.Succeeded, ""
+				if !event.Succeeded && event.ErrorClass != nil {
+					usage.LastFailure = failureclass.Normalize(*event.ErrorClass)
+				}
 			}
 		}
 		if page.Meta.NextCursor == "" {

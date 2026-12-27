@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 )
@@ -99,7 +100,7 @@ func TestReadResult(t *testing.T) {
 				_ = os.WriteFile(filepath.Join(instance, "trajectory.json"), []byte(test.trajectory), 0o600)
 			}
 			got := report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
-			readResult(filepath.Dir(filepath.Dir(instance)), benchmark.HarnessCodex, &got)
+			readResult(filepath.Dir(filepath.Dir(instance)), benchmark.HarnessCodex, false, &got)
 			if got != test.want {
 				t.Fatalf("got %+v, want %+v", got, test.want)
 			}
@@ -116,11 +117,29 @@ func TestTimeLimitDuringGradingIsNotAModelTimeout(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(instance, "result.json"), []byte(`{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`), 0o600)
 	for _, want := range []string{benchmark.ReasonTimeout, benchmark.ReasonRunnerError} {
 		got := report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
-		readResult(output, benchmark.HarnessCodex, &got)
+		readResult(output, benchmark.HarnessCodex, false, &got)
 		if got.Reason != want {
 			t.Fatalf("got %q, want %q", got.Reason, want)
 		}
 		_ = os.WriteFile(filepath.Join(instance, "test", "test_stdout.txt"), nil, 0o600)
+	}
+}
+
+func TestStoppedTaskIsNeverScored(t *testing.T) {
+	output := t.TempDir()
+	instance := filepath.Join(output, "instances", "one")
+	if err := os.MkdirAll(instance, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"succeeded", "test_failed"} {
+		if err := os.WriteFile(filepath.Join(instance, "result.json"), []byte(`{"final_state":"`+state+`","installed_version":"codex-cli 0.180.0"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
+		readResult(output, benchmark.HarnessCodex, true, &got)
+		if got.Outcome != benchmark.OutcomeInvalid || got.Reason != benchmark.ReasonRunnerError || got.CLIVersion != "0.180.0" {
+			t.Fatalf("%s: got %+v", state, got)
+		}
 	}
 }
 
@@ -279,5 +298,28 @@ func TestReadHiddenTestsRejectsUnknownSetup(t *testing.T) {
 		if _, gotFix, files, err := readHiddenTests(path); (err == nil) != valid || valid && (gotFix != fix || files != "a_test.go b/c.json") {
 			t.Errorf("%q: fix %q, files %q, error %v", setup, gotFix, files, err)
 		}
+	}
+}
+
+func TestHangingHiddenTestsAreStopped(t *testing.T) {
+	output := t.TempDir()
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	working, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go limitGrading(working, cancel, output, time.Millisecond, time.Millisecond)
+	if working.Err() != nil {
+		t.Fatal("a task was stopped while the model still worked")
+	}
+	tests := filepath.Join(output, "instances", "one", "test")
+	if err := os.MkdirAll(tests, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tests, "test_stdout.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-working.Done()
+	if ctx.Err() != nil {
+		t.Fatal("hanging hidden tests were not stopped")
 	}
 }

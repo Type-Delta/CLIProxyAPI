@@ -27,6 +27,11 @@ const (
 	peakHistory = 10
 )
 
+// temporaryFailures are the failure classes that pass by themselves. Used-up quota is not
+// one of them: another credential may serve the model at once, or CPA knows the reset.
+var temporaryFailures = []string{"provider.overloaded", "provider.rate_limited", "provider.unavailable", "provider.timeout",
+	"provider.connection", "cached.overloaded", "cached.rate_limited", "cached.other", "cpa.network"}
+
 type modelState struct {
 	info AvailabilityInfo
 	// since is when the model was first seen unusable without a known reset.
@@ -56,6 +61,10 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 			continue
 		}
 		state := &modelState{info: s.availabilityLocked(ctx, set, target)}
+		if retryAt := set.overloadedUntil(key); retryAt.After(now) {
+			// CPA's own cooldown after an overload is much shorter.
+			state.info.State, state.info.RetryAt = Unavailable, later(retryAt, state.info.RetryAt)
+		}
 		before := previous[key]
 		if state.info.State == Unavailable && !state.info.RetryAt.After(now) {
 			state.info.RetryAt, state.since = time.Time{}, now
@@ -78,6 +87,30 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 			s.models[key] = &modelState{info: AvailabilityInfo{State: Available, Providers: state.info.Providers}}
 		}
 	}
+}
+
+// overloadedUntil is when a model may be tried again after its provider was overloaded.
+// A task that was scored since then shows that the provider is back.
+func (s *Set) overloadedUntil(modelKey string) time.Time {
+	var failed, retryAt, scored time.Time
+	for index := range s.Attempts {
+		attempt := &s.Attempts[index]
+		if target := s.target(attempt.TargetID); target.modelKey() != modelKey {
+			continue
+		}
+		if attempt.State == AttemptDone && attempt.Outcome != OutcomeInvalid {
+			scored = later(scored, attempt.EndedAt)
+		}
+		for _, try := range attempt.Discarded {
+			if !try.RetryAt.IsZero() {
+				failed, retryAt = later(failed, try.EndedAt), later(retryAt, try.RetryAt)
+			}
+		}
+	}
+	if scored.After(failed) {
+		return time.Time{}
+	}
+	return retryAt
 }
 
 // groupLocked names the providers whose quota the target uses.
