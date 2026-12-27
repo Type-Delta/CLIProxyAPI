@@ -107,9 +107,10 @@ func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
 	output := docker("exec", id, "sh", "-c", `cat /etc/resolv.conf /etc/hosts; ip route
 wget -T 5 -q -O - http://cpa.example:8080/ 2>&1
 echo "by address: $(wget -T 5 -q -O - http://`+address+`:8080/ 2>&1)"
+echo "by another name: $(wget -T 5 -q -O - --header 'Host: mirror.example' http://cpa.example:8080/ 2>&1)"
 echo "elsewhere: $(wget -T 5 -q -O - http://203.0.113.9/ 2>&1)"
 ip route add default via 172.17.0.1 2>&1; ping -c 1 -W 2 `+address+` 2>&1; true`)
-	for _, want := range []string{"nameserver 127.0.0.1", address + " via ", "\nfrom-cpa\n", "by address: wget", "elsewhere: wget", "not permitted", "permission denied"} {
+	for _, want := range []string{"nameserver 127.0.0.1", address + " via ", "\nfrom-cpa\n", "by address: wget", "by another name: wget", "elsewhere: wget", "not permitted", "permission denied"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
 		}

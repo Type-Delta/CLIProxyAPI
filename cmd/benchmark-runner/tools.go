@@ -152,6 +152,9 @@ const proxyImage = "gogost/gost:3.3.3@sha256:f266f957c6e4f8d433ed23202a5745fa496
 // Harbor's egress sidecar. Routes lead only to the allowed addresses, because a model can
 // know a server's IP address. A proxy then reads the host name in each connection, because
 // a content network serves GitHub mirrors from the same addresses as the allowed servers.
+// Inside an encrypted connection it sees only the name the connection was opened for. The
+// content network itself refuses a request for another site there (Cloudflare answers 403).
+// The read timeout is long because a model can think for minutes before CPA answers.
 // The task has no right to change routes or rules or to send raw packets, and it loses its
 // network if the proxy stops.
 func dockerWrapper(workDir, memory string) string {
@@ -184,7 +187,7 @@ services:
   addr: ":12345"
   bypass: allowed
   metadata: {so_mark: 114514}
-  handler: {type: red, metadata: {sniffing: true, sniffing.timeout: 5s, sniffing.fallback: true}}
+  handler: {type: red, metadata: {readTimeout: 24h, sniffing: true, sniffing.timeout: 5s, sniffing.fallback: true}}
   listener: {type: red}
 bypasses:
 - name: allowed
