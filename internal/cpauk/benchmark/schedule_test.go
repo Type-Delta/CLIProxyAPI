@@ -130,7 +130,7 @@ func TestProvidersRunAtTheSameTime(t *testing.T) {
 	b := newBench(t, 4, entry("gpt-6.2-sol", "medium", "high"), entry("gpt-6.1-terra", "high"), entry("claude-opus-5-6", "high"),
 		entry("gemini-4-neon", "medium", "high"), entry("deepseek-v4.1-flash", "high"))
 	for model, provider := range map[string]string{"gpt-6.2-sol": "codex", "gpt-6.1-terra": "codex", "claude-opus-5-6": "claude",
-		"gemini-4-neon": "antigravity", "deepseek-v4.1-flash": "opencode-go"} {
+		"gemini-4-neon-medium": "antigravity", "gemini-4-neon-high": "antigravity", "deepseek-v4.1-flash": "opencode-go"} {
 		b.quota[model] = AvailabilityInfo{Providers: []string{provider}}
 	}
 	b.want("one task per provider", b.poll(), "gpt-6.2-sol", "claude-opus-5-6", "gemini-4-neon", "deepseek-v4.1-flash")
@@ -201,6 +201,29 @@ func TestQuotaPostponesAndResumes(t *testing.T) {
 	b.want("the first model comes back", b.poll(), "gpt-6.2-sol")
 	if kinds := b.kinds(); !strings.Contains(kinds, EventModelPostponed) || !strings.Contains(kinds, EventModelResumed) {
 		t.Fatalf("events = %s", kinds)
+	}
+}
+
+func TestAntigravityQuotaIsCheckedPerEffort(t *testing.T) {
+	b := newBench(t, 1, ModelEntry{Model: "gemini-4-neon", Providers: []string{"antigravity"}, Efforts: []string{"medium", "high"}})
+	b.quota["gemini-4-neon-medium"] = AvailabilityInfo{State: Unavailable, RetryAt: b.clock.now.Add(time.Hour)}
+	b.want("the effort with quota", b.poll(), "gemini-4-neon")
+	if targets := b.active().Targets; targets[0].State != TargetPostponed || targets[1].Running != 1 {
+		t.Fatalf("targets = %+v", targets)
+	}
+}
+
+func TestQuotaFailureNeverCountsAgainstTheTask(t *testing.T) {
+	for _, failure := range []string{"provider.quota_exhausted", "cached.quota_exhausted"} {
+		b := newBench(t, 1, entry("gpt-6.2-sol", "high"))
+		b.usage = Usage{Requests: 5, LastRequestFailed: true, LastFailure: failure}
+		for range maxTries + 1 {
+			b.want("the router says it is available", b.poll(), "gpt-6.2-sol")
+			b.finish(OutcomeFail)
+		}
+		if attempt := b.service.doc.Sets[0].Attempts[0]; attempt.State != AttemptPending || !attempt.Discarded[len(attempt.Discarded)-1].Postponed {
+			t.Fatalf("%s: attempt = %+v", failure, attempt)
+		}
 	}
 }
 
@@ -601,7 +624,7 @@ func TestEstimates(t *testing.T) {
 		t.Fatal("a later effort cannot finish before an earlier one")
 	}
 	// A run that waits for quota finishes after the reset.
-	for model := range map[string]bool{"gpt-6.2-sol": true, "gemini-4-neon": true} {
+	for _, model := range []string{"gpt-6.2-sol", "gemini-4-neon-high"} {
 		b.quota[model] = AvailabilityInfo{State: Unavailable, RetryAt: b.clock.now.Add(time.Hour)}
 	}
 	b.poll()
@@ -610,7 +633,7 @@ func TestEstimates(t *testing.T) {
 	}
 	// A model without a known reset will be skipped, and so will one that returns too late.
 	for _, retryAt := range []time.Time{{}, b.clock.now.Add(waitLimit + time.Hour)} {
-		b.quota["gemini-4-neon"] = AvailabilityInfo{State: Unavailable, RetryAt: retryAt}
+		b.quota["gemini-4-neon-high"] = AvailabilityInfo{State: Unavailable, RetryAt: retryAt}
 		b.quota["gpt-6.2-sol"] = AvailabilityInfo{}
 		b.service.checkModelsLocked(context.Background(), b.service.doc.Sets[0], b.clock.now)
 		active = b.active()

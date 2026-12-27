@@ -48,6 +48,18 @@ type Target struct {
 // modelKey is shared by every effort of one model with the same provider choice.
 func (t Target) modelKey() string { return targetID(t.Model, t.Providers, "") }
 
+// requestModel is the model name the CLI asks CPA for. Antigravity puts the effort in
+// it, and CPA keeps quota limits under that name.
+func (t Target) requestModel() string {
+	if t.Harness == HarnessAntigravity {
+		return t.Model + "-" + t.Effort
+	}
+	return t.Model
+}
+
+// quotaKey is shared by the targets that ask CPA for the same model and providers.
+func (t Target) quotaKey() string { return targetID(t.requestModel(), t.Providers, "") }
+
 func targetID(model string, providers []string, effort string) string {
 	if len(providers) == 0 {
 		return model + "@" + effort

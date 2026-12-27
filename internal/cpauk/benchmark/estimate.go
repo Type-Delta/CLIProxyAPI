@@ -139,7 +139,7 @@ func (s *Service) estimateLocked(set *Set) (map[string]*Estimate, *Estimate) {
 	byID := make(map[string]*queue, len(set.Targets))
 	for _, target := range set.Targets {
 		entry := &queue{target: target, group: s.groupLocked(target)}
-		if state := s.models[target.modelKey()]; state != nil && state.info.State == Unavailable {
+		if state := s.models[target.quotaKey()]; state != nil && state.info.State == Unavailable {
 			entry.ready = never
 			if state.info.RetryAt.After(now) {
 				entry.ready = state.info.RetryAt.Sub(now)

@@ -36,6 +36,11 @@ func (u *Usage) temporaryFailure() bool {
 	return u != nil && slices.Contains(temporaryFailures, u.LastFailure)
 }
 
+// outOfQuota reports whether the last request failed because quota ran out.
+func (u *Usage) outOfQuota() bool {
+	return u != nil && (u.LastFailure == "provider.quota_exhausted" || u.LastFailure == "cached.quota_exhausted")
+}
+
 // lastTrouble is when the provider's trouble last ended the task, if that was its last try.
 func (a *Attempt) lastTrouble() time.Time {
 	if last := len(a.Discarded) - 1; last >= 0 && a.Discarded[last].Usage.temporaryFailure() {
@@ -54,7 +59,7 @@ func (s *Service) availabilityLocked(ctx context.Context, set *Set, target Targe
 	if s.options.Availability == nil {
 		return AvailabilityInfo{State: Available}
 	}
-	return s.options.Availability(ctx, target.Model, &Policy{Providers: target.Providers, Excluded: set.Excluded})
+	return s.options.Availability(ctx, target.requestModel(), &Policy{Providers: target.Providers, Excluded: set.Excluded})
 }
 
 // checkModelsLocked asks once per model with open tasks whether it can be used now.
@@ -68,7 +73,7 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 		}
 	}
 	for _, target := range set.Targets {
-		key := target.modelKey()
+		key := target.quotaKey()
 		if _, open := pending[target.ID]; !open || s.models[key] != nil {
 			continue
 		}
@@ -100,7 +105,7 @@ func (s *Service) checkModelsLocked(ctx context.Context, set *Set, now time.Time
 // groupLocked names the providers whose quota the target uses.
 func (s *Service) groupLocked(target Target) string {
 	providers := target.Providers
-	if state := s.models[target.modelKey()]; len(providers) == 0 && state != nil {
+	if state := s.models[target.quotaKey()]; len(providers) == 0 && state != nil {
 		providers = state.info.Providers
 	}
 	if len(providers) == 0 {
@@ -173,7 +178,7 @@ func (s *Service) nextLocked(set *Set, request PollRequest, slots int, now time.
 			continue
 		}
 		busy, sameModel := busyModels[strings.ToLower(target.Model)]
-		switch state := s.models[target.modelKey()]; {
+		switch state := s.models[target.quotaKey()]; {
 		case state.info.State != Available:
 			held[HoldQuota] = true
 		case sameModel && busy != target.modelKey():
@@ -384,7 +389,7 @@ func (s *Service) waitLocked(set *Set, startable bool, parallel Parallel, now ti
 	if expired || !hopeful {
 		// While any model may still return, the others stay postponed with it.
 		s.skipLocked(set, func(target Target) string {
-			if state := s.models[target.modelKey()]; !expired && state != nil && state.info.RetryAt.IsZero() {
+			if state := s.models[target.quotaKey()]; !expired && state != nil && state.info.RetryAt.IsZero() {
 				return ReasonNoCredential
 			}
 			return ReasonQuotaExhausted

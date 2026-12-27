@@ -489,7 +489,8 @@ func (s *Service) finishLocked(ctx context.Context, set *Set, attempt *Attempt, 
 		if usage.temporaryFailure() {
 			attempt.Postponed = troubles < maxPostponed || attempt.EndedAt.Sub(troubleSince) < troubleLimit
 		} else if outOfQuota < maxPostponed {
-			attempt.Postponed = s.availabilityLocked(ctx, set, set.target(attempt.TargetID)).State != Available
+			// The quota may be back by now, but this try still failed without it.
+			attempt.Postponed = usage.outOfQuota() || s.availabilityLocked(ctx, set, set.target(attempt.TargetID)).State != Available
 		}
 	}
 	event := Event{Kind: EventTaskFinished, TargetID: attempt.TargetID, Case: attempt.Case, Result: string(attempt.Outcome),
@@ -1100,7 +1101,7 @@ func (s *Service) Status() Status {
 		}
 		active.Done += progress.Done
 		progress.Estimate = estimates[target.ID]
-		state := s.models[target.modelKey()]
+		state := s.models[target.quotaKey()]
 		switch {
 		case progress.Done == progress.Total:
 			progress.State = TargetDone
