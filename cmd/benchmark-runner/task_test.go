@@ -47,7 +47,7 @@ printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
-		"--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret", "task-1"}
+		"--cap-drop", "NET_RAW", "--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret", "task-1"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
 	}
@@ -58,8 +58,10 @@ printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
 	}
 	open := exec.Command(wrapper, "run", "published")
 	open.Env = append(slices.Clone(command.Env), "ROUTES_FAIL=1")
-	if output, err = open.CombinedOutput(); err == nil || !strings.HasSuffix(string(output), "rm\n-f\ntask-1\nenv=sk-secret\n") {
-		t.Fatalf("a task started with an open network: %s", output)
+	var messages strings.Builder
+	open.Stderr = &messages
+	if output, err = open.Output(); err == nil || len(output) != 0 || !strings.HasSuffix(messages.String(), "rm\n-f\ntask-1\nenv=sk-secret\n") {
+		t.Fatalf("a task started with an open network: %s%s", output, messages.String())
 	}
 }
 
@@ -96,12 +98,12 @@ func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
 	}
 	_ = response.Body.Close()
 	data, err := exec.Command("docker", "exec", id, "sh", "-c",
-		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`).CombinedOutput()
+		`cat /etc/resolv.conf /etc/hosts; ip route; ip route add default via "$(ip route | sed -n 's/.* via \([^ ]*\).*/\1/p')" 2>&1; wget -T 2 http://203.0.113.9/ 2>&1; ping -c 1 -W 2 203.0.113.9 2>&1; true`).CombinedOutput()
 	output := string(data)
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
-	for _, want := range []string{"nameserver 127.0.0.1", "cpa.example", "192.0.2.1 via ", "not permitted", "Network is unreachable"} {
+	for _, want := range []string{"nameserver 127.0.0.1", "cpa.example", "192.0.2.1 via ", "not permitted", "Network is unreachable", "permission denied"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
 		}

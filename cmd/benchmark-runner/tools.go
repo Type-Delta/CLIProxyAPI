@@ -147,7 +147,8 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 // The benchmark tool starts the task container idle ("run -d") and works in it afterwards.
 // In between, a helper that shares its network removes the default route. Blocking names
 // alone is not enough, because a model can know a server's IP address. The task has no right
-// to change routes, so it cannot undo this.
+// to change routes or send raw packets, so it cannot get around this. The helper has no
+// label, because the resource sampler would lose a reading when a container it listed ends.
 func dockerWrapper(workDir, memory string) string {
 	labels := `--label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID"`
 	return `#!/bin/sh
@@ -170,8 +171,8 @@ while [ "$count" -gt 0 ]; do
   count=$((count - 1))
 done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
-container=$(docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --dns 127.0.0.1 $CPA_TASK_HOSTS "$@")
-docker run --rm ` + labels + ` --memory 32m --log-driver none --cap-add NET_ADMIN --network "container:$container" ` + monitorImage + ` sh -c 'set -eu
+container=$(docker run ` + labels + ` --memory ` + shellQuote(memory) + ` --cap-drop NET_RAW --dns 127.0.0.1 $CPA_TASK_HOSTS "$@")
+docker run --rm --memory 32m --log-driver none --cap-add NET_ADMIN --network "container:$container" ` + monitorImage + ` sh -c 'set -eu
 gateway=$(ip route | sed -n "s/^default via \([^ ]*\).*/\1/p")
 for address in "$@"; do [ "$address" = "$gateway" ] || ip route add "$address" via "$gateway"; done
 ip route del default
