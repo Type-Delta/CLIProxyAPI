@@ -102,7 +102,8 @@ func TestSetSharesSlotsBetweenProvidersAndRotatesKey(t *testing.T) {
 	if err != nil || !restarted.KeyValid(first.Key) {
 		t.Fatalf("key lost on restart: %v", err)
 	}
-	if err = service.Report(Report{Lease: first.Assignments[0].Lease, Outcome: OutcomePass, SessionID: "codex:1"}); err != nil {
+	scan := &Scan{Findings: []Finding{{Kind: FindingGitHub, Count: 2, Example: strings.Repeat("x", 400)}, {Kind: "unknown", Count: 1}}}
+	if err = service.Report(Report{Lease: first.Assignments[0].Lease, Outcome: OutcomePass, SessionID: "codex:1", Scan: scan}); err != nil {
 		t.Fatal(err)
 	}
 	again := poll(t, service, first.SetID, leases(first)[1:], 5)
@@ -121,6 +122,10 @@ func TestSetSharesSlotsBetweenProvidersAndRotatesKey(t *testing.T) {
 	service.advance()
 	if service.KeyValid(first.Key) {
 		t.Fatal("the key must stop working when the set ends")
+	}
+	flagged := service.Logs(LogQuery{Result: "flagged", Page: 1, PageSize: 10})
+	if flagged.Total != 1 || flagged.Entries[0].Result != string(OutcomePass) || len(flagged.Entries[0].Scan.Findings) != 1 || len(flagged.Entries[0].Scan.Findings[0].Example) != 300 {
+		t.Fatalf("a finding must be listed without changing the result: %+v", flagged)
 	}
 	results := service.Results()
 	sol := results.Sets[0].Targets[0]

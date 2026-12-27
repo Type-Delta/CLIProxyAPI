@@ -140,14 +140,11 @@ func prepareTools(ctx context.Context, workDir, memory string) (*tools, error) {
 }
 
 // dockerWrapper labels task containers so leftovers can be removed, limits their
-// memory, runs the sealed image instead of the published one, and replaces the
+// memory and the servers they can look up, runs the sealed image instead of the published
+// one, and replaces the
 // placeholder key with the real one from a private file. The key therefore never
 // appears in a process list.
 func dockerWrapper(workDir, memory string) string {
-	blocked := ""
-	for _, host := range answerHosts {
-		blocked += " --add-host " + host + ":0.0.0.0"
-	}
 	return `#!/bin/sh
 set -eu
 [ "${1:-}" = run ] || exec docker "$@"
@@ -168,7 +165,7 @@ while [ "$count" -gt 0 ]; do
   count=$((count - 1))
 done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
-exec docker run --label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID" --memory ` + shellQuote(memory) + blocked + ` "$@"
+exec docker run --label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID" --memory ` + shellQuote(memory) + ` --dns 127.0.0.1 $CPA_TASK_HOSTS "$@"
 `
 }
 

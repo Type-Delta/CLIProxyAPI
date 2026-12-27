@@ -38,6 +38,8 @@ type LogEntry struct {
 	EndedAt      *time.Time     `json:"ended_at"`
 	AgentMS      int64          `json:"agent_ms"`
 	Usage        *Usage         `json:"usage"`
+	// Scan is nil when the transcript was not checked.
+	Scan *Scan `json:"scan"`
 }
 
 type LogTotals struct {
@@ -125,6 +127,8 @@ func (q LogQuery) matches(entry LogEntry) bool {
 		return true
 	case "retried":
 		return entry.Retried
+	case "flagged":
+		return entry.Scan != nil && len(entry.Scan.Findings) > 0
 	default:
 		return entry.Result == q.Result
 	}
@@ -147,5 +151,5 @@ func logEntry(set *Set, attempt *Attempt, recorded bool) LogEntry {
 		Case: attempt.Case, Repeat: attempt.Repeat, Try: attempt.Tries, Result: result, Reason: attempt.Reason,
 		CLIVersion: attempt.CLIVersion, SessionID: attempt.SessionID, StartedAt: attempt.StartedAt,
 		EndedAt: optionalTime(attempt.EndedAt), AgentMS: attempt.AgentMS, Usage: attempt.Usage, Postponed: attempt.Postponed,
-		Detail: attempt.Detail, Resources: attempt.Resources, HasTelemetry: attempt.Recorded && recorded}
+		Detail: attempt.Detail, Resources: attempt.Resources, HasTelemetry: attempt.Recorded && recorded, Scan: attempt.Scan}
 }

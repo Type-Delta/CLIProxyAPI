@@ -17,7 +17,32 @@ env:
   DOCKERHUB_REPO: ${{ vars.DOCKERHUB_REPOSITORY }}
 
 jobs:
+  # Publishes the benchmark runner when its code changed, and names that release to the image
+  # build, so every CPA knows the exact runner files it may ask for.
+  runner:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Publish the runner
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-benchmark-runner.sh
+
   build:
+    needs: runner
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +132,7 @@ jobs:
             BUILD_DATE=${{ env.BUILD_DATE }}
             CPAMC_COMMIT=${{ env.CPAMC_COMMIT }}
             PANEL_BUILT_AT=${{ env.PANEL_BUILT_AT }}
+            RUNNER_RELEASE=${{ needs.runner.outputs.release }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

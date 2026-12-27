@@ -481,6 +481,13 @@ func (h *Handler) ResumeBenchmarks(c *gin.Context) {
 	}
 }
 
+// RetryBenchmarkRunnerUpdate lets the runner try a failed update again.
+func (h *Handler) RetryBenchmarkRunnerUpdate(c *gin.Context) {
+	if service := h.requireBenchmarks(c); service != nil {
+		h.finishBenchmarkAction(c, service, service.RetryUpdate())
+	}
+}
+
 func (h *Handler) CancelBenchmarks(c *gin.Context) {
 	service := h.requireBenchmarks(c)
 	if service == nil {

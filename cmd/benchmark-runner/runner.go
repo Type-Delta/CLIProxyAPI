@@ -16,6 +16,7 @@ type runner struct {
 	host      string
 	cpaURL    string
 	resources *resourceSampler
+	updates   *updater
 
 	setID    string
 	key      string
@@ -34,10 +35,17 @@ func (r *runner) loop(ctx context.Context) error {
 	backoff := pollInterval
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	trialEnds := r.updates.trialEnds()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-trialEnds:
+			if r.updates.trial != nil {
+				return errors.New("the new version could not reach CPA")
+			}
+			trialEnds = nil
+			continue
 		case lease := <-r.finished:
 			delete(r.active, lease)
 			r.resources.untrackTask(lease)
@@ -79,7 +87,7 @@ func (r *runner) poll(ctx, taskCtx context.Context) error {
 	resources, resourceErr, token := r.resources.snapshot()
 	request := benchmark.PollRequest{Host: r.host, Version: runnerVersion, SuiteRevision: r.tools.suiteRevision(), Cases: r.tools.cases, CaseTitles: r.tools.titles,
 		SetID: r.setID, Running: make([]string, 0, len(r.active)), FreeSlots: maxRunningTasks - len(r.active),
-		MeasuresResources: true, Resources: resources, ResourceError: resourceErr}
+		MeasuresResources: true, Resources: resources, ResourceError: resourceErr, Update: r.updates.status()}
 	for lease := range r.active {
 		request.Running = append(request.Running, lease)
 	}
@@ -88,6 +96,7 @@ func (r *runner) poll(ctx, taskCtx context.Context) error {
 		return err
 	}
 	r.resources.acknowledge(token)
+	r.updates.confirm()
 	for _, lease := range response.Cancel {
 		if cancel := r.active[lease]; cancel != nil {
 			log.WithField("lease", lease).Info("stopping task")
@@ -116,6 +125,7 @@ func (r *runner) poll(ctx, taskCtx context.Context) error {
 		}
 		r.start(taskCtx, assignment, version)
 	}
+	r.updates.follow(ctx, response.Update, len(r.active) == 0)
 	return nil
 }
 

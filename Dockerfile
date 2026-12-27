@@ -48,9 +48,11 @@ COPY --from=panel-builder /panel/dist/management-assets /app/internal/management
 ARG VERSION=dev
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
+# The benchmark runner build this CPA updates its runner to, set by CI.
+ARG RUNNER_RELEASE=
 
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w -X 'main.Version=${VERSION}' -X 'main.Commit=${COMMIT}' -X 'main.BuildDate=${BUILD_DATE}'" -o ./CLIProxyAPI ./cmd/server/
+    CGO_ENABLED=1 GOOS=linux go build -buildvcs=false -ldflags="-s -w -X 'main.Version=${VERSION}' -X 'main.Commit=${COMMIT}' -X 'main.BuildDate=${BUILD_DATE}' -X 'github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark.RunnerRelease=${RUNNER_RELEASE}'" -o ./CLIProxyAPI ./cmd/server/
 
 FROM debian:bookworm@sha256:6ebd97fa83deb272194a2cf015b3d26a4d538e9ad3a7a79d544c8af5b0a01443
 

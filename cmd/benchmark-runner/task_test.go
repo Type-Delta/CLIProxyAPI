@@ -33,17 +33,14 @@ func TestDockerWrapperKeepsKeyOutOfArguments(t *testing.T) {
 	wrapper := write("wrapper", dockerWrapper("/work dir", "6g"), 0o700)
 	command := exec.Command(wrapper, "run", "-d", "-e", "OPENAI_API_KEY="+keyPlaceholder, "-e", "OTHER=a b", "published", "-lc", "sleep; done")
 	command.Env = []string{"PATH=" + directory + ":" + os.Getenv("PATH"), "CPA_TASK_ID=t1", "CPA_TASK_KEY_FILE=" + write("key", "sk-secret", 0o600),
-		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed"}
+		"CPA_TASK_SOURCE_IMAGE=published", "CPA_TASK_IMAGE=sealed", "CPA_TASK_HOSTS=--add-host cpa.example:192.0.2.1"}
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%v: %s", err, output)
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g"}
-	for _, host := range answerHosts {
-		want = append(want, "--add-host", host+":0.0.0.0")
-	}
-	want = append(want, "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret")
+	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
+		"--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
 	}
@@ -190,6 +187,7 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 		}
 	}
 	for path, content := range map[string]string{runTools.margin: "#!/bin/sh\nexec sleep 60\n", filepath.Join(runTools.suite, "preamble-prompt.md"): "",
+		filepath.Join(filepath.Dir(tests), "prompt.md"):                                "Fix it.\n**Base commit:** `" + base + "`\n**Instance ID:** `one-" + fix + "`\n**Language:** `go`",
 		filepath.Join(work, "docker"):                                                  "#!/bin/sh\n",
 		filepath.Join(filepath.Dir(tests), "case.toml"):                                "image = \"tasks@sha256:" + strings.Repeat("a", 64) + "\"\n",
 		filepath.Join(tests, "config.json"):                                            `{"base_commit":"` + base + `","before_repo_set_cmd":"git reset --hard ` + base + `\ngit clean -fd \ngit checkout ` + base + ` \ngit checkout ` + fix + ` -- a_test.go"}`,
@@ -199,14 +197,21 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 		}
 	}
 	t.Setenv("PATH", work+":"+os.Getenv("PATH"))
+	node, claude := nodeHosts, installHosts[benchmark.HarnessClaude]
+	nodeHosts, installHosts[benchmark.HarnessClaude] = nil, nil // looking them up needs a network
+	defer func() { nodeHosts, installHosts[benchmark.HarnessClaude] = node, claude }()
 	// The kill comes one minute after the task's own limit.
 	assignment := benchmark.Assignment{Lease: "s:0:1", Case: "one", Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -59}
-	if result := runTools.execute(context.Background(), task{assignment: assignment, key: "k"}); result.Outcome != benchmark.OutcomeInvalid || result.Reason != benchmark.ReasonTimeout {
+	if result := runTools.execute(context.Background(), task{assignment: assignment, key: "k", cpaURL: "http://127.0.0.1:1"}); result.Outcome != benchmark.OutcomeInvalid || result.Reason != benchmark.ReasonTimeout {
 		t.Fatalf("result = %+v", result)
 	}
 	prepared, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "tests", "config.json"))
 	if err != nil || strings.Contains(string(prepared), "git checkout") || !strings.Contains(string(prepared), "tar -xf /tests/"+hiddenTestsFile) {
 		t.Errorf("the grader does not use the saved tests: %v %s", err, prepared)
+	}
+	if prompt, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "prompt.md")); err != nil || strings.Contains(string(prompt), fix) ||
+		!strings.Contains(string(prompt), base+"`\n**Language") {
+		t.Errorf("the prompt must keep everything but the fix's commit: %v %s", err, prompt)
 	}
 	if eval, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "eval.toml")); err != nil || !strings.Contains(string(eval), "retry_count = 0\n") {
 		t.Errorf("the tool must not repeat tasks itself: %v %s", err, eval)

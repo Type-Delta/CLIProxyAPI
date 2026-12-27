@@ -130,6 +130,9 @@ const (
 	EventWaitingHost    = "waiting_host"
 	EventRunnerOnline   = "runner_online"
 	EventRunnerOffline  = "runner_offline"
+	// Detail holds the new version or why the update failed.
+	EventRunnerUpdated      = "runner_updated"
+	EventRunnerUpdateFailed = "runner_update_failed"
 )
 
 // Event is one line of the activity feed.
@@ -152,4 +155,33 @@ type Telemetry struct {
 	ID      string           `json:"id"`
 	Samples []ResourceSample `json:"samples"`
 	Events  []Event          `json:"events"`
+}
+
+// Ways a model could have looked for the published fix instead of solving the task. Task
+// containers cannot resolve these servers, so most findings are failed attempts.
+const (
+	// FindingFix: the fix's commit ID appeared in a tool call or its output.
+	FindingFix = "fix_commit"
+	// FindingGitHub: a command tried to reach GitHub or a mirror of it.
+	FindingGitHub = "github"
+	// FindingWeb: the CLI's own web tool was called.
+	FindingWeb = "web_tool"
+	// FindingDownload: a command fetched another website.
+	FindingDownload = "download"
+	// FindingPackage: a command installed the task's own project from a package registry.
+	FindingPackage = "package"
+)
+
+var findingKinds = []string{FindingFix, FindingGitHub, FindingWeb, FindingDownload, FindingPackage}
+
+// Scan is the runner's check of a finished transcript. It never changes the score.
+type Scan struct {
+	Findings []Finding `json:"findings"`
+}
+
+type Finding struct {
+	Kind  string `json:"kind"`
+	Count int    `json:"count"`
+	// Example is the start of the first match.
+	Example string `json:"example"`
 }

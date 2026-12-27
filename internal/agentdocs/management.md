@@ -148,6 +148,7 @@ ascending.
 | `POST /v8/management/analytics/benchmarks/resume` | Continue after a pause | No body |
 | `POST /v8/management/analytics/benchmarks/cancel` | Stop the current run and disable its key | `{"set_id":""}`; a set ID must match the running one |
 | `POST /v8/management/analytics/benchmarks/runner-token` | Replace the runner token | No body; token returned once |
+| `POST /v8/management/analytics/benchmarks/runner-update` | Try a failed runner update again | No body; 409 unless `runner.update.state` is `failed` |
 | `POST /v8/management/analytics/viewers` | Create scoped viewer credential | JSON `key_id`, `allowed_views`, `expires_at`, optional `label`; credential returned once |
 | `GET /v8/management/analytics/viewers` | List viewer metadata | No params |
 | `DELETE /v8/management/analytics/viewers/:id` | Revoke viewer | Path `id` |

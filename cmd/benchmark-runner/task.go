@@ -83,6 +83,7 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	}
 	if ctx.Err() == nil {
 		readResult(filepath.Join(directory, "output"), item.assignment.Harness, &result, t.workDir, item.key)
+		result.Scan = scanTranscript(filepath.Join(directory, "output"), item.assignment.Case, sealed.fix, t.workDir, item.key)
 	}
 	return result
 }
@@ -98,6 +99,18 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	suite := filepath.Join(directory, "suite")
 	if err := os.CopyFS(filepath.Join(suite, "cases", assignment.Case), os.DirFS(filepath.Join(t.suite, "cases", assignment.Case))); err != nil {
 		return fmt.Errorf("copy task: %w", err)
+	}
+	promptPath := filepath.Join(suite, "cases", assignment.Case, "prompt.md")
+	prompt, err := os.ReadFile(promptPath)
+	if err != nil {
+		return fmt.Errorf("read the prompt: %w", err)
+	}
+	if err = os.WriteFile(promptPath, taskIDPattern.ReplaceAll(prompt, nil), 0o600); err != nil {
+		return err
+	}
+	hosts, err := allowedHosts(ctx, assignment.Harness, item.cpaURL)
+	if err != nil {
+		return err
 	}
 	if err := sealed.useHiddenTests(filepath.Join(suite, "cases", assignment.Case, "tests")); err != nil {
 		return fmt.Errorf("prepare the hidden tests: %w", err)
@@ -150,7 +163,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	command.Dir = directory
 	command.Env = []string{"HOME=" + filepath.Join(t.workDir, "home"), "PATH=" + os.Getenv("PATH"),
 		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile,
-		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image}
+		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image, "CPA_TASK_HOSTS=" + hosts}
 	for _, name := range []string{"DOCKER_HOST", "DOCKER_DEFAULT_PLATFORM"} {
 		if value := os.Getenv(name); value != "" {
 			command.Env = append(command.Env, name+"="+value)

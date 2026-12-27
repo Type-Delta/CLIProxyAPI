@@ -76,6 +76,8 @@ type Options struct {
 	// HTTPClient fetches the public feed. Nil disables fetching.
 	HTTPClient *http.Client
 	Now        func() time.Time
+	// RunnerRelease overrides the build's RunnerRelease in tests.
+	RunnerRelease string
 }
 
 type document struct {
@@ -139,13 +141,18 @@ type Service struct {
 	// parallel is the last decision about starting another task.
 	parallel Parallel
 	live     liveState
+	// release is the runner build this CPA wants.
+	release release
 }
 
 func New(options Options) (*Service, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	service := &Service{startedAt: options.Now(), options: options, doc: document{SchemaVersion: 1, Settings: defaultSettings()}, wake: make(chan struct{}, 1)}
+	if options.RunnerRelease == "" {
+		options.RunnerRelease = RunnerRelease
+	}
+	service := &Service{release: parseRelease(options.RunnerRelease), startedAt: options.Now(), options: options, doc: document{SchemaVersion: 1, Settings: defaultSettings()}, wake: make(chan struct{}, 1)}
 	if options.Path != "" {
 		if err := service.load(); err != nil {
 			return nil, err
@@ -530,7 +537,11 @@ func (s *Service) advance() {
 		s.saveLocked()
 		return
 	}
-	if s.doc.Paused || s.doc.NextRunAt.IsZero() || now.Before(s.doc.NextRunAt) || len(s.doc.Runner.Cases) == 0 {
+	updating, failed := s.updatingLocked(now)
+	if failed {
+		s.saveLocked()
+	}
+	if updating || s.doc.Paused || s.doc.NextRunAt.IsZero() || now.Before(s.doc.NextRunAt) || len(s.doc.Runner.Cases) == 0 {
 		return
 	}
 	targets := s.doc.Settings.targets(true)
@@ -570,6 +581,9 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 	}
 	if len(s.doc.Runner.Cases) == 0 {
 		return fmt.Errorf("%w: connect the runner first", ErrConflict)
+	}
+	if updating, _ := s.updatingLocked(s.options.Now()); updating {
+		return fmt.Errorf("%w: the runner is updating, try again in a minute", ErrConflict)
 	}
 	if s.options.EnsureKey != nil {
 		if err := s.options.EnsureKey(); err != nil {
@@ -735,6 +749,8 @@ type PollRequest struct {
 	Resources *ResourceSample `json:"resources,omitempty"`
 	// ResourceError says why measuring fails.
 	ResourceError string `json:"resource_error,omitempty"`
+	// Update is nil for runners that cannot update themselves.
+	Update *UpdateReport `json:"update,omitempty"`
 }
 
 type Assignment struct {
@@ -753,6 +769,8 @@ type PollResponse struct {
 	Assignments []Assignment `json:"assignments"`
 	// Cancel lists leases the runner must stop.
 	Cancel []string `json:"cancel"`
+	// Update is set while the runner should have another version.
+	Update *UpdateOrder `json:"update,omitempty"`
 }
 
 // AuthenticateRunner checks a runner token.
@@ -836,6 +854,8 @@ func (s *Service) Poll(ctx context.Context, request PollRequest) (PollResponse, 
 			dirty = true
 		}
 	}
+	order, changed := s.updateRunnerLocked(request)
+	response.Update, dirty = order, dirty || changed
 	if dirty {
 		if err := s.persistLocked(); err != nil {
 			return PollResponse{}, err
@@ -856,6 +876,7 @@ type Report struct {
 	AgentMS    int64   `json:"agent_ms,omitempty"`
 	// Detail is a short explanation of an invalid result.
 	Detail string `json:"detail,omitempty"`
+	Scan   *Scan  `json:"scan,omitempty"`
 }
 
 // Report stores a result. Results for replaced leases are ignored.
@@ -897,9 +918,26 @@ func (s *Service) Report(report Report) error {
 	if detail := []rune(report.Detail); len(detail) > 0 {
 		attempt.Detail = string(detail[:min(len(detail), 300)])
 	}
+	attempt.Scan = report.Scan.clean()
 	attempt.EndedAt = s.options.Now().UTC()
 	attempt.Resources = s.live.finishTry(report.Lease)
 	return s.persistLocked()
+}
+
+// clean drops findings this version does not know and limits what is stored.
+func (s *Scan) clean() *Scan {
+	if s == nil {
+		return nil
+	}
+	cleaned := &Scan{Findings: []Finding{}}
+	for _, finding := range s.Findings {
+		if slices.Contains(findingKinds, finding.Kind) && finding.Count > 0 && len(cleaned.Findings) < len(findingKinds) {
+			example := []rune(finding.Example)
+			finding.Example = string(example[:min(len(example), 300)])
+			cleaned.Findings = append(cleaned.Findings, finding)
+		}
+	}
+	return cleaned
 }
 
 func (s *Service) refreshPublic(ctx context.Context) {
@@ -968,6 +1006,11 @@ type RunnerStatus struct {
 	Version       string     `json:"version"`
 	SuiteRevision string     `json:"suite_revision"`
 	TaskCount     int        `json:"task_count"`
+	// WantedVersion is the runner version this CPA was built with. Empty when unknown.
+	WantedVersion string `json:"wanted_version"`
+	SelfUpdates   bool   `json:"self_updates"`
+	// Update is nil when nothing is being updated.
+	Update *RunnerUpdate `json:"update"`
 }
 
 // Status is everything the setup page shows.
@@ -995,8 +1038,12 @@ func (s *Service) Status() Status {
 	settings.Models = slices.Clone(settings.Models)
 	status := Status{Settings: settings, Paused: s.doc.Paused, NextRunAt: optionalTime(s.doc.NextRunAt), KeyActive: s.doc.KeyHash != "",
 		Runner: RunnerStatus{Configured: runner.TokenHash != "", LastSeenAt: optionalTime(runner.LastSeenAt), Host: runner.Host,
-			Version: runner.Version, SuiteRevision: runner.SuiteRevision, TaskCount: len(runner.Cases),
+			Version: runner.Version, SuiteRevision: runner.SuiteRevision, TaskCount: len(runner.Cases), WantedVersion: s.release.version, SelfUpdates: runner.SelfUpdates,
 			Online: s.runnerOnlineLocked(s.options.Now())}}
+	if runner.Update != nil {
+		update := *runner.Update
+		status.Runner.Update = &update
+	}
 	set := s.activeLocked()
 	if set == nil {
 		return status

@@ -8,7 +8,7 @@ CPA keeps the settings, schedule, queue and results. A separate program, `benchm
 
 The tasks come from MarginLab's 50-task subset of SWE-Bench Pro. The runner drives each model with its vendor's own CLI: Claude Code for Claude, Codex CLI for GPT and Antigravity CLI for Gemini. Other models run in Codex CLI. Codex loads each model's instructions, limits and tools from CPA's own catalog, and a task does not start if the model is missing there. The runner looks up the newest CLI version when a run starts and uses that version for the whole run, even after a restart. The benchmark tool and tasks are pinned, so scores stay comparable.
 
-The published task images contain the finished fix in their Git history, and some models read it instead of solving the task. Before a task's first use the runner builds a local copy of its image whose history ends at the task's starting commit, and keeps the hidden tests outside the container until grading. GitHub's host names do not resolve in task containers, and web search and page fetching are off in Codex CLI and Claude Code. Antigravity CLI cannot open pages but may still search. Other sites, and GitHub by its IP address, stay reachable, so this makes copying hard, not impossible. Some tasks are left out because their tests need something the prompt does not mention or rules out.
+The published task images contain the finished fix in their Git history, and some models read it instead of solving the task. Before a task's first use the runner builds a local copy of its image whose history ends at the task's starting commit, and keeps the hidden tests outside the container until grading. A task container can look up only CPA and the servers its CLI is installed from, so GitHub, its mirrors and package registries such as PyPI are out of reach by name. The commit ID of the fix is removed from the prompt. Web search and page fetching are off in Codex CLI and Claude Code; Antigravity CLI cannot open pages but may still search. A model that knows a server's IP address can still connect to it, and it may remember a public fix from training, so this makes copying hard, not impossible. Some tasks are left out because their tests need something the prompt does not mention or rules out.
 
 One **run** covers every selected model. Each model does the same first N tasks of the suite, and each task is tried several times. A model can run at several efforts, and each effort does the full set of tasks and keeps its own history. You can limit a model to some providers or let CPA choose. Changing the providers starts a new history.
 
@@ -39,9 +39,7 @@ At least one ordinary client key must exist. Without one, CPA accepts anonymous 
 
 The runner needs Docker, Git, at least 4 GB of free memory for the first task and disk space for the task images.
 
-```sh
-go build -o benchmark-runner ./cmd/benchmark-runner
-```
+Download `benchmark-runner_<os>_<arch>` from the newest `benchmark-runner-*` release of this repository, name it `benchmark-runner` and make it executable. You can also build it with `go build -o benchmark-runner ./cmd/benchmark-runner`, but such a build never updates itself.
 
 1. Choose the models in Setup and save.
 2. Select **Connect runner** and store the token in a file only the runner can read.
@@ -55,11 +53,20 @@ The task images are built for x86-64. On an Arm machine, use a Docker setup that
 
 The token can fetch tasks and report results. It cannot call models or management routes. The runner downloads its pinned files on the first start. `--work-dir` moves them, and `--memory` changes the limit for each task container.
 
+### Updates
+
+A CPA image from CI knows which runner release it was built with. When a connected runner has another version, it downloads that release while its tasks go on, compares it with the checksum in the image and starts it once as a test. CPA orders the switch only when no run is active, and runs that come due meanwhile wait. A runner only accepts releases from the repository it was built in.
+
+A new version is on trial until CPA answers it. If it stops, or gets no answer for five minutes, the runner returns to the version before it, which stays beside the program as `benchmark-runner.previous`. Setup shows the reason and a **Try again** button; CPA does not repeat a failed update by itself. If the runner does not come back within ten minutes, Setup says so and runs may start again.
+
+The runner replaces its own file, so it needs write access to the directory it is in. The switch keeps the process ID and options, and a service manager does not notice it.
+
 ## Read the results
 
 - **Not scored.** A task that ended because the provider or runner failed is tried up to three times, then counted separately. It never lowers the score. A timeout is not scored and not retried, unless the model had finished and the time ran out during grading.
 - **Skipped.** CPA skips a model's remaining tasks when nothing else can run and it has had no usable credential for two minutes, its quota does not return in time, or the machine stays too busy. Skipped tasks count as not scored and appear as one entry per effort in Logs.
 - **Benching.** Results appear as soon as a task finishes. A model shows Benching until all its tasks in the running run are done, then its drop check applies without waiting for the other models.
+- **Flagged.** After each task the runner searches the model's tool calls for signs that it looked for the published fix: the fix's commit ID, GitHub or a mirror, the project's own package, another website or a web tool. Logs marks such a try and shows the first match of each kind. Most are attempts that failed because the server is out of reach. A flag never changes the score. Tries without a readable transcript are listed as not checked.
 - **Drop check.** CPA pools the last two runs and compares them with all earlier ones that used the same tasks. It reports a drop when a one-sided Fisher exact test gives p < 0.05 and the pass rate fell by at least the configured limit. A likely but smaller fall is shown as possibly lower. The first check needs three runs.
 - **Time left.** CPA plays the rest of the run forward with the speed of the same model and effort in this run, then in earlier runs, then of other models. It is unknown until the first task finishes.
 - **Official scores.** CPA reads MarginLab's public feed at most every six hours while models are configured. The feed is free for non-commercial use with attribution. It covers all 50 tasks in their published form and its own model list, so compare the direction, not the level.

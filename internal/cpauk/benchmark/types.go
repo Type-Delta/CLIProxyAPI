@@ -312,6 +312,8 @@ type Attempt struct {
 	Detail     string         `json:"detail,omitempty"`
 	Resources  *TaskResources `json:"resources,omitempty"`
 	Usage      *Usage         `json:"usage,omitempty"`
+	// Scan is nil when the runner could not check the transcript.
+	Scan *Scan `json:"scan,omitempty"`
 	// Discarded holds earlier invalid tries, oldest first.
 	Discarded []Attempt `json:"discarded,omitempty"`
 }
@@ -391,4 +393,8 @@ type Runner struct {
 	Cases         []string  `json:"cases,omitempty"`
 	// CaseTitles says what each task asks for, by case name.
 	CaseTitles map[string]string `json:"case_titles,omitempty"`
+	// SelfUpdates is false for runners that an operator has to replace.
+	SelfUpdates    bool          `json:"self_updates,omitempty"`
+	Update         *RunnerUpdate `json:"update,omitempty"`
+	UpdateAttempts int           `json:"update_attempts,omitempty"`
 }

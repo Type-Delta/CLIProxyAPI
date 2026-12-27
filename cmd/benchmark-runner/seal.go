@@ -4,15 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -35,18 +39,49 @@ var unfairCases = map[string]string{
 	"instance_future-architect__vuls-5af1a227339e46c7abf3f2815e4c636a0c01098e":                                                 "tests call a function with a parameter the prompt rules out",
 }
 
-// answerHosts serve the public repositories, and so the fixes, that the tasks come from.
-var answerHosts = []string{"github.com", "www.github.com", "api.github.com", "gist.github.com", "codeload.github.com",
-	"raw.githubusercontent.com", "patch-diff.githubusercontent.com", "objects.githubusercontent.com"}
+// nodeHosts serve the Node.js runtime that the benchmark tool installs for every CLI.
+var nodeHosts = []string{"nodejs.org", "unofficial-builds.nodejs.org"}
+
+// installHosts are where each CLI is downloaded from inside the task container.
+var installHosts = map[benchmark.Harness][]string{
+	benchmark.HarnessClaude:      {"registry.npmjs.org"},
+	benchmark.HarnessCodex:       {"registry.npmjs.org"},
+	benchmark.HarnessAntigravity: {"antigravity-cli-auto-updater-974169037036.us-central1.run.app", "storage.googleapis.com"},
+}
+
+// allowedHosts lists the only names a task container can resolve, as Docker --add-host
+// options. The published fixes are on GitHub, its mirrors and the package registries of
+// each language, so blocking known sites one by one does not keep a model from them.
+func allowedHosts(ctx context.Context, harness benchmark.Harness, cpaURL string) (string, error) {
+	address, err := url.Parse(cpaURL)
+	if err != nil {
+		return "", err
+	}
+	options := []string{}
+	for _, host := range slices.Concat([]string{address.Hostname()}, nodeHosts, installHosts[harness]) {
+		if net.ParseIP(host) != nil {
+			continue
+		}
+		found, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+		if err != nil {
+			return "", fmt.Errorf("look up a server the task needs: %w", err)
+		}
+		options = append(options, "--add-host "+host+":"+found[0].String())
+	}
+	return strings.Join(options, " "), nil
+}
 
 // sealedCase is a task whose image no longer contains the published fix.
 type sealedCase struct {
 	source string // image named by the task
 	image  string // the same image without the fix in its Git history
+	fix    string // commit that solves the task
 	tests  string // archive of the hidden tests, taken before the history was removed
 }
 
 var (
+	// The task ID in the prompt contains the commit that solves the task.
+	taskIDPattern    = regexp.MustCompile(`(?m)^\*\*Instance ID:\*\*.*\n?`)
 	caseImagePattern = regexp.MustCompile(`(?m)^image = "([A-Za-z0-9._/-]+@sha256:[0-9a-f]{64})"$`)
 	// Every task prepares its repository with these four commands. Another shape must fail
 	// here, because the saved tests replace all of them.
@@ -92,7 +127,7 @@ func (t *tools) seal(ctx context.Context, name string) (sealedCase, error) {
 		return sealedCase{}, err
 	}
 	id := fix + "-" + suitesCommit[:12] + "-" + sealVersion
-	sealed := sealedCase{source: string(image[1]), image: sealedImageName + ":" + id, tests: filepath.Join(t.workDir, "tests", id+".tar")}
+	sealed := sealedCase{source: string(image[1]), image: sealedImageName + ":" + id, fix: fix, tests: filepath.Join(t.workDir, "tests", id+".tar")}
 	if _, err = os.Stat(sealed.tests); err == nil && exec.CommandContext(ctx, "docker", "image", "inspect", sealed.image).Run() == nil {
 		return sealed, nil
 	}

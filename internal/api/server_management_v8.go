@@ -96,6 +96,7 @@ func (s *Server) registerManagementV8Routes() {
 	analytics.POST("/benchmarks/resume", s.mgmt.ResumeBenchmarks)
 	analytics.POST("/benchmarks/cancel", s.mgmt.CancelBenchmarks)
 	analytics.POST("/benchmarks/runner-token", s.mgmt.CreateBenchmarkRunnerToken)
+	analytics.POST("/benchmarks/runner-update", s.mgmt.RetryBenchmarkRunnerUpdate)
 	analytics.POST("/viewers", s.mgmt.CreateAnalyticsViewer)
 	analytics.GET("/viewers", s.mgmt.ListAnalyticsViewers)
 	analytics.DELETE("/viewers/:id", s.mgmt.DeleteAnalyticsViewer)
