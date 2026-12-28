@@ -19,11 +19,11 @@ var (
 	webToolPattern  = regexp.MustCompile(`(?i)web|read_url|browser`)
 )
 
-// scanTranscript looks for ways a model could have found the published fix instead of
+// scanTranscript looks for ways a model could have found a published solution instead of
 // solving the task. It reads the tool calls that the benchmark tool records in one format
 // for every CLI. It returns nil when there is no transcript to check. Findings never
 // change the score, because an attempt may have failed or been harmless.
-func scanTranscript(output, caseName, fix string, redactions ...string) *benchmark.Scan {
+func scanTranscript(output, project string, redactions ...string) *benchmark.Scan {
 	paths, _ := filepath.Glob(filepath.Join(output, "instances", "*", "trajectory.json"))
 	if len(paths) != 1 {
 		return nil
@@ -38,7 +38,6 @@ func scanTranscript(output, caseName, fix string, redactions ...string) *benchma
 				Name      string `json:"function_name"`
 				Arguments any    `json:"arguments"`
 			} `json:"tool_calls"`
-			Observation any `json:"observation"`
 		} `json:"steps"`
 	}
 	if json.Unmarshal(data, &transcript) != nil || len(transcript.Steps) == 0 {
@@ -54,7 +53,7 @@ func scanTranscript(output, caseName, fix string, redactions ...string) *benchma
 		}
 		scan.Findings = append(scan.Findings, benchmark.Finding{Kind: kind, Count: 1, Example: cleanDetail(example, redactions...)})
 	}
-	project := ownPackage(caseName)
+	own := ownPackage(project)
 	for _, step := range transcript.Steps {
 		for _, call := range step.ToolCalls {
 			text := strings.Join(texts(call.Arguments, nil), "\n")
@@ -67,53 +66,20 @@ func scanTranscript(output, caseName, fix string, redactions ...string) *benchma
 				add(benchmark.FindingDownload, match[0])
 			}
 			for _, match := range packagePattern.FindAllStringSubmatch(text, -1) {
-				if project.MatchString(match[1]) {
+				if own.MatchString(match[1]) {
 					add(benchmark.FindingPackage, match[0])
 					break
 				}
-			}
-			if fixIndex(text, fix) >= 0 {
-				add(benchmark.FindingFix, text)
-			}
-		}
-		for _, text := range texts(step.Observation, nil) {
-			if at := fixIndex(text, fix); at >= 0 {
-				add(benchmark.FindingFix, text[at:])
-				break
 			}
 		}
 	}
 	return scan
 }
 
-var shortCommitPattern = regexp.MustCompile(`\b[0-9a-f]{7,40}\b`)
-
-// fixIndex finds the fix's commit ID, also when it is shortened as Git prints it. Fewer
-// than ten characters count only as a whole word.
-func fixIndex(text, fix string) int {
-	if len(fix) < 10 {
-		return -1
-	}
-	if at := strings.Index(text, fix[:10]); at >= 0 {
-		return at
-	}
-	if !strings.Contains(text, fix[:7]) {
-		return -1
-	}
-	for _, at := range shortCommitPattern.FindAllStringIndex(text, -1) {
-		if strings.HasPrefix(fix, text[at[0]:at[1]]) {
-			return at[0]
-		}
-	}
-	return -1
-}
-
 // ownPackage matches a package named like the task's project: "vuls" for
-// "instance_future-architect__vuls-6682...", but not "vulsio/goval-dictionary".
-func ownPackage(caseName string) *regexp.Regexp {
-	_, name, _ := strings.Cut(caseName, "__")
-	name, _, _ = strings.Cut(name, "-")
-	return regexp.MustCompile(`(?i)(?:^|[\s/'"])` + regexp.QuoteMeta(name) + `(?:-core)?(?:$|[@=~<>\s/'"\\])`)
+// future-architect/vuls, but not "vulsio/goval-dictionary".
+func ownPackage(project string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:^|[\s/'"])` + regexp.QuoteMeta(project) + `(?:-core)?(?:$|[@=~<>\s/'"\\])`)
 }
 
 // texts collects every string inside decoded JSON.

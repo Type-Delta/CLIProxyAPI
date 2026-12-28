@@ -41,7 +41,7 @@ func run() error {
 	baseURL := flag.String("cpa-url", os.Getenv("CPA_URL"), "CPA base URL (or CPA_URL)")
 	tokenFile := flag.String("token-file", os.Getenv("CPA_RUNNER_TOKEN_FILE"), "file holding the runner token (or CPA_RUNNER_TOKEN_FILE, or the token itself in CPA_RUNNER_TOKEN)")
 	workDir := flag.String("work-dir", filepath.Join(cacheDir, "cpa-benchmark-runner"), "directory for tools, tasks and logs")
-	memory := flag.String("memory", "6g", "Docker memory limit for each task")
+	memory := flag.String("memory", "8g", "Docker memory limit for each task")
 	check := flag.Bool("check", false, "check the options, print the version and exit")
 	flag.Parse()
 	environment := os.Environ()

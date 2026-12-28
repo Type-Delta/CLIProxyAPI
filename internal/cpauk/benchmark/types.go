@@ -141,7 +141,7 @@ type Settings struct {
 	MaxCostUSD float64 `json:"max_cost_usd"`
 }
 
-// MaxTaskCount is the size of the public suite.
+// MaxTaskCount limits how many tasks of the suite a run may use.
 const MaxTaskCount = 50
 
 func defaultSettings() Settings {

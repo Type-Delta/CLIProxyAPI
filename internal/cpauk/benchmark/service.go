@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,24 +76,20 @@ type Options struct {
 	// Availability reports whether a credential within policy can serve the model.
 	// It runs with the service locked. Nil means every model is available.
 	Availability func(ctx context.Context, model string, policy *Policy) AvailabilityInfo
-	// HTTPClient fetches the public feed. Nil disables fetching.
-	HTTPClient *http.Client
-	Now        func() time.Time
+	Now          func() time.Time
 	// RunnerRelease overrides the build's RunnerRelease in tests.
 	RunnerRelease string
 }
 
 type document struct {
-	SchemaVersion int           `json:"schema_version"`
-	Settings      Settings      `json:"settings"`
-	Paused        bool          `json:"paused"`
-	NextRunAt     time.Time     `json:"next_run_at,omitzero"`
-	LastScheduled time.Time     `json:"last_scheduled_at,omitzero"`
-	Runner        Runner        `json:"runner"`
-	KeyHash       string        `json:"key_hash,omitempty"`
-	Sets          []*Set        `json:"sets"`
-	Public        []PublicScore `json:"public_scores"`
-	PublicAt      time.Time     `json:"public_fetched_at,omitzero"`
+	SchemaVersion int       `json:"schema_version"`
+	Settings      Settings  `json:"settings"`
+	Paused        bool      `json:"paused"`
+	NextRunAt     time.Time `json:"next_run_at,omitzero"`
+	LastScheduled time.Time `json:"last_scheduled_at,omitzero"`
+	Runner        Runner    `json:"runner"`
+	KeyHash       string    `json:"key_hash,omitempty"`
+	Sets          []*Set    `json:"sets"`
 }
 
 // Availability is whether CPA can serve a model for the benchmark now.
@@ -137,8 +132,6 @@ type Service struct {
 	doc       document
 	keyHash   atomic.Pointer[string]
 	policies  atomic.Pointer[keyPolicies]
-	nextFetch time.Time
-	fetchErr  string
 	wake      chan struct{}
 	// models is the last availability check of each model in the active set.
 	models map[string]*modelState
@@ -406,7 +399,6 @@ func (s *Service) tick(ctx context.Context) {
 	s.settle(ctx)
 	s.advance()
 	s.flushTelemetry()
-	s.refreshPublic(ctx)
 }
 
 // settle joins reported attempts with CPA's usage records.
@@ -951,34 +943,6 @@ func (s *Scan) clean() *Scan {
 	return cleaned
 }
 
-func (s *Service) refreshPublic(ctx context.Context) {
-	now := s.options.Now()
-	s.mu.Lock()
-	due := s.options.HTTPClient != nil && len(s.doc.Settings.Models) > 0 && !now.Before(s.nextFetch) &&
-		now.Sub(s.doc.PublicAt) >= publicFeedInterval
-	if due {
-		s.nextFetch = now.Add(publicFeedRetry)
-	}
-	s.mu.Unlock()
-	if !due {
-		return
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	scores, err := fetchPublicScores(fetchCtx, s.options.HTTPClient, PublicFeedURL)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		s.fetchErr = err.Error()
-		log.WithError(err).Warn("failed to refresh public benchmark scores")
-		return
-	}
-	s.fetchErr = ""
-	s.doc.Public = mergePublicScores(s.doc.Public, scores, now)
-	s.doc.PublicAt = now.UTC()
-	s.saveLocked()
-}
-
 // TargetProgress counts one target's attempts in the active set.
 type TargetProgress struct {
 	Target  Target `json:"target"`
@@ -1118,24 +1082,17 @@ func (s *Service) Status() Status {
 	return status
 }
 
-// TargetHistory carries the drop check and public reference for one target.
+// TargetHistory carries the drop check and published score for one target.
 type TargetHistory struct {
-	Target     Target     `json:"target"`
-	Assessment Assessment `json:"assessment"`
-	// PublicLabel names the matching published tracker, when there is one.
-	PublicLabel string `json:"public_label,omitempty"`
+	Target     Target         `json:"target"`
+	Assessment Assessment     `json:"assessment"`
+	Official   *OfficialScore `json:"official"`
 }
 
 type Results struct {
-	Sets             []SetResult     `json:"sets"`
-	Targets          []TargetHistory `json:"targets"`
-	Public           []PublicScore   `json:"public_scores"`
-	PublicFetchedAt  *time.Time      `json:"public_fetched_at"`
-	PublicError      string          `json:"public_error,omitempty"`
-	PublicSource     string          `json:"public_source"`
-	PublicSourceURL  string          `json:"public_source_url"`
-	PublicSuiteTasks int             `json:"public_suite_tasks"`
-	DropPercent      int             `json:"drop_percent"`
+	Sets        []SetResult     `json:"sets"`
+	Targets     []TargetHistory `json:"targets"`
+	DropPercent int             `json:"drop_percent"`
 	// CaseTitles says what each task asks for, by case name.
 	CaseTitles map[string]string `json:"case_titles"`
 }
@@ -1144,9 +1101,7 @@ type Results struct {
 func (s *Service) Results() Results {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	results := Results{Sets: make([]SetResult, 0, len(s.doc.Sets)), Targets: []TargetHistory{}, Public: []PublicScore{},
-		PublicFetchedAt: optionalTime(s.doc.PublicAt), PublicError: s.fetchErr, PublicSource: "MarginLab (marginlab.ai)",
-		PublicSourceURL: "https://marginlab.ai", PublicSuiteTasks: MaxTaskCount, DropPercent: s.doc.Settings.DropPercent}
+	results := Results{Sets: make([]SetResult, 0, len(s.doc.Sets)), Targets: []TargetHistory{}, DropPercent: s.doc.Settings.DropPercent}
 	targets := make([]Target, 0)
 	seen := make(map[string]struct{})
 	add := func(target Target) {
@@ -1166,16 +1121,13 @@ func (s *Service) Results() Results {
 	}
 	for _, target := range targets {
 		history := TargetHistory{Target: target, Assessment: s.assessLocked(target.ID)}
-		for _, score := range s.doc.Public {
-			if publicLabelMatches(score.Label, target) {
-				history.PublicLabel = score.Label
-			}
+		if len(s.doc.Sets) > 0 {
+			history.Official = officialScore(target, s.doc.Sets[len(s.doc.Sets)-1])
 		}
 		results.Targets = append(results.Targets, history)
 	}
 	results.CaseTitles = make(map[string]string, len(s.doc.Runner.CaseTitles))
 	maps.Copy(results.CaseTitles, s.doc.Runner.CaseTitles)
-	results.Public = append(results.Public, s.doc.Public...)
 	return results
 }
 

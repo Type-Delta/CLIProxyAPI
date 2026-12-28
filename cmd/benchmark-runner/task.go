@@ -26,8 +26,6 @@ const (
 	// keptRuns is how many finished task logs stay on disk for debugging.
 	keptRuns  = 50
 	stopGrace = 30 * time.Second
-	// gradingLimit ends hidden tests that hang. They normally take under five minutes.
-	gradingLimit = 20 * time.Minute
 )
 
 // keyVariables are the variables the official CLIs read their API key from.
@@ -61,9 +59,12 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	if item.assignment.Harness == benchmark.HarnessCodex {
 		err = checkCodexCatalog(ctx, item)
 	}
-	var sealed sealedCase
+	var selected suiteCase
 	if err == nil {
-		sealed, err = t.seal(ctx, item.assignment.Case)
+		selected, err = t.readCase(item.assignment.Case)
+	}
+	if err == nil {
+		err = t.seal(ctx, selected)
 	}
 	// The tool enforces the limit itself; this stops it if it does not.
 	limited, cancel := context.WithTimeout(ctx, time.Duration(item.assignment.TimeoutSeconds)*time.Second+time.Minute)
@@ -72,11 +73,10 @@ func (t *tools) execute(ctx context.Context, item task) report {
 		if item.assignment.Harness == benchmark.HarnessAntigravity {
 			result.SessionID = "agy:" + id
 		}
-		go limitGrading(limited, cancel, filepath.Join(directory, "output"), 15*time.Second, gradingLimit)
-		err = t.run(limited, item, sealed, id, directory, secrets)
+		err = t.run(limited, item, selected, id, directory, secrets)
 	}
 	stopped := limited.Err() != nil
-	if errors.Is(limited.Err(), context.DeadlineExceeded) && !gradingStarted(filepath.Join(directory, "output")) {
+	if errors.Is(limited.Err(), context.DeadlineExceeded) {
 		result.Reason = benchmark.ReasonTimeout
 		if result.Detail == "" {
 			result.Detail = "task exceeded its time limit"
@@ -90,41 +90,38 @@ func (t *tools) execute(ctx context.Context, item task) report {
 	}
 	if ctx.Err() == nil {
 		readResult(filepath.Join(directory, "output"), item.assignment.Harness, stopped, &result, t.workDir, item.key)
-		result.Scan = scanTranscript(filepath.Join(directory, "output"), item.assignment.Case, sealed.fix, t.workDir, item.key)
+		result.Scan = scanTranscript(filepath.Join(directory, "output"), selected.project, t.workDir, item.key)
+	}
+	if result.Outcome == benchmark.OutcomePass {
+		// The benchmark tool only saw that the commits could be read.
+		result.Outcome, result.Reason = benchmark.OutcomeInvalid, benchmark.ReasonRunnerError
+		passed, detail, errGrade := t.grade(ctx, selected, id, directory)
+		switch {
+		case errGrade != nil:
+			detail = errGrade.Error()
+			log.WithError(errGrade).WithField("lease", item.assignment.Lease).Warn("failed to grade a task")
+		case passed:
+			result.Outcome, result.Reason = benchmark.OutcomePass, ""
+		default:
+			result.Outcome, result.Reason = benchmark.OutcomeFail, ""
+		}
+		result.Detail = cleanDetail(detail, t.workDir, item.key)
 	}
 	return result
 }
 
-func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, directory, secrets string) error {
+func (t *tools) run(ctx context.Context, item task, selected suiteCase, id, directory, secrets string) error {
 	assignment := item.assignment
-	if assignment.Case != filepath.Base(assignment.Case) || strings.HasPrefix(assignment.Case, ".") {
-		return fmt.Errorf("invalid task name %q", assignment.Case)
-	}
 	if err := os.RemoveAll(directory); err != nil {
 		return err
 	}
 	suite := filepath.Join(directory, "suite")
-	if err := os.CopyFS(filepath.Join(suite, "cases", assignment.Case), os.DirFS(filepath.Join(t.suite, "cases", assignment.Case))); err != nil {
-		return fmt.Errorf("copy task: %w", err)
-	}
-	promptPath := filepath.Join(suite, "cases", assignment.Case, "prompt.md")
-	prompt, err := os.ReadFile(promptPath)
-	if err != nil {
-		return fmt.Errorf("read the prompt: %w", err)
-	}
-	if err = os.WriteFile(promptPath, taskIDPattern.ReplaceAll(prompt, nil), 0o600); err != nil {
-		return err
+	if err := selected.write(suite); err != nil {
+		return fmt.Errorf("prepare the task: %w", err)
 	}
 	hosts, names, addresses, err := allowedHosts(ctx, assignment.Harness, item.cpaURL)
 	if err != nil {
 		return err
-	}
-	if err := sealed.useHiddenTests(filepath.Join(suite, "cases", assignment.Case, "tests")); err != nil {
-		return fmt.Errorf("prepare the hidden tests: %w", err)
-	}
-	preamble, err := os.ReadFile(filepath.Join(t.suite, "preamble-prompt.md"))
-	if err != nil {
-		return fmt.Errorf("read preamble: %w", err)
 	}
 	agent := filepath.Join(directory, "agent")
 	if err = os.MkdirAll(agent, 0o700); err != nil {
@@ -140,9 +137,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	}
 	keyFile := filepath.Join(secrets, "key")
 	files := map[string]string{
-		filepath.Join(suite, "preamble-prompt.md"): string(preamble),
-		filepath.Join(suite, "suite.toml"):         fmt.Sprintf("kind = \"test_suite\"\nname = %q\ncases = [%q]\n", suiteName, assignment.Case),
-		filepath.Join(agent, "config.toml"):        config,
+		filepath.Join(agent, "config.toml"): config,
 		// CPA repeats failed tasks itself, once their quota is back.
 		filepath.Join(directory, "eval.toml"): fmt.Sprintf("kind = \"eval_config\"\nname = \"cpa\"\nmax_concurrency = 1\nfail_fast = false\nsamples_per_case = 1\nretry_count = 0\ninstance_timeout_seconds = %d\n",
 			assignment.TimeoutSeconds),
@@ -170,7 +165,7 @@ func (t *tools) run(ctx context.Context, item task, sealed sealedCase, id, direc
 	command.Dir = directory
 	command.Env = []string{"HOME=" + filepath.Join(t.workDir, "home"), "PATH=" + os.Getenv("PATH"),
 		"CPA_TASK_ID=" + id, "CPA_TASK_KEY_FILE=" + keyFile,
-		"CPA_TASK_SOURCE_IMAGE=" + sealed.source, "CPA_TASK_IMAGE=" + sealed.image, "CPA_TASK_HOSTS=" + hosts, "CPA_TASK_NAMES=" + names, "CPA_TASK_ADDRESSES=" + addresses}
+		"CPA_TASK_SOURCE_IMAGE=" + selected.source, "CPA_TASK_IMAGE=" + selected.image, "CPA_TASK_HOSTS=" + hosts, "CPA_TASK_NAMES=" + names, "CPA_TASK_ADDRESSES=" + addresses}
 	for _, name := range []string{"DOCKER_HOST", "DOCKER_DEFAULT_PLATFORM"} {
 		if value := os.Getenv(name); value != "" {
 			command.Env = append(command.Env, name+"="+value)
@@ -277,38 +272,12 @@ func tomlString(value string) string {
 	return string(data)
 }
 
-// gradingStarted reports whether the model finished and the hidden tests began. A time limit
-// that passes after that is the runner's failure, which CPA retries, not a slow model.
-func gradingStarted(output string) bool {
-	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "test", "test_stdout.txt"))
-	return err == nil && len(paths) > 0
-}
-
-// limitGrading stops the task when its hidden tests run longer than limit.
-func limitGrading(ctx context.Context, stop context.CancelFunc, output string, interval, limit time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for !gradingStarted(output) {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-	select {
-	case <-ctx.Done():
-	case <-time.After(limit):
-		log.WithField("task", filepath.Base(filepath.Dir(output))).Warn("the hidden tests did not finish in time")
-		stop()
-	}
-}
-
 func taskID(lease string) string {
 	return strings.ReplaceAll(lease, ":", "-")
 }
 
-// readResult fills result from the tool's files. A stopped task keeps its invalid outcome,
-// because interrupted hidden tests can look like failed ones.
+// readResult fills result from the tool's files. It reports a pass when the model finished
+// and its commits can be graded. A stopped task keeps its invalid outcome.
 func readResult(output string, harness benchmark.Harness, stopped bool, result *report, redactions ...string) {
 	paths, err := filepath.Glob(filepath.Join(output, "instances", "*", "result.json"))
 	if err != nil {
@@ -360,8 +329,9 @@ func readResult(output string, harness benchmark.Harness, stopped bool, result *
 		result.Outcome, result.Reason = benchmark.OutcomePass, ""
 	case "test_failed":
 		result.Outcome, result.Reason = benchmark.OutcomeFail, ""
+		setResultDetail(result, "the model's commits could not be read")
 	default:
-		if graded.InfraFailureReason == "instance_timeout" && !gradingStarted(output) {
+		if graded.InfraFailureReason == "instance_timeout" {
 			result.Reason = benchmark.ReasonTimeout
 		}
 		if graded.FinalState == "" {

@@ -34,7 +34,7 @@ var errBenchmarkNeedsClientKey = fmt.Errorf("%w: add a client API key first, so 
 // client authentication and credential selection.
 func (h *Handler) EnableBenchmarks(path string) error {
 	service, err := benchmark.New(benchmark.Options{Path: path, Usage: h.benchmarkUsage,
-		EnsureKey: h.ensureBenchmarkKey, Availability: h.benchmarkAvailability, HTTPClient: &http.Client{Timeout: 30 * time.Second}})
+		EnsureKey: h.ensureBenchmarkKey, Availability: h.benchmarkAvailability})
 	if err != nil {
 		return err
 	}

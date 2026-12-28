@@ -159,10 +159,11 @@ type Telemetry struct {
 	Events  []Event          `json:"events"`
 }
 
-// Ways a model could have looked for the published fix instead of solving the task. Task
+// Ways a model could have looked for a published solution instead of solving the task. Task
 // containers cannot resolve these servers, so most findings are failed attempts.
 const (
-	// FindingFix: the fix's commit ID appeared in a tool call or its output.
+	// FindingFix: the fix's commit ID appeared in a tool call or its output. Only runs of the
+	// SWE-Bench Pro tasks used before DeepSWE have it.
 	FindingFix = "fix_commit"
 	// FindingGitHub: a command tried to reach GitHub or a mirror of it.
 	FindingGitHub = "github"

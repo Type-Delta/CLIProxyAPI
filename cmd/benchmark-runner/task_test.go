@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 )
@@ -48,7 +46,7 @@ printf '%s\n' "$@" "env=$OPENAI_API_KEY" >&2
 		t.Fatalf("%v: %s", err, output)
 	}
 	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--memory", "6g",
+	want := []string{"run", "--label", containerLabel + "=/work dir", "--label", containerLabel + "-task=t1", "--cpus", "2", "--memory", "6g",
 		"--cap-drop", "NET_RAW", "--dns", "127.0.0.1", "--add-host", "cpa.example:192.0.2.1", "-d", "-e", "OPENAI_API_KEY", "-e", "OTHER=a b", "sealed", "-lc", "sleep; done", "env=sk-secret", "task-1"}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("arguments = %q", lines)
@@ -152,7 +150,7 @@ func TestReadResult(t *testing.T) {
 	}{
 		{"pass", `{"final_state":"succeeded","installed_version":"codex-cli 0.180.0","agent_started_at":"2026-12-26T10:00:00Z","agent_ended_at":"2026-12-26T10:01:00Z"}`,
 			`{"session_id":"abc"}`, report{Outcome: benchmark.OutcomePass, CLIVersion: "0.180.0", SessionID: "codex:abc", AgentMS: 60000}},
-		{"fail", `{"final_state":"test_failed","installed_version":"2.1.358 (Claude Code)"}`, ``, report{Outcome: benchmark.OutcomeFail, CLIVersion: "2.1.358"}},
+		{"fail", `{"final_state":"test_failed","installed_version":"2.1.358 (Claude Code)"}`, ``, report{Outcome: benchmark.OutcomeFail, CLIVersion: "2.1.358", Detail: "the model's commits could not be read"}},
 		{"timeout", `{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonTimeout, Detail: "final state infra_failed: instance_timeout"}},
 		{"agent failure", `{"final_state":"infra_failed","infra_failure_reason":"agent_failed"}`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError, Detail: "final state infra_failed: agent_failed"}},
 		{"broken file", `{`, ``, report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError, Detail: "result.json was invalid"}},
@@ -176,23 +174,6 @@ func TestReadResult(t *testing.T) {
 	}
 }
 
-func TestTimeLimitDuringGradingIsNotAModelTimeout(t *testing.T) {
-	output := t.TempDir()
-	instance := filepath.Join(output, "instances", "one")
-	if err := os.MkdirAll(filepath.Join(instance, "test"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(instance, "result.json"), []byte(`{"final_state":"infra_failed","infra_failure_reason":"instance_timeout"}`), 0o600)
-	for _, want := range []string{benchmark.ReasonTimeout, benchmark.ReasonRunnerError} {
-		got := report{Outcome: benchmark.OutcomeInvalid, Reason: benchmark.ReasonRunnerError}
-		readResult(output, benchmark.HarnessCodex, false, &got)
-		if got.Reason != want {
-			t.Fatalf("got %q, want %q", got.Reason, want)
-		}
-		_ = os.WriteFile(filepath.Join(instance, "test", "test_stdout.txt"), nil, 0o600)
-	}
-}
-
 func TestStoppedTaskIsNeverScored(t *testing.T) {
 	output := t.TempDir()
 	instance := filepath.Join(output, "instances", "one")
@@ -208,55 +189,6 @@ func TestStoppedTaskIsNeverScored(t *testing.T) {
 		if got.Outcome != benchmark.OutcomeInvalid || got.Reason != benchmark.ReasonRunnerError || got.CLIVersion != "0.180.0" {
 			t.Fatalf("%s: got %+v", state, got)
 		}
-	}
-}
-
-func TestReadCaseTitles(t *testing.T) {
-	suite := t.TempDir()
-	prompts := map[string]string{
-		"plain":   "# Task\n\n# feat(os): support Amazon Linux 2023\n\n## What?\n",
-		"heading": "# Task\n\n# Title:\n\nCollection names accept keywords\n\n## Description\n",
-		"label":   "# Task\n\n\"## Title: Responses lack a reason\n",
-		"bug":     "# Task\n\n**Title: [Bug]: `BatchEvaluate` fails ##Description: more\n",
-	}
-	cases := []string{"missing"}
-	for name, prompt := range prompts {
-		cases = append(cases, name)
-		_ = os.MkdirAll(filepath.Join(suite, "cases", name), 0o700)
-		_ = os.WriteFile(filepath.Join(suite, "cases", name, "prompt.md"), []byte(prompt), 0o600)
-	}
-	want := map[string]string{"plain": "feat(os): support Amazon Linux 2023", "heading": "Collection names accept keywords",
-		"label": "Responses lack a reason", "bug": "BatchEvaluate fails"}
-	if titles := readCaseTitles(suite, cases); !maps.Equal(titles, want) {
-		t.Fatalf("titles = %v", titles)
-	}
-}
-
-func TestReadSuiteCasesKeepsOrderAndSkipsUnfairTasks(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "suite.toml")
-	_ = os.WriteFile(path, []byte("name = \"suite\"\ncases = [\n  \"b__1\",\n  \"instance_future-architect__vuls-5af1a227339e46c7abf3f2815e4c636a0c01098e\",\n  \"a.2-x\",\n]\n"), 0o600)
-	cases, err := readSuiteCases(path)
-	if err != nil || !slices.Equal(cases, []string{"b__1", "a.2-x"}) {
-		t.Fatalf("cases = %v, err = %v", cases, err)
-	}
-}
-
-func TestAntigravityFitsAlpine(t *testing.T) {
-	directory := t.TempDir()
-	definition, script := filepath.Join(directory, "definition.toml"), filepath.Join(directory, "hooks", "lib", "agy.js")
-	_ = os.MkdirAll(filepath.Dir(script), 0o700)
-	_ = os.WriteFile(definition, []byte("[toolchains.node]\nminimum = \"20\"\npreferred = \"24\"\n"), 0o600)
-	_ = os.WriteFile(script, []byte("return `linux_${arch}${isMusl() ? \"_musl\" : \"\"}`;"), 0o600)
-	for range 2 {
-		if err := fitAntigravityToAlpine(directory); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if data, _ := os.ReadFile(definition); string(data) != "[toolchains.node]\nminimum = \"18\"\npreferred = \"24\"\n" {
-		t.Errorf("definition = %q", data)
-	}
-	if data, _ := os.ReadFile(script); string(data) != "return `linux_${arch}${\"\"}`;" {
-		t.Errorf("script = %q", data)
 	}
 }
 
@@ -293,19 +225,13 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 	}
 	work := t.TempDir()
 	runTools := &tools{workDir: work, margin: filepath.Join(work, "margin"), docker: "true", evals: work, suite: filepath.Join(work, "suite")}
-	tests := filepath.Join(runTools.suite, "cases", "one", "tests")
-	base, fix := strings.Repeat("b", 40), strings.Repeat("f", 40)
-	for _, directory := range []string{runTools.secretsDir(), tests, filepath.Join(work, "tests")} {
+	name := writeTask(t, runTools)
+	for _, directory := range []string{runTools.secretsDir(), work} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for path, content := range map[string]string{runTools.margin: "#!/bin/sh\nexec sleep 60\n", filepath.Join(runTools.suite, "preamble-prompt.md"): "",
-		filepath.Join(filepath.Dir(tests), "prompt.md"):                                "Fix it.\n**Base commit:** `" + base + "`\n**Instance ID:** `one-" + fix + "`\n**Language:** `go`",
-		filepath.Join(work, "docker"):                                                  "#!/bin/sh\n",
-		filepath.Join(filepath.Dir(tests), "case.toml"):                                "image = \"tasks@sha256:" + strings.Repeat("a", 64) + "\"\n",
-		filepath.Join(tests, "config.json"):                                            `{"base_commit":"` + base + `","before_repo_set_cmd":"git reset --hard ` + base + `\ngit clean -fd \ngit checkout ` + base + ` \ngit checkout ` + fix + ` -- a_test.go"}`,
-		filepath.Join(work, "tests", fix+"-"+suitesCommit[:12]+"-"+sealVersion+".tar"): "tests"} {
+	for path, content := range map[string]string{runTools.margin: "#!/bin/sh\nexec sleep 60\n", filepath.Join(work, "docker"): "#!/bin/sh\n"} {
 		if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -315,17 +241,16 @@ func TestTaskThatIgnoresItsLimitIsATimeout(t *testing.T) {
 	nodeHosts, installHosts[benchmark.HarnessClaude] = nil, nil // looking them up needs a network
 	defer func() { nodeHosts, installHosts[benchmark.HarnessClaude] = node, claude }()
 	// The kill comes one minute after the task's own limit.
-	assignment := benchmark.Assignment{Lease: "s:0:1", Case: "one", Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -59}
+	assignment := benchmark.Assignment{Lease: "s:0:1", Case: name, Harness: benchmark.HarnessClaude, Model: "m", Effort: "high", TimeoutSeconds: -59}
 	if result := runTools.execute(context.Background(), task{assignment: assignment, key: "k", cpaURL: "http://127.0.0.1:1"}); result.Outcome != benchmark.OutcomeInvalid || result.Reason != benchmark.ReasonTimeout {
 		t.Fatalf("result = %+v", result)
 	}
-	prepared, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "tests", "config.json"))
-	if err != nil || strings.Contains(string(prepared), "git checkout") || !strings.Contains(string(prepared), "tar -xf /tests/"+hiddenTestsFile) {
-		t.Errorf("the grader does not use the saved tests: %v %s", err, prepared)
+	prepared := filepath.Join(work, "runs", "s-0-1", "suite", "cases", name)
+	if prompt, err := os.ReadFile(filepath.Join(prepared, "prompt.md")); err != nil || string(prompt) != "Add it." {
+		t.Errorf("prompt = %q, %v", prompt, err)
 	}
-	if prompt, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "suite", "cases", "one", "prompt.md")); err != nil || strings.Contains(string(prompt), fix) ||
-		!strings.Contains(string(prompt), base+"`\n**Language") {
-		t.Errorf("the prompt must keep everything but the fix's commit: %v %s", err, prompt)
+	if entries, err := os.ReadDir(filepath.Join(prepared, "tests")); err != nil || len(entries) != 1 || entries[0].Name() != "test.sh" {
+		t.Errorf("the hidden tests must stay out of the task: %v %v", entries, err)
 	}
 	if eval, err := os.ReadFile(filepath.Join(work, "runs", "s-0-1", "eval.toml")); err != nil || !strings.Contains(string(eval), "retry_count = 0\n") {
 		t.Errorf("the tool must not repeat tasks itself: %v %s", err, eval)
@@ -343,78 +268,5 @@ func TestSetKeepsItsCLIVersionsAcrossRestarts(t *testing.T) {
 	}
 	if got := runTools.loadVersions("b"); len(got) != 0 {
 		t.Errorf("a new set reuses %v", got)
-	}
-}
-
-func TestSealScriptRemovesTheFix(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the runner needs a POSIX shell")
-	}
-	repository := filepath.Join(t.TempDir(), "app")
-	shell := func(script string, env ...string) string {
-		t.Helper()
-		command := exec.Command("sh", "-c", strings.ReplaceAll(script, "/app", repository))
-		command.Env = append(append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull), env...)
-		output, err := command.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%v: %s", err, output)
-		}
-		return strings.TrimSpace(string(output))
-	}
-	commits := strings.Fields(shell(`set -e
-git init -q /app; cd /app; git config user.email a@b.c; git config user.name a
-echo 1 > code; git add code; git commit -qm base; git tag v1; git rev-parse HEAD
-echo 2 > code; git commit -qam fix; git tag v2; git rev-parse HEAD
-git update-ref refs/remotes/origin/main HEAD; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
-git remote add origin https://example.com/x; git checkout -q HEAD~1`))
-	shell(sealScript, "BASE="+commits[0], "FIX="+commits[1])
-	if got := shell("cd /app; git tag; git log --all --format=%s; git status --short"); got != "v1\nbase" {
-		t.Errorf("repository still shows %q", got)
-	}
-	if err := exec.Command("git", "-C", repository, "cat-file", "-e", commits[1]).Run(); err == nil {
-		t.Error("the fix can still be read")
-	}
-}
-
-func TestReadHiddenTestsRejectsUnknownSetup(t *testing.T) {
-	base, fix := strings.Repeat("b", 40), strings.Repeat("f", 40)
-	usual := "git reset --hard " + base + `\ngit clean -fd \ngit checkout ` + base + ` \ngit checkout ` + fix + " -- "
-	for setup, valid := range map[string]bool{
-		usual + "a_test.go b/c.json":                       true,
-		usual + "a_test.go\\nmake":                         false,
-		usual + "'tests/*.go'":                             false,
-		"git checkout " + fix + " -- a_test.go":            false,
-		strings.ReplaceAll(usual, base, fix) + "a_test.go": false,
-	} {
-		path := filepath.Join(t.TempDir(), "config.json")
-		if err := os.WriteFile(path, []byte(`{"base_commit":"`+base+`","before_repo_set_cmd":"`+setup+`"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, gotFix, files, err := readHiddenTests(path); (err == nil) != valid || valid && (gotFix != fix || files != "a_test.go b/c.json") {
-			t.Errorf("%q: fix %q, files %q, error %v", setup, gotFix, files, err)
-		}
-	}
-}
-
-func TestHangingHiddenTestsAreStopped(t *testing.T) {
-	output := t.TempDir()
-	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
-	defer stop()
-	working, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go limitGrading(working, cancel, output, time.Millisecond, time.Millisecond)
-	if working.Err() != nil {
-		t.Fatal("a task was stopped while the model still worked")
-	}
-	tests := filepath.Join(output, "instances", "one", "test")
-	if err := os.MkdirAll(tests, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tests, "test_stdout.txt"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	<-working.Done()
-	if ctx.Err() != nil {
-		t.Fatal("hanging hidden tests were not stopped")
 	}
 }

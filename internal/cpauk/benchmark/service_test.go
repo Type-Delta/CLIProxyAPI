@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -358,57 +356,33 @@ func TestFisherLowerMatchesKnownValue(t *testing.T) {
 	}
 }
 
-func TestPublicLabelMatches(t *testing.T) {
-	tests := []struct {
-		label, model, effort string
-		want                 bool
-	}{
-		{"Opus 5.6 (high)", "claude-opus-5-6", "high", true},
-		{"GPT-6.2 Sol (high)", "gpt-6.2-sol", "high", true},
-		{"GPT-6.2 Sol (high)", "gpt-6.2-sol", "xhigh", false},
-		{"Opus 5.6 (high)", "claude-opus-5-5", "high", false},
-		{"GPT-6.2 Sol (high)", "gpt-6.3-astra", "high", false},
-		{"Opus 5 (high)", "claude-opus-5-6", "high", false},
-		{"Opus 5.6", "claude-opus-5-6", "high", false},
-	}
-	for _, test := range tests {
-		if got := publicLabelMatches(test.label, Target{Model: test.model, Effort: test.effort}); got != test.want {
-			t.Errorf("%s vs %s@%s = %v", test.label, test.model, test.effort, got)
+func TestOfficialScoresOnlyMatchTheirSuite(t *testing.T) {
+	service, _, _ := newTestService(t, nil)
+	target := Target{ID: "gpt-5.6-sol@high", Model: "gpt-5.6-sol", Effort: "high"}
+	set := &Set{State: SetCompleted, SuiteRevision: "swe-bench-pro@1", Targets: []Target{target, {ID: "gpt-5.6-sol@medium", Model: "gpt-5.6-sol", Effort: "medium"}}}
+	service.doc.Sets = []*Set{set}
+	official := func(id string) *OfficialScore {
+		for _, history := range service.Results().Targets {
+			if history.Target.ID == id {
+				return history.Official
+			}
 		}
+		t.Fatalf("%s is missing", id)
+		return nil
 	}
-}
-
-type roundTripper func(*http.Request) (*http.Response, error)
-
-func (f roundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-func TestPublicFeedRespectsRequestLimit(t *testing.T) {
-	calls, status := 0, http.StatusInternalServerError
-	body := `{"trackers":[{"id":"codex","model":"GPT-6.2 Sol (high)","date":"2026-12-26","daily":{"pass_rate":0.58,"passed":29,"graded":50},"url":"javascript:alert(1)"}]}`
-	service, clock, _ := newTestService(t, nil)
-	service.options.HTTPClient = &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
-		calls++
-		if r.Header.Get("User-Agent") != publicFeedUserAgent {
-			t.Errorf("user agent = %q", r.Header.Get("User-Agent"))
-		}
-		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})}
-	service.refreshPublic(context.Background())
-	service.refreshPublic(context.Background())
-	if calls != 1 || service.Results().PublicError == "" {
-		t.Fatalf("calls = %d, error = %q", calls, service.Results().PublicError)
+	if got := official(target.ID); got != nil {
+		t.Errorf("another suite got %+v", got)
 	}
-	clock.advance(publicFeedRetry)
-	status = http.StatusOK
-	service.refreshPublic(context.Background())
-	clock.advance(publicFeedRetry)
-	service.refreshPublic(context.Background())
-	results := service.Results()
-	if calls != 2 || len(results.Public) != 1 || results.PublicError != "" || results.Public[0].URL != "" {
-		t.Fatalf("calls = %d, results = %+v", calls, results.Public)
+	set.SuiteRevision = officialSuite + "0b9fabbb63b9+sealed@4"
+	if got := official(target.ID); got == nil || got.PassRate != 0.6875 || !got.SameTasks {
+		t.Errorf("official = %+v", got)
 	}
-	if results.Targets[0].PublicLabel != "GPT-6.2 Sol (high)" || results.Targets[1].PublicLabel != "" {
-		t.Fatalf("targets = %+v", results.Targets)
+	if got := official("gpt-5.6-sol@medium"); got != nil {
+		t.Errorf("another effort got %+v", got)
+	}
+	service.doc.Sets = append(service.doc.Sets, &Set{State: SetCompleted, SuiteRevision: set.SuiteRevision, Targets: set.Targets[1:]})
+	if got := official(target.ID); got != nil {
+		t.Errorf("a target the newest run left out got %+v", got)
 	}
 }
 
