@@ -136,6 +136,12 @@ ascending.
 | `POST /v8/management/analytics/repairs` | Start repair or retry intake | JSON `kind`: `integrity_check`, `checkpoint`, `reindex`, `retry_intake`, `abandon_legacy_import` with `reason`, or `start_new_identity_epoch` with `confirmed`, `archive_path` |
 | `GET /v8/management/analytics/jobs/:job_id` | Read maintenance job state | Path `job_id` |
 | `DELETE /v8/management/analytics/jobs/:job_id` | Cancel maintenance job | Path `job_id`; 204 on success |
+| `GET /v8/management/analytics/timeline/index` | Read a compact mark for every timeline event, plus classes, kinds and since when each source has recorded | Optional RFC3339 `start`, `end`; repeatable `class`, `kind`, `severity`, `origin`, `provider`, `model`; `q`. `end_ms` is 0 for a point in time and -1 while ongoing |
+| `GET /v8/management/analytics/timeline` | List timeline events: model launches, benchmark runs, provider outages and changes to CPA | Same filters plus `order=desc\|asc`, `limit` up to 500 (default 100), `cursor` |
+| `GET /v8/management/analytics/timeline/events/:id` | Read one timeline event | Path `id` |
+| `POST /v8/management/analytics/timeline/events` | Add an event by hand | JSON `kind`, `start`, `precision` (`exact`, `day`), `severity` (`info`, `warning`, `critical`), `title`; optional `end` or `ongoing:true`, `details`, `subject` with `providers` and `models`, `links`. Only kinds with `manual:true` in the index |
+| `PUT /v8/management/analytics/timeline/events/:id` | Replace an event added by hand | Same body as POST; 409 for events CPA recorded |
+| `DELETE /v8/management/analytics/timeline/events/:id` | Delete an event added by hand | Path `id`; 204 on success, 409 for events CPA recorded |
 | `GET /v8/management/analytics/benchmarks` | Read benchmark settings, progress, runner and key state | No params |
 | `GET /v8/management/analytics/benchmarks/results` | Read scores per run, drop checks and public scores | No params |
 | `GET /v8/management/analytics/benchmarks/logs` | List task tries, newest first | Optional `set_id`, `target_id`, `result` (`pass`, `fail`, `invalid`, `running`, `retried`, `skipped`), `page`, `page_size` up to 200 |

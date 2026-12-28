@@ -288,6 +288,28 @@ when `end` is more than an hour in the past, or when the last 14 days contain
 fewer than 200 eligible attempts. `forecast_status` is `ok` when points exist
 and `insufficient_data` otherwise.
 
+### Timeline
+
+`GET /analytics/timeline/index` and `GET /analytics/timeline` read the dated record described in
+[Timeline](timeline.md). Both accept RFC3339 `start` and `end`, the repeatable filters `class`, `kind`,
+`severity`, `origin`, `provider` and `model`, and a text search `q`. Values of one filter are alternatives;
+different filters must all match. An event matches a range when any part of it falls inside. Unknown
+parameters return 400. Both responses carry an `ETag`.
+
+The index holds one mark per event in parallel arrays under `marks`: `id`, `start_ms`, `end_ms` (0 for a
+point in time, -1 while ongoing), `kind` (an index into `kinds`), `severity` (0 info, 1 warning,
+2 critical) and `date_only` (the event is known by its UTC date only). `providers` and `models` name every
+subject on record, whatever the filters. `coverage` gives the time since when each source has recorded; an empty stretch before that
+time is unknown, not quiet.
+
+The list returns whole events in pages. It adds `order` (`desc` by default), `limit` (1 to 500, default 100)
+and `cursor` from the previous page's `next_cursor`.
+
+Full-access keys can add, replace and delete events of their own at `/analytics/timeline/events` and
+`/analytics/timeline/events/<id>`. Events CPA recorded or shipped return 409. A start may lie up to a year
+ahead, and one event may take up to 32 KiB. Read-only keys can read events but get no credential name or ID, and shared analytics viewers have no
+access. The capability `timeline_v1` reports support.
+
 ### Success rates and failure filters
 
 Summary `success_rate` and the model leaderboard's `most_reliable` use

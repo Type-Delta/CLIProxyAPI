@@ -3,8 +3,10 @@
 package watcher
 
 import (
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -16,6 +18,34 @@ import (
 )
 
 var loadConfigFileFunc = config.LoadConfig
+
+type configLoadObserver struct {
+	notify func(failed bool)
+}
+
+var configLoadObservers sync.Map
+
+// ObserveConfigLoads subscribes to file reload outcomes for the given config.
+// The callback receives only the outcome and should return without blocking.
+func ObserveConfigLoads(path string, notify func(failed bool)) func() {
+	key := configLoadObserverKey(path)
+	observer := &configLoadObserver{notify: notify}
+	configLoadObservers.Store(key, observer)
+	return func() { configLoadObservers.CompareAndDelete(key, observer) }
+}
+
+func configLoadObserverKey(path string) string {
+	if absolute, err := filepath.Abs(path); err == nil {
+		return absolute
+	}
+	return filepath.Clean(path)
+}
+
+func (w *Watcher) notifyConfigLoad(failed bool) {
+	if value, found := configLoadObservers.Load(configLoadObserverKey(w.configPath)); found {
+		value.(*configLoadObserver).notify(failed)
+	}
+}
 
 func (w *Watcher) stopConfigReloadTimer() {
 	w.configReloadMu.Lock()
@@ -57,6 +87,7 @@ func (w *Watcher) reloadConfigIfChanged() {
 	data, err := config.ReadConfigFile(w.configPath)
 	if err != nil {
 		log.Errorf("failed to read config file for hash check: %v", err)
+		w.notifyConfigLoad(true)
 		return
 	}
 	if len(data) == 0 {
@@ -71,6 +102,7 @@ func (w *Watcher) reloadConfigIfChanged() {
 
 	if currentHash != "" && currentHash == newHash {
 		log.Debugf("config file content unchanged (hash match), skipping reload")
+		w.notifyConfigLoad(false)
 		return
 	}
 	log.Infof("config file changed, reloading: %s", w.configPath)
@@ -96,8 +128,11 @@ func (w *Watcher) reloadConfig() bool {
 	newConfig, errLoadConfig := loadConfigFileFunc(w.configPath)
 	if errLoadConfig != nil {
 		log.Errorf("failed to reload config: %v", errLoadConfig)
+		w.notifyConfigLoad(true)
 		return false
 	}
+
+	w.notifyConfigLoad(false)
 
 	resolvedNewAuthDir := ""
 	if w.mirroredAuthDir != "" {

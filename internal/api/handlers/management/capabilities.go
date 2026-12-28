@@ -9,9 +9,14 @@ import (
 )
 
 type managementCapabilities struct {
-	ManagementAPIVersion int                `json:"management_api_version"`
-	Analytics            model.Capabilities `json:"analytics"`
-	APIKeys              apiKeyCapabilities `json:"api_keys"`
+	ManagementAPIVersion int                   `json:"management_api_version"`
+	Analytics            analyticsCapabilities `json:"analytics"`
+	APIKeys              apiKeyCapabilities    `json:"api_keys"`
+}
+
+type analyticsCapabilities struct {
+	model.Capabilities
+	TimelineV1 bool `json:"timeline_v1"`
 }
 
 type apiKeyCapabilities struct {
@@ -33,11 +38,12 @@ func (h *Handler) GetCapabilities(c *gin.Context) {
 	h.mu.Lock()
 	capabilities.ViewerV1 = h.analyticsViewerAvailable
 	capabilities.BenchmarksV1 = h.benchmarks != nil
+	timelineAvailable := h.timeline != nil
 	h.mu.Unlock()
 	setAnalyticsNoStore(c)
 	c.JSON(http.StatusOK, managementCapabilities{
 		ManagementAPIVersion: 1,
-		Analytics:            capabilities,
+		Analytics:            analyticsCapabilities{Capabilities: capabilities, TimelineV1: timelineAvailable},
 		APIKeys: apiKeyCapabilities{
 			StructuredEntries: true, RevisionedWrites: true, KeyIDV1: true,
 		},

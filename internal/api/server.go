@@ -21,10 +21,12 @@ import (
 	"github.com/gin-gonic/gin"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/managementv8"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	codexlive "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/live"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/musecode"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/timeline"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
@@ -32,6 +34,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usagelimit"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -136,6 +139,7 @@ type Server struct {
 	analyticsDetach    coreusage.UnregisterFunc
 	analyticsSyncMu    sync.Mutex
 	analyticsSyncTail  chan struct{}
+	timeline           *timeline.Service
 	quotaHistoryCancel context.CancelFunc
 	quotaHistoryDone   chan struct{}
 
@@ -290,7 +294,12 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.requestLogger = requestLogger
 	s.loggerToggle = toggle
 
-	engine.Use(logging.GinLogrusRecovery())
+	var observeTimelinePanic func(string)
+	engine.Use(logging.GinLogrusRecovery(func(route string) {
+		if observeTimelinePanic != nil {
+			observeTimelinePanic(route)
+		}
+	}))
 	for _, mw := range optionState.extraMiddleware {
 		engine.Use(mw)
 	}
@@ -395,6 +404,13 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	if errBenchmarks := s.mgmt.EnableBenchmarks(benchmarkPath); errBenchmarks != nil {
 		log.WithError(errBenchmarks).Error("benchmarks are unavailable")
 	}
+	timelinePath := filepath.Join(filepath.Dir(analyticsModuleConfig(cfg).Path), "timeline.json")
+	if service, errTimeline := s.mgmt.EnableTimeline(timelinePath, buildinfo.Version, cfg.SourceHash); errTimeline != nil {
+		log.WithError(errTimeline).Error("timeline is unavailable")
+	} else {
+		s.timeline = service
+		observeTimelinePanic = service.RecordPanic
+	}
 	s.mgmtV8 = managementv8.NewHandler(authManager)
 	s.mgmt.SetPluginHost(optionState.pluginHost)
 	s.mgmt.SetConfigReloadHook(optionState.configReloadHook)
@@ -482,6 +498,10 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to start HTTP server: %v", errListen)
 	}
 	s.startUsageLimitPersistence()
+	if s.timeline != nil {
+		unobserve := watcher.ObserveConfigLoads(s.configFilePath, s.timeline.RecordConfigLoad)
+		defer unobserve()
+	}
 	s.startQuotaBackgroundJobs()
 	defer s.stopQuotaBackgroundJobs(context.Background())
 	defer func() {
@@ -663,6 +683,9 @@ func (s *Server) Stop(ctx context.Context) error {
 		if errClose := s.server.Close(); errClose != nil && !errors.Is(errClose, http.ErrServerClosed) && !errors.Is(errClose, net.ErrClosed) && errCloseServer == nil {
 			errCloseServer = errClose
 		}
+	}
+	if s.timeline != nil {
+		s.timeline.Stop()
 	}
 	s.closeOwnedHijacks()
 	s.requestLoggerMu.Lock()

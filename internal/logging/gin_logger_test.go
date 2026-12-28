@@ -48,17 +48,21 @@ func TestGinLogrusRecoveryHandlesRegularPanic(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	engine := gin.New()
-	engine.Use(GinLogrusRecovery())
-	engine.GET("/panic", func(c *gin.Context) {
+	var route string
+	engine.Use(GinLogrusRecovery(func(pattern string) { route = pattern }))
+	engine.GET("/panic/:id", func(c *gin.Context) {
 		panic("boom")
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+	req := httptest.NewRequest(http.MethodGet, "/panic/private-route-value", nil)
 	recorder := httptest.NewRecorder()
 
 	engine.ServeHTTP(recorder, req)
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500, got %d", recorder.Code)
+	}
+	if route != "/panic/:id" {
+		t.Fatalf("observer received %q", route)
 	}
 }
 

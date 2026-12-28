@@ -4,19 +4,20 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net/http"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -105,6 +106,8 @@ type modelsDevProvider struct {
 }
 
 type modelsDevModel struct {
+	ReleaseDate  string        `json:"release_date"`
+	Status       string        `json:"status"`
 	ID           string        `json:"id"`
 	Cost         modelsDevCost `json:"cost"`
 	Experimental struct {
@@ -248,7 +251,46 @@ func (f modelsDevFetcher) Fetch(ctx context.Context) (PricingCatalog, error) {
 		return PricingCatalog{}, fmt.Errorf("encode models.dev catalog digest: %w", err)
 	}
 	digest := sha256.Sum256(digestInput)
-	return PricingCatalog{Rules: rules, Digest: fmt.Sprintf("%x", digest[:]), Providers: providersList, BindingsDigest: catalogBindingsDigest(bindings)}, nil
+	return PricingCatalog{Rules: rules, Digest: fmt.Sprintf("%x", digest[:]), Providers: providersList, BindingsDigest: catalogBindingsDigest(bindings), ModelReleases: modelsDevReleases(providers)}, nil
+}
+
+// Read first-party release and base token prices from the same downloaded
+// catalog, independently of the operator's routing and pricing bindings.
+func modelsDevReleases(providers map[string]modelsDevProvider) []backend.ModelRelease {
+	releases := make([]backend.ModelRelease, 0)
+	// Alibaba also lists models it resells, so it comes last and the maker's entry wins.
+	made := make(map[string]string)
+	for _, vendor := range []string{"anthropic", "openai", "google", "xai", "moonshotai", "deepseek", "zai", "minimax", "mistral", "meta", "xiaomi", "alibaba"} {
+		provider, ok := providers[vendor]
+		if !ok && vendor == "meta" {
+			provider = providers["llama"]
+		}
+		for modelID, entry := range provider.Models {
+			if entry.ID != "" {
+				modelID = entry.ID
+			}
+			if maker, listed := made[strings.ToLower(modelID)]; listed && maker != vendor {
+				continue
+			}
+			made[strings.ToLower(modelID)] = vendor
+			release := backend.ModelRelease{Vendor: vendor, Model: modelID, ReleaseDate: entry.ReleaseDate, Status: entry.Status}
+			if cost, err := entry.Cost.tokenPrices(); err == nil {
+				if base, known, err := modelsDevTierPrice(cost); err == nil && known {
+					release.InputPerMillion = base.InputPerMillion
+					release.OutputPerMillion = base.OutputPerMillion
+					release.HasTokenPrices = true
+				}
+			}
+			releases = append(releases, release)
+		}
+	}
+	sort.Slice(releases, func(i, j int) bool {
+		if releases[i].Vendor != releases[j].Vendor {
+			return releases[i].Vendor < releases[j].Vendor
+		}
+		return releases[i].Model < releases[j].Model
+	})
+	return releases
 }
 
 func (f modelsDevFetcher) fetchProviders(ctx context.Context, url string) (map[string]modelsDevProvider, []byte, error) {
@@ -591,6 +633,19 @@ type pricingFlight struct {
 
 var pricingFlights sync.Map
 
+func (s *Store) pricingFetcher() backend.PricingFetcher {
+	if s.config.PricingFetcher != nil {
+		return s.config.PricingFetcher
+	}
+	return modelsDevFetcher{client: &http.Client{}, store: s}
+}
+
+// FetchModelReleases downloads the catalog for its release metadata and leaves pricing alone.
+func (s *Store) FetchModelReleases(ctx context.Context) ([]backend.ModelRelease, error) {
+	catalog, err := s.pricingFetcher().Fetch(ctx)
+	return catalog.ModelReleases, err
+}
+
 func (s *Store) RefreshPricing(ctx context.Context) (PricingRefreshResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -636,11 +691,7 @@ func (s *Store) RefreshPricing(ctx context.Context) (PricingRefreshResult, error
 	if !should(result) {
 		return result, nil
 	}
-	fetcher := s.config.PricingFetcher
-	if fetcher == nil {
-		fetcher = modelsDevFetcher{client: &http.Client{}, store: s}
-	}
-	catalog, fetchErr := fetcher.Fetch(ctx)
+	catalog, fetchErr := s.pricingFetcher().Fetch(ctx)
 	result.Attempted = true
 	if fetchErr == nil {
 		fetchErr = validateFetchedCatalog(catalog.Rules, catalog.Digest)
@@ -720,6 +771,7 @@ func (s *Store) RefreshPricing(ctx context.Context) (PricingRefreshResult, error
 		result.Err = err
 		return result, err
 	}
+	result.ModelReleases = catalog.ModelReleases
 	result.Snapshot = pricingSnapshot(s.config.PriceBook, p)
 	result.State = "fresh"
 	return result, nil

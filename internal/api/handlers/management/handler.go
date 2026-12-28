@@ -18,6 +18,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/timeline"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/storageusage"
@@ -76,6 +77,7 @@ type Handler struct {
 	analyticsViewers            *AnalyticsViewerStore
 	analyticsViewerAvailable    bool
 	benchmarks                  *benchmark.Service
+	timeline                    *timeline.Service
 	analyticsAdminLimiter       *analyticsAdminRateLimiter
 	configReloadHook            func(context.Context, *config.Config)
 	pluginStoreRegistryURL      string

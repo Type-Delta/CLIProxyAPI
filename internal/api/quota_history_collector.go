@@ -6,7 +6,7 @@ import (
 )
 
 // startQuotaBackgroundJobs runs the hourly quota history collector, the armed
-// manual-reset checker and the benchmark scheduler until stopQuotaBackgroundJobs cancels them.
+// manual-reset checker, benchmark scheduler and timeline worker until stopQuotaBackgroundJobs cancels them.
 func (s *Server) startQuotaBackgroundJobs() {
 	if s.mgmt == nil || s.quotaHistoryCancel != nil {
 		return
@@ -19,6 +19,9 @@ func (s *Server) startQuotaBackgroundJobs() {
 		var jobs sync.WaitGroup
 		jobs.Go(func() { s.mgmt.RunManualResetArmer(ctx) })
 		jobs.Go(func() { s.mgmt.RunBenchmarksLoop(ctx) })
+		if s.timeline != nil {
+			jobs.Go(func() { s.timeline.Run(ctx) })
+		}
 		s.mgmt.RunQuotaHistoryCollector(ctx)
 		jobs.Wait()
 	}()

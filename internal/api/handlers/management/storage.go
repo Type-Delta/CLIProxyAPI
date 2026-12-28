@@ -52,6 +52,8 @@ func (h *Handler) GetStorageUsage(c *gin.Context) {
 		{Path: analyticsPath, Category: "data"},
 		{Path: filepath.Join(filepath.Dir(analyticsPath), "identity.key"), Category: "data"},
 		{Path: filepath.Join(filepath.Dir(analyticsPath), "viewers.json"), Category: "data"},
+		{Path: filepath.Join(filepath.Dir(analyticsPath), "timeline.json"), Category: "data"},
+		{Path: filepath.Join(filepath.Dir(analyticsPath), "timeline-run.json"), Category: "data"},
 		{Path: h.configFilePath, Category: "data"},
 		{Path: pluginDir, Category: "data"},
 		{Path: managementasset.StaticDir(h.configFilePath), Category: "data"},

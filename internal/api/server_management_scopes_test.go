@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/timeline"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -26,12 +27,22 @@ func TestManagementScopedKeysOnlyStartupAndRouteSecurity(t *testing.T) {
 		t.Fatal("keys-only management disabled")
 	}
 	safeGET := map[string]bool{}
-	for _, path := range []string{"/observability/requests/in-flight", "/live-requests", "/live-requests/stream", "/overview", "/server/latest-version", "/server/server-id", "/observability/logs", "/observability/logs/errors", "/observability/logs/errors/:name", "/observability/logs/requests/:id", "/observability/usage/api-keys", "/session", "/capabilities", "/api-keys", "/storage", "/credentials", "/credentials/models", "/routing/model-definitions/:channel", "/routing/credentials", "/telemetry/health", "/telemetry/schema", "/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions", "/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing", "/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas", "/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query", "/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream", "/analytics/benchmarks/models", "/plugins/:id/quota"} {
+	for _, path := range []string{"/observability/requests/in-flight", "/live-requests", "/live-requests/stream", "/overview", "/server/latest-version", "/server/server-id", "/observability/logs", "/observability/logs/errors", "/observability/logs/errors/:name", "/observability/logs/requests/:id", "/observability/usage/api-keys", "/session", "/capabilities", "/api-keys", "/storage", "/credentials", "/credentials/models", "/routing/model-definitions/:channel", "/routing/credentials", "/telemetry/health", "/telemetry/schema", "/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions", "/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing", "/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas", "/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query", "/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream", "/analytics/benchmarks/models", "/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/:id", "/plugins/:id/quota"} {
 		safeGET["/v8/management"+path] = true
 	}
 	safePOST := map[string]bool{}
 	for _, path := range []string{"/analytics/query", "/analytics/exports", "/telemetry/query", "/requests/api-call", "/plugins/:id/quota", "/routing/dry-run"} {
 		safePOST["/v8/management"+path] = true
+	}
+	for _, path := range []string{"/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/test"} {
+		request := httptest.NewRequest(http.MethodGet, "/v8/management"+path, nil)
+		request.RemoteAddr = "127.0.0.1:1234"
+		request.Header.Set("Authorization", "Bearer viewer-secret")
+		response := httptest.NewRecorder()
+		s.engine.ServeHTTP(response, request)
+		if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "analytics_disabled") {
+			t.Fatalf("read-only timeline route %s returned %d %s", path, response.Code, response.Body)
+		}
 	}
 	denied := 0
 	for _, route := range s.engine.Routes() {
@@ -203,4 +214,60 @@ func TestLiveRequestsStreamEndsWhenManagementStopsServing(t *testing.T) {
 	if err != nil || strings.Contains(string(rest), "data: ") {
 		t.Fatalf("stream kept sending after management stopped: %q %v", rest, err)
 	}
+}
+
+func TestTimelineReadOnlyRoutesAndCompressedIndex(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	hash, err := bcrypt.GenerateFromPassword([]byte("viewer-secret"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{RemoteManagement: config.RemoteManagement{
+		Keys: []config.ManagementKey{{ID: "viewer", Name: "Viewer", SecretKey: string(hash), Scope: config.ManagementScopeReadOnly}},
+	}}
+	cfg.Analytics.Enabled = true
+	cfg.Analytics.Privacy.StoreCredentialID = true
+	s := newTestServerWithConfig(t, cfg)
+	t.Cleanup(func() {
+		if err := s.Stop(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	const base = "/v8/management/analytics/timeline"
+	event := timeline.Event{
+		ID: "sample", Class: timeline.ClassCPA, Kind: timeline.KindCredentialAdded, Start: time.Now().UTC(),
+		Origin: timeline.OriginAutomatic, Severity: timeline.SeverityInfo, Title: "Credential added",
+		Subject: timeline.Subject{CredentialLabel: "private-label", CredentialID: "private-id"},
+	}
+	if err := s.timeline.Journal().Put(event); err != nil {
+		t.Fatal(err)
+	}
+	get := func(path, encoding, etag string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, base+path, nil)
+		request.RemoteAddr = "127.0.0.1:1234"
+		request.Header.Set("Authorization", "Bearer viewer-secret")
+		request.Header.Set("Accept-Encoding", encoding)
+		request.Header.Set("If-None-Match", etag)
+		response := httptest.NewRecorder()
+		s.engine.ServeHTTP(response, request)
+		if response.Code != status {
+			t.Fatalf("GET %s returned %d: %s", path, response.Code, response.Body)
+		}
+		return response
+	}
+	if record := get("/events/sample", "", "", http.StatusOK); !strings.Contains(record.Body.String(), "Credential added") ||
+		strings.Contains(record.Body.String(), "private-") {
+		t.Fatalf("event privacy: %s", record.Body)
+	}
+	get("", "", "", http.StatusOK)
+	index := get("/index", "gzip, identity;q=0", "", http.StatusOK)
+	if index.Header().Get("Content-Encoding") != "gzip" || index.Header().Get("ETag") == "" {
+		t.Fatalf("timeline response headers: %v", index.Header())
+	}
+	content := compressionTestBody(t, "gzip", index.Body.Bytes())
+	if !strings.Contains(string(content), "sample") {
+		t.Fatalf("compressed index=%s", content)
+	}
+	get("/index", "gzip, identity;q=0", index.Header().Get("ETag"), http.StatusNotModified)
 }

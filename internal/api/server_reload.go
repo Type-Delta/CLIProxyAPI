@@ -278,6 +278,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		s.mgmt.SetAuthManager(s.handlers.AuthManager)
 		s.mgmt.SetPluginHost(s.pluginHost)
 	}
+	if s.timeline != nil {
+		s.timeline.ConfigChanged(oldConfigYaml, marshaledCfg, cfg.SourceHash)
+	}
 	s.refreshPluginManagementRoutes()
 
 	// Count client sources from configuration and auth store.

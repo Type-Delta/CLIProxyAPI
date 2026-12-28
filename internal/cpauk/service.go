@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -176,6 +177,8 @@ type service struct {
 	pricingCtx         context.Context
 	pricingCancel      context.CancelFunc
 	pricingWG          sync.WaitGroup
+	modelReleases      []backenddto.ModelRelease
+	modelReleasesAt    time.Time
 }
 
 // LocalStoragePath reports the active database location, including when a new
@@ -717,6 +720,10 @@ func (s *service) recordPricingRefresh(generation uint64, result backenddto.Pric
 	}
 	if result.Attempted && err == nil && result.Err == nil {
 		s.responseCacheEpoch++
+		if at := result.Snapshot.Provenance.CatalogSyncedAt; result.ModelReleases != nil && at.After(s.modelReleasesAt) {
+			s.modelReleases = slices.Clone(result.ModelReleases)
+			s.modelReleasesAt = at
+		}
 	}
 	next := pricingRefreshNextCheck(result, err, time.Now())
 	if next.IsZero() {
@@ -2061,3 +2068,81 @@ func (u unavailableMaintenance) Status(context.Context, string) (model.JobStatus
 	return model.JobStatus{}, u.err
 }
 func (u unavailableMaintenance) Cancel(context.Context, string) error { return u.err }
+
+// ProviderFailureReader is an optional raw analytics capability for incident detection.
+type ProviderFailureReader interface {
+	EarliestRawEvent(context.Context) (time.Time, error)
+	ProviderFailureBuckets(context.Context, time.Time, time.Time) ([]backenddto.FailureBucket, error)
+	ProviderErrors(context.Context, time.Time, time.Time) ([]backenddto.ProviderError, map[string]time.Time, error)
+}
+
+func (s *service) EarliestRawEvent(ctx context.Context) (result time.Time, err error) {
+	backend, err := s.backendForRead()
+	if err != nil {
+		return result, err
+	}
+	reader, ok := backend.(ProviderFailureReader)
+	if !ok {
+		return result, ErrUnavailable
+	}
+	err = recoverQuery(func() error { result, err = reader.EarliestRawEvent(ctx); return err })
+	return
+}
+
+func (s *service) ProviderFailureBuckets(ctx context.Context, start, end time.Time) (result []backenddto.FailureBucket, err error) {
+	backend, err := s.backendForRead()
+	if err != nil {
+		return nil, err
+	}
+	reader, ok := backend.(ProviderFailureReader)
+	if !ok {
+		return nil, ErrUnavailable
+	}
+	err = recoverQuery(func() error { result, err = reader.ProviderFailureBuckets(ctx, start, end); return err })
+	return
+}
+
+func (s *service) ProviderErrors(ctx context.Context, start, end time.Time) (result []backenddto.ProviderError, successes map[string]time.Time, err error) {
+	backend, err := s.backendForRead()
+	if err != nil {
+		return nil, nil, err
+	}
+	reader, ok := backend.(ProviderFailureReader)
+	if !ok {
+		return nil, nil, ErrUnavailable
+	}
+	err = recoverQuery(func() error { result, successes, err = reader.ProviderErrors(ctx, start, end); return err })
+	return
+}
+
+// ModelReleases returns the last successfully fetched first-party catalog metadata.
+func (s *service) ModelReleases() ([]backenddto.ModelRelease, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.modelReleases), s.modelReleasesAt
+}
+
+// FetchModelReleases downloads the catalog now. Prices refresh only once a day, so a server
+// with fresh prices would otherwise have no release metadata until the next refresh.
+func (s *service) FetchModelReleases(ctx context.Context) error {
+	backend, err := s.backendForRead()
+	if err != nil {
+		return err
+	}
+	reader, ok := backend.(interface {
+		FetchModelReleases(context.Context) ([]backenddto.ModelRelease, error)
+	})
+	if !ok {
+		return ErrUnavailable
+	}
+	return recoverQuery(func() error {
+		releases, err := reader.FetchModelReleases(ctx)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.modelReleases, s.modelReleasesAt = releases, time.Now().UTC()
+		return nil
+	})
+}

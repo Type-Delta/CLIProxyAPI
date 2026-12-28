@@ -35,18 +35,20 @@ func (s PricingSnapshot) Book() aggregate.PriceBook {
 }
 
 type PricingRefreshResult struct {
-	Snapshot  PricingSnapshot
-	State     string
-	Attempted bool
-	Err       error
+	ModelReleases []ModelRelease `json:"-"`
+	Snapshot      PricingSnapshot
+	State         string
+	Attempted     bool
+	Err           error
 }
 type PricingFetcher interface {
 	Fetch(context.Context) (PricingCatalog, error)
 }
 type PricingCatalog struct {
-	Rules     []aggregate.PricingRule
-	Digest    string
-	Providers []CatalogProvider
+	ModelReleases []ModelRelease
+	Rules         []aggregate.PricingRule
+	Digest        string
+	Providers     []CatalogProvider
 	// BindingsDigest identifies the catalog bindings the rules were built
 	// from so a reconfigure during an in-flight fetch still triggers a refetch.
 	BindingsDigest string
@@ -137,4 +139,29 @@ type RetentionResult struct {
 	DeletedHourlyRows int64
 	RawCheckpoint     *time.Time
 	HourlyCheckpoint  *time.Time
+}
+
+// FailureBucket counts raw attempts and classified failures for one provider
+// in a five-minute UTC interval. Models lists affected models by class.
+type FailureBucket struct {
+	Start    time.Time
+	Provider string
+	Attempts int64
+	Failures map[string]int64
+	Models   map[string][]string
+}
+
+// ProviderError is one request that a provider's server or the network failed.
+type ProviderError struct {
+	At              time.Time
+	Provider, Model string
+	// LastSuccess is the provider's latest success before it in the same range, or zero.
+	LastSuccess time.Time
+}
+
+// ModelRelease is the vendor's own models.dev record for a model.
+type ModelRelease struct {
+	Vendor, Model, ReleaseDate, Status string
+	InputPerMillion, OutputPerMillion  model.NanoUSD
+	HasTokenPrices                     bool
 }
