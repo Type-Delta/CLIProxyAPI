@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 )
@@ -85,30 +86,45 @@ func TestTaskReachesOnlyAllowedAddresses(t *testing.T) {
 		}
 		return strings.TrimSpace(string(output))
 	}
-	server := docker("run", "-d", "--rm", "--label", containerLabel+"="+directory, monitorImage, "sh", "-c", "echo from-cpa >index.html; exec httpd -f -p 8080")
-	address := docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", server)
+	serve := func(name string) string {
+		server := docker("run", "-d", "--rm", "--label", containerLabel+"="+directory, monitorImage, "sh", "-c", "echo from-"+name+" >index.html; exec httpd -f -p 8080")
+		return docker("inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", server)
+	}
+	address, packages := serve("cpa"), serve("packages")
 	// The benchmark tool starts an idle container with a published port, then asks for the port.
 	command := exec.Command(wrapper, "run", "-d", "-p", "127.0.0.1::8080", "published", "httpd", "-f", "-p", "8080")
 	command.Env = append(os.Environ(), "CPA_TASK_ID=routes", "CPA_TASK_KEY_FILE="+key, "CPA_TASK_SOURCE_IMAGE=published",
-		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:"+address, "CPA_TASK_NAMES=cpa.example", "CPA_TASK_ADDRESSES="+address)
+		"CPA_TASK_IMAGE="+monitorImage, "CPA_TASK_HOSTS=--add-host cpa.example:"+address+" --add-host packages.example:"+packages, "CPA_TASK_NAMES=cpa.example,packages.example", "CPA_TASK_ADDRESSES="+address+" "+packages)
 	command.Stderr = os.Stderr
 	container, err := command.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := strings.TrimSpace(string(container))
-	response, err := http.Get("http://" + docker("port", id, "8080"))
-	if err != nil {
-		t.Fatalf("the published port does not answer: %v", err)
+	published := func() {
+		response, errGet := (&http.Client{Timeout: 10 * time.Second}).Get("http://" + docker("port", id, "8080"))
+		if errGet != nil {
+			t.Fatalf("the published port does not answer: %v", errGet)
+		}
+		_ = response.Body.Close()
 	}
-	_ = response.Body.Close()
-	output := docker("exec", id, "sh", "-c", `cat /etc/resolv.conf /etc/hosts; ip route
+	published()
+	output := docker("exec", "--user", "root", id, "sh", "-c", `cat /etc/resolv.conf /etc/hosts; ip route
+echo "install: $(wget -T 5 -q -O - http://packages.example:8080/ 2>&1)"
 wget -T 5 -q -O - http://cpa.example:8080/ 2>&1
+echo "install again: $(wget -T 5 -q -O - http://packages.example:8080/ 2>&1)"
+echo "through CPA: $(wget -T 5 -q -O - --header 'Host: packages.example' http://cpa.example:8080/ 2>&1)"
+echo "install port: $(wget -T 5 -q -O - --header 'Host: packages.example' http://127.0.0.1:12345/ 2>&1)"
+echo "work port: $(wget -T 5 -q -O - --header 'Host: packages.example' http://127.0.0.1:12346/ 2>&1)"
+echo "again: $(wget -T 5 -q -O - http://cpa.example:8080/ 2>&1)"
 echo "by address: $(wget -T 5 -q -O - http://`+address+`:8080/ 2>&1)"
 echo "by another name: $(wget -T 5 -q -O - --header 'Host: mirror.example' http://cpa.example:8080/ 2>&1)"
+sed 's/^`+address+`\s/`+packages+` /' /etc/hosts >/tmp/hosts; cat /tmp/hosts >/etc/hosts; sleep 6
+echo "by changed hosts file: $(wget -T 5 -q -O - http://cpa.example:8080/ 2>&1)"
 echo "elsewhere: $(wget -T 5 -q -O - http://203.0.113.9/ 2>&1)"
 ip route add default via 172.17.0.1 2>&1; ping -c 1 -W 2 `+address+` 2>&1; true`)
-	for _, want := range []string{"nameserver 127.0.0.1", address + " via ", "\nfrom-cpa\n", "by address: wget", "by another name: wget", "elsewhere: wget", "not permitted", "permission denied"} {
+	published() // The benchmark tool still needs it after the first connection to CPA.
+	for _, want := range []string{"nameserver 127.0.0.1", address + " via ", "install: from-packages\n", "\nfrom-cpa\n", "install again: wget", "through CPA: wget", "install port: wget", "work port: wget", "again: from-cpa\n", "by address: wget", "by another name: wget", "by changed hosts file: wget", "elsewhere: wget", "not permitted", "permission denied"} {
 		if !strings.Contains(output, want) {
 			t.Errorf("missing %q in:\n%s", want, output)
 		}

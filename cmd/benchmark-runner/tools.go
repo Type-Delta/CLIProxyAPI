@@ -160,6 +160,12 @@ const proxyImage = "gogost/gost:3.3.3@sha256:f266f957c6e4f8d433ed23202a5745fa496
 // Inside an encrypted connection it sees only the name the connection was opened for. The
 // content network itself refuses a request for another site there (Cloudflare answers 403).
 // The read timeout is long because a model can think for minutes before CPA answers.
+//
+// The other servers are only for installing the CLI. A newer release of the task's own
+// project on npm could contain the solution, so the first connection to CPA, which comes
+// before the model can run anything, closes them for the rest of the task: from then on every
+// connection goes to a second port of the proxy that passes only CPA. The kernel keeps that
+// state, and the task has no right to reset it.
 // The task has no right to change routes or rules or to send raw packets, and it loses its
 // network if the proxy stops. GOMEMLIMIT makes the proxy free memory well before Docker would
 // stop it: buffers of a long task once filled 128 MB between two collections.
@@ -189,16 +195,21 @@ container=$(docker run ` + labels + ` --cpus ` + taskCPUs + ` --memory ` + shell
 limit() {
   proxy=$(docker run -d ` + labels + ` --platform "linux/$(docker version --format "{{.Server.Arch}}")" --memory 512m --env GOMEMLIMIT=256MiB --log-driver none --cap-add NET_ADMIN --network "container:$container" --entrypoint sh ` + proxyImage + ` -c 'cat >/tmp/proxy.yaml <<END
 services:
-- name: task
+- name: install
   addr: ":12345"
-  bypass: allowed
-  metadata: {so_mark: 114514}
-  handler: {type: red, metadata: {readTimeout: 24h, sniffing: true, sniffing.timeout: 5s, sniffing.fallback: true}}
+  bypass: install
+  metadata: &mark {so_mark: 114514}
+  handler: &handler {type: red, metadata: {readTimeout: 24h, sniffing: true, sniffing.timeout: 5s, sniffing.fallback: true}}
+  listener: {type: red}
+- name: work
+  addr: ":12346"
+  bypass: work
+  metadata: *mark
+  handler: *handler
   listener: {type: red}
 bypasses:
-- name: allowed
-  whitelist: true
-  matchers: [$1]
+- {name: install, whitelist: true, matchers: [$1]}
+- {name: work, whitelist: true, matchers: [${1%%,*}]}
 END
 exec gost -C /tmp/proxy.yaml' sh "$CPA_TASK_NAMES") &&
   docker exec "$proxy" sh -c 'set -eu
@@ -209,11 +220,26 @@ ip -6 route del default 2>/dev/null || true
 if ip route | grep -q ^default; then exit 1; fi
 nft -f - <<END
 table inet task {
-  chain names { type nat hook output priority dstnat - 1; meta mark 114514 return; fib daddr type local return; meta l4proto tcp redirect to :12345; }
-  chain others { type filter hook output priority filter; meta mark 114514 accept; fib daddr type local accept; meta l4proto != tcp reject; }
+  set working { type inet_proto; flags dynamic; }
+  chain names {
+    type nat hook output priority dstnat - 1
+    meta mark 114514 return
+    fib daddr type local return
+    ip daddr $1 meta l4proto tcp add @working { meta l4proto }
+    meta l4proto tcp meta l4proto @working redirect to :12346
+    meta l4proto tcp redirect to :12345
+  }
+  chain others {
+    type filter hook output priority filter
+    tcp dport 12345 meta l4proto @working reject
+    fib daddr type local accept
+    meta mark 114514 ip daddr != $1 meta l4proto @working reject
+    meta mark 114514 accept
+    meta l4proto != tcp reject
+  }
 }
 END
-for _ in $(seq 100); do nc -z 127.0.0.1 12345 && exit; sleep 0.1; done
+for _ in $(seq 100); do nc -z 127.0.0.1 12345 && nc -z 127.0.0.1 12346 && exit; sleep 0.1; done
 exit 1' sh $CPA_TASK_ADDRESSES
 }
 limit >&2 || { docker rm -f "$container" >&2; exit 1; }

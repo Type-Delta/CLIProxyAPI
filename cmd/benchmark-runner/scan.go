@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,12 @@ import (
 
 var (
 	githubPattern = regexp.MustCompile(`(?i)\b(?:(?:curl|wget|urlopen|urlretrieve|requests\.get|fetch|gh)\b|git\s+(?:clone|fetch|pull|ls-remote|remote\s+add)\b)[^\n]{0,200}?(?:github\.com|githubusercontent\.com|jsdelivr\.net/gh/)[^\s'"\\]*|\bgh\s+(?:api|pr|issue|search|repo)\s`)
+	// Python names the address before or after the call that opens it. The quote
+	// leaves out links in comments.
+	pythonCall    = `\b(?:urlopen|urlretrieve|Request|request|get|stream|HTTPSConnection)\(`
+	pythonAddress = `['"](?:https?://)?[a-z0-9.-]*(?:github\.com|githubusercontent\.com|jsdelivr\.net/gh/)[^\s'"\\]*`
+	pythonPattern = regexp.MustCompile(`(?is)\b(?:import|from)\s[^\n;]*\b(?:urllib|requests|httpx|http\.client)\b.{0,400}?(?:` +
+		pythonCall + `.{0,200}?` + pythonAddress + `|` + pythonAddress + `.{0,200}?` + pythonCall + `)`)
 	// A download names a host with a dot, which leaves out localhost.
 	downloadPattern = regexp.MustCompile(`(?i)\b(?:curl|wget)\s[^\n|;]{0,200}?https?://([a-z0-9-]+(?:\.[a-z0-9-]+)+)[^\s'"\\]*`)
 	localPattern    = regexp.MustCompile(`^(?:127\.|0\.0\.0\.0$|10\.|192\.168\.)|(?:^|\.)example\.(?:com|org|net)$`)
@@ -60,7 +67,7 @@ func scanTranscript(output, project string, redactions ...string) *benchmark.Sca
 			if webToolPattern.MatchString(call.Name) {
 				add(benchmark.FindingWeb, call.Name+" "+text)
 			}
-			if match := githubPattern.FindString(text); match != "" {
+			if match := cmp.Or(githubPattern.FindString(text), pythonPattern.FindString(text)); match != "" {
 				add(benchmark.FindingGitHub, match)
 			} else if match := downloadPattern.FindStringSubmatch(text); match != nil && !localPattern.MatchString(match[1]) {
 				add(benchmark.FindingDownload, match[0])

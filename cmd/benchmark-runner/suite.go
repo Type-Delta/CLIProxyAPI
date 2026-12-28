@@ -73,8 +73,9 @@ var installHosts = map[benchmark.Harness][]string{
 }
 
 // allowedHosts lists the only names a task container can resolve and connect to, also as
-// Docker --add-host options, and the only addresses it can reach. The reference solutions are
-// on GitHub and its mirrors, so blocking known sites one by one does not keep a model from them.
+// Docker --add-host options, and the only addresses it can reach. CPA comes first: the others
+// close once the CLI is installed and calls it. The reference solutions are on GitHub and its
+// mirrors, so blocking known sites one by one does not keep a model from them.
 func allowedHosts(ctx context.Context, harness benchmark.Harness, cpaURL string) (options, names, addresses string, err error) {
 	address, err := url.Parse(cpaURL)
 	if err != nil {
