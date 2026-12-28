@@ -345,6 +345,30 @@ func (s *ObjectTokenStore) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteExact removes the exact auth file path remotely and locally without
+// falling back to a sibling ".json" file when the path has no extension.
+func (s *ObjectTokenStore) DeleteExact(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("object store: id is empty")
+	}
+	path, err := s.resolveExactDeletePath(id)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err = s.deleteAuthObject(ctx, path); err != nil {
+		return err
+	}
+	if err = os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("object store: delete auth file: %w", err)
+	}
+	return nil
+}
+
 // PersistAuthFiles uploads the provided auth files to the object storage backend.
 func (s *ObjectTokenStore) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {
 	if len(paths) == 0 {
@@ -635,22 +659,27 @@ func (s *ObjectTokenStore) resolveAuthPath(auth *cliproxyauth.Auth) (string, err
 	return filepath.Join(s.authDir, fileName), nil
 }
 
-func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
+func (s *ObjectTokenStore) resolveExactDeletePath(id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return "", fmt.Errorf("object store: id is empty")
 	}
-	var exactPath string
 	if filepath.IsAbs(id) {
-		exactPath = id
-	} else {
-		// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
-		// Normalize separators and guard against path traversal.
-		clean := filepath.Clean(filepath.FromSlash(id))
-		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-			return "", fmt.Errorf("object store: invalid auth identifier %s", id)
-		}
-		exactPath = filepath.Join(s.authDir, clean)
+		return id, nil
+	}
+	// Treat any non-absolute id (including nested like "team/foo") as relative to the mirror authDir.
+	// Normalize separators and guard against path traversal.
+	clean := filepath.Clean(filepath.FromSlash(id))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("object store: invalid auth identifier %s", id)
+	}
+	return filepath.Join(s.authDir, clean), nil
+}
+
+func (s *ObjectTokenStore) resolveDeletePath(id string) (string, error) {
+	exactPath, err := s.resolveExactDeletePath(id)
+	if err != nil {
+		return "", err
 	}
 	fallbackJSONPath := cliproxyauth.EnsureAuthJSONFileName(exactPath)
 	if cliproxyauth.AuthFileExistsNotDir(exactPath) || fallbackJSONPath == "" || fallbackJSONPath == exactPath {

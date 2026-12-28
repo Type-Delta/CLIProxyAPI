@@ -1479,6 +1479,15 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "wait"})
 		return
 	}
+	if session.OpenDesign != nil {
+		c.JSON(http.StatusOK, gin.H{
+			"status":     "select_workspace",
+			"email":      session.OpenDesign.Email,
+			"name":       session.OpenDesign.Name,
+			"workspaces": session.OpenDesign.Workspaces,
+		})
+		return
+	}
 	provider := session.Provider
 	isPlugin := session.Source == oauthSessionSourcePlugin
 	metadata := session.Metadata

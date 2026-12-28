@@ -66,6 +66,9 @@ func (s *Service) opendesignModelsForAuth(ctx context.Context, cfg *config.Confi
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
+	if workspaceID := openDesignString(auth, "workspace_id"); workspaceID != "" {
+		req.Header.Set("x-vela-workspace-id", workspaceID)
+	}
 	client := helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 0)
 	resp, err := client.Do(req)
 	if err != nil {

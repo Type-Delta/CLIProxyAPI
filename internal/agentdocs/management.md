@@ -202,7 +202,8 @@ Both live-request endpoints include `session` when known, the first eight hex ch
 | `POST /v8/management/oauth/auth-url` | Start built-in or plugin OAuth | JSON provider and login options; supports targeted recovery using `name` or `auth_index` and optional `verify` |
 | `POST /v8/management/oauth/siwc/bind` | Bind SIWC to an existing Codex OAuth credential | JSON `name`; standalone mode and local file-backed credentials required |
 | `GET /v8/management/oauth/siwc/status` | Read local SIWC credential status | Query `name` or `auth_index`; returns `status`: `off`, `valid`, or `invalid`; no refresh or inference request |
-| `GET /v8/management/oauth/status` | Poll OAuth exchange and persistence | Query `state`; `status`: `wait`, `ok`, `error` |
+| `GET /v8/management/oauth/status` | Poll OAuth exchange and persistence | Query `state`; `status`: `wait`, `ok`, `error`, or `select_workspace` (OpenDesign returns eligible `workspaces`, `email`, `name` for confirmation) |
+| `POST /v8/management/oauth/opendesign/confirm` | Confirm selected OpenDesign workspaces for a pending login | JSON `state`, `workspace_ids`; saves one credential per selected workspace and completes the session |
 | `DELETE /v8/management/oauth/session` | Cancel pending OAuth session | Query `state` |
 | `GET /v8/management/oauth/callback` | Submit OAuth callback without management key | Query `state`, `code` or `error`, optional `provider` |
 | `POST /v8/management/oauth/callback` | Submit OAuth callback without management key | JSON `state`, `code` or `error`, optional `provider`; alternatively `redirect_url` |

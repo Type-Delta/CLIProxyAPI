@@ -502,6 +502,37 @@ func (s *GitTokenStore) Delete(_ context.Context, id string) error {
 	return nil
 }
 
+// DeleteExact removes the exact auth file path without falling back to a
+// sibling ".json" file when the path has no extension.
+func (s *GitTokenStore) DeleteExact(_ context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("auth filestore: id is empty")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureRepositoryLocked(); err != nil {
+		return err
+	}
+	exactPath, _, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
+	if err != nil {
+		return fmt.Errorf("auth filestore: %w", err)
+	}
+	rel, errRel := s.relativeToRepo(exactPath)
+	if errRel != nil {
+		return errRel
+	}
+	if err = os.Remove(exactPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("auth filestore: delete failed: %w", err)
+	}
+	if errCommit := s.commitAndPushLocked(fmt.Sprintf("Delete auth %s", id), rel); errCommit != nil {
+		return errCommit
+	}
+	return nil
+}
+
 // PersistAuthFiles commits and pushes the provided paths to the remote repository.
 // It no-ops when the store is not fully configured or when there are no paths.
 func (s *GitTokenStore) PersistAuthFiles(_ context.Context, message string, paths ...string) error {

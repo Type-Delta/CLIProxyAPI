@@ -481,6 +481,34 @@ func (s *PostgresStore) Delete(ctx context.Context, id string) error {
 	return s.deleteAuthRecord(ctx, fallbackRelID)
 }
 
+// DeleteExact removes the exact auth file path and its database record without
+// falling back to a sibling ".json" file when the path has no extension.
+func (s *PostgresStore) DeleteExact(ctx context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("postgres store: id is empty")
+	}
+	exactPath, _, err := cliproxyauth.ResolveDeleteAuthPath(id, s.authDir, false)
+	if err != nil {
+		return fmt.Errorf("postgres store: %w", err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	relID, errRel := s.relativeAuthID(exactPath)
+	if errRel != nil {
+		return errRel
+	}
+	if errDel := s.deleteAuthRecord(ctx, relID); errDel != nil {
+		return errDel
+	}
+	if errRemove := os.Remove(exactPath); errRemove != nil && !errors.Is(errRemove, fs.ErrNotExist) {
+		return fmt.Errorf("postgres store: delete auth file: %w", errRemove)
+	}
+	return nil
+}
+
 // PersistAuthFiles stores the provided auth file changes in PostgreSQL.
 func (s *PostgresStore) PersistAuthFiles(ctx context.Context, _ string, paths ...string) error {
 	if len(paths) == 0 {

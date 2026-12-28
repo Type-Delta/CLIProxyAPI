@@ -4,14 +4,18 @@ package opendesign
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -56,8 +60,37 @@ type DeviceToken struct {
 type Workspace struct {
 	WorkspaceID            string `json:"workspaceId"`
 	WorkspaceName          string `json:"workspaceName"`
+	WorkspaceType          string `json:"workspaceType"`
 	PlanID                 string `json:"planId"`
 	PersonalMembershipTier string `json:"personalMembershipTier"`
+	IsDefault              bool   `json:"isDefault"`
+	Role                   string `json:"role"`
+}
+type WorkspaceSummary struct {
+	WorkspaceID    string `json:"workspaceId"`
+	WorkspaceName  string `json:"workspaceName"`
+	WorkspaceType  string `json:"workspaceType"`
+	Role           string `json:"role"`
+	MemberStatus   string `json:"memberStatus"`
+	LifecycleState string `json:"lifecycleState"`
+	IsDefault      bool   `json:"isDefault"`
+	MemberCount    int    `json:"memberCount"`
+}
+type workspaceListResponse struct {
+	Items []WorkspaceSummary `json:"items"`
+}
+type EligibleWorkspace struct {
+	WorkspaceID   string     `json:"workspace_id"`
+	WorkspaceName string     `json:"workspace_name"`
+	WorkspaceType string     `json:"workspace_type,omitempty"`
+	IsDefault     bool       `json:"is_default,omitempty"`
+	Role          string     `json:"role,omitempty"`
+	Eligible      bool       `json:"eligible"`
+	Funding       string     `json:"funding,omitempty"`
+	FundingCheck  string     `json:"funding_check,omitempty"`
+	Tier          string     `json:"tier,omitempty"`
+	BalanceUSD    string     `json:"balance_usd,omitempty"`
+	Windows       []QuotaBar `json:"windows,omitempty"`
 }
 type Me struct {
 	ID         string `json:"id"`
@@ -213,6 +246,14 @@ func (c *Client) CurrentWorkspace(ctx context.Context, controlKey string) (*Work
 	err := c.request(ctx, http.MethodGet, c.endpoint("workspaces/current"), controlKey, nil, &out)
 	return &out, err
 }
+func (c *Client) ListWorkspaces(ctx context.Context, controlKey string) ([]WorkspaceSummary, error) {
+	var out workspaceListResponse
+	err := c.request(ctx, http.MethodGet, c.endpoint("workspaces"), controlKey, nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	return out.Items, nil
+}
 func (c *Client) Me(ctx context.Context, controlKey string) (*Me, error) {
 	var out Me
 	err := c.request(ctx, http.MethodGet, c.endpoint("me"), controlKey, nil, &out)
@@ -250,9 +291,12 @@ func (c *Client) Preflight(ctx context.Context, controlKey, workspaceID string) 
 }
 
 type Preflight struct {
-	WorkspaceID string     `json:"workspaceId"`
-	BalanceUSD  string     `json:"balanceUsd"`
-	CodingPlan  CodingPlan `json:"codingPlan"`
+	WorkspaceID  string     `json:"workspaceId"`
+	BalanceUSD   string     `json:"balanceUsd"`
+	Funding      string     `json:"funding"`
+	FundingCheck string     `json:"fundingCheck"`
+	BillingMode  string     `json:"billingMode"`
+	CodingPlan   CodingPlan `json:"codingPlan"`
 }
 type CodingPlan struct {
 	Eligible bool              `json:"eligible"`
@@ -267,11 +311,188 @@ type PreflightWindow struct {
 	ResetsAt         time.Time `json:"resetsAt"`
 }
 type QuotaBar struct {
-	ID               string
-	RemainingPercent float64
-	ResetAt          time.Time
-	Used             int64
-	Limit            int64
+	ID               string    `json:"id"`
+	RemainingPercent float64   `json:"remaining_percent"`
+	ResetAt          time.Time `json:"resets_at"`
+	Used             int64     `json:"used_credits"`
+	Limit            int64     `json:"limit_credits"`
+}
+
+// IsEligible reports whether a workspace can fund inference via a coding plan
+// or an available pay-as-you-go positive USD balance.
+func (p *Preflight) IsEligible() bool {
+	if p == nil {
+		return false
+	}
+	if p.CodingPlan.Eligible {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(p.FundingCheck), "available") {
+		if bal, err := strconv.ParseFloat(strings.TrimSpace(p.BalanceUSD), 64); err == nil && !math.IsNaN(bal) && !math.IsInf(bal, 0) && bal > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// DiscoverEligibleWorkspaces lists all workspaces accessible by controlKey,
+// probes each unique active workspace's billing preflight, and returns the
+// eligible ones (coding plan or positive available USD balance) in a stable
+// display order. Any preflight failure returns an error so eligible workspaces
+// are not silently omitted.
+func (c *Client) DiscoverEligibleWorkspaces(ctx context.Context, controlKey string) ([]EligibleWorkspace, error) {
+	items, err := c.ListWorkspaces(ctx, controlKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	unique := make([]WorkspaceSummary, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		wsID := strings.TrimSpace(item.WorkspaceID)
+		if wsID == "" {
+			continue
+		}
+		if item.LifecycleState != "" && !strings.EqualFold(strings.TrimSpace(item.LifecycleState), "active") {
+			continue
+		}
+		if _, dup := seen[wsID]; dup {
+			continue
+		}
+		seen[wsID] = struct{}{}
+		item.WorkspaceID = wsID
+		unique = append(unique, item)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	type probeResult struct {
+		ws  EligibleWorkspace
+		ok  bool
+		err error
+	}
+	results := make([]probeResult, len(unique))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for i, item := range unique {
+		wg.Add(1)
+		go func(idx int, summary WorkspaceSummary) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = probeResult{err: ctx.Err()}
+				return
+			}
+			pf, errPF := c.Preflight(ctx, controlKey, summary.WorkspaceID)
+			if errPF != nil {
+				results[idx] = probeResult{err: fmt.Errorf("preflight workspace %s: %w", summary.WorkspaceID, errPF)}
+				return
+			}
+			if pf == nil || !pf.IsEligible() {
+				return
+			}
+			bars, _ := pf.Bars()
+			tier := strings.TrimSpace(pf.CodingPlan.Tier)
+			funding := strings.TrimSpace(pf.Funding)
+			if funding == "" {
+				if pf.CodingPlan.Eligible {
+					funding = "coding_plan"
+				} else {
+					funding = "gateway"
+				}
+			}
+			results[idx] = probeResult{
+				ok: true,
+				ws: EligibleWorkspace{
+					WorkspaceID:   summary.WorkspaceID,
+					WorkspaceName: strings.TrimSpace(summary.WorkspaceName),
+					WorkspaceType: strings.TrimSpace(summary.WorkspaceType),
+					IsDefault:     summary.IsDefault,
+					Role:          strings.TrimSpace(summary.Role),
+					Eligible:      true,
+					Funding:       funding,
+					FundingCheck:  strings.TrimSpace(pf.FundingCheck),
+					Tier:          tier,
+					BalanceUSD:    strings.TrimSpace(pf.BalanceUSD),
+					Windows:       bars,
+				},
+			}
+		}(i, item)
+	}
+	wg.Wait()
+	if errCtx := ctx.Err(); errCtx != nil {
+		return nil, errCtx
+	}
+	out := make([]EligibleWorkspace, 0, len(unique))
+	for _, r := range results {
+		if r.err != nil {
+			return nil, r.err
+		}
+		if r.ok {
+			out = append(out, r.ws)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		// Coding plan workspaces first, then gateway USD balance, then default workspace, then name/ID.
+		iPlan := out[i].Tier != ""
+		jPlan := out[j].Tier != ""
+		if iPlan != jPlan {
+			return iPlan
+		}
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		iName := strings.ToLower(out[i].WorkspaceName)
+		jName := strings.ToLower(out[j].WorkspaceName)
+		if iName != jName {
+			return iName < jName
+		}
+		return out[i].WorkspaceID < out[j].WorkspaceID
+	})
+	return out, nil
+}
+
+// CredentialFileName returns a collision-resistant credential filename scoped
+// to both the account identifier (email or user ID) and workspace ID.
+func CredentialFileName(account, workspaceID string) string {
+	trimmedAccount := strings.TrimSpace(account)
+	trimmedWS := strings.TrimSpace(workspaceID)
+	replacedAccount := strings.NewReplacer("@", "_at_", "/", "_", "\\", "_", " ", "_").Replace(trimmedAccount)
+	safeAccount := sanitizeFileToken(replacedAccount)
+	safeWS := sanitizeFileToken(trimmedWS)
+	sum := sha256.Sum256([]byte(strings.ToLower(trimmedAccount) + "\x00" + trimmedWS))
+	hash := hex.EncodeToString(sum[:4])
+	switch {
+	case safeAccount != "" && safeWS != "":
+		return "opendesign-" + safeAccount + "-" + safeWS + "-" + hash + ".json"
+	case safeWS != "":
+		return "opendesign-" + safeWS + "-" + hash + ".json"
+	case safeAccount != "":
+		return "opendesign-" + safeAccount + "-" + hash + ".json"
+	default:
+		return "opendesign-" + hash + ".json"
+	}
+}
+
+func sanitizeFileToken(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return strings.Trim(b.String(), "._")
 }
 
 func (p *Preflight) Bars() ([]QuotaBar, error) {

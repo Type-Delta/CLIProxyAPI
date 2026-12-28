@@ -84,6 +84,7 @@ func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxya
 	}
 	util.ApplyCustomHeadersFromAttrs(req, attrs)
 	applyOpenAICompatOpenCodeSessionHeader(req.Context(), req, auth, nil, e.provider, nil)
+	applyOpenAICompatOpenDesignWorkspaceHeader(req, auth, e.provider)
 	return nil
 }
 
@@ -126,6 +127,7 @@ var openAICompatBlockedForwardHeaders = map[string]struct{}{
 	"X-Client-Ip":         {},
 	"X-Goog-Api-Key":      {},
 	"X-Real-Ip":           {},
+	"X-Vela-Workspace-Id": {},
 }
 
 // applyOpenAICompatRequestHeaders forwards client request headers that are not
@@ -174,6 +176,51 @@ func applyOpenAICompatOpenCodeSessionHeader(ctx context.Context, r *http.Request
 
 func isOpenCodeGoRequest(auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string) bool {
 	return cliproxyauth.QuotaRecoveryProviderForAuth(auth) == "opencode-go" || helps.IsOpenCodeGoProvider(compat, provider)
+}
+
+// applyOpenAICompatOpenDesignWorkspaceHeader sets x-vela-workspace-id on
+// OpenDesign inference requests so upstream bills the credential's workspace
+// instead of falling back to the account's default workspace.
+func applyOpenAICompatOpenDesignWorkspaceHeader(r *http.Request, auth *cliproxyauth.Auth, provider string) {
+	if r == nil || !isOpenDesignRequest(auth, provider) {
+		return
+	}
+	// Strip any caller-supplied workspace header (including non-canonical map keys)
+	// before applying the credential's workspace.
+	for k := range r.Header {
+		if strings.EqualFold(k, "x-vela-workspace-id") {
+			delete(r.Header, k)
+		}
+	}
+	workspaceID := openDesignWorkspaceID(auth)
+	if workspaceID == "" {
+		return
+	}
+	r.Header.Set("x-vela-workspace-id", workspaceID)
+}
+
+func isOpenDesignRequest(auth *cliproxyauth.Auth, provider string) bool {
+	if strings.EqualFold(strings.TrimSpace(provider), "opendesign") {
+		return true
+	}
+	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign")
+}
+
+func openDesignWorkspaceID(auth *cliproxyauth.Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if auth.Attributes != nil {
+		if v := strings.TrimSpace(auth.Attributes["workspace_id"]); v != "" {
+			return v
+		}
+	}
+	if auth.Metadata != nil {
+		if v, ok := auth.Metadata["workspace_id"].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func openAICompatConnectionScopedHeaders(headers http.Header) map[string]struct{} {
@@ -291,6 +338,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	}
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, "application/json", attrs, opts.Headers)
 	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, compat, e.Identifier(), opts.Metadata, req.Metadata)
+	applyOpenAICompatOpenDesignWorkspaceHeader(httpReq, auth, e.Identifier())
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -395,6 +443,7 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	}
 	applyOpenAICompatRequestHeaders(httpReq, apiKey, contentType, attrs, opts.Headers)
 	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, e.resolveCompatConfig(auth, req), e.Identifier(), opts.Metadata, req.Metadata)
+	applyOpenAICompatOpenDesignWorkspaceHeader(httpReq, auth, e.Identifier())
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -542,6 +591,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
 	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, compat, e.Identifier(), opts.Metadata, req.Metadata)
+	applyOpenAICompatOpenDesignWorkspaceHeader(httpReq, auth, e.Identifier())
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -860,6 +910,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
 	applyOpenAICompatOpenCodeSessionHeader(ctx, httpReq, auth, e.resolveCompatConfig(auth, req), e.Identifier(), opts.Metadata, req.Metadata)
+	applyOpenAICompatOpenDesignWorkspaceHeader(httpReq, auth, e.Identifier())
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID

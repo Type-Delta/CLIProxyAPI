@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	opendesign "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/opendesign"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -46,6 +47,7 @@ type oauthRecoveryTarget struct {
 	Email            string
 	AccountID        string
 	OrganizationID   string
+	WorkspaceID      string
 	VerifyAfterLogin bool
 	VerifyModel      string
 }
@@ -57,6 +59,7 @@ type oauthSession struct {
 	ProxyURL        string
 	Metadata        map[string]any
 	SIWC            *siwcBindSession
+	OpenDesign      *openDesignPendingSelection
 	Target          *oauthRecoveryTarget
 	AuthID          string
 	SavedGrantHash  string
@@ -104,6 +107,7 @@ func (s *oauthSessionStore) purgeExpiredLocked(now time.Time) {
 			if session.SIWC != nil {
 				session.SIWC.cancel()
 			}
+			session.OpenDesign = nil
 			delete(s.sessions, state)
 		}
 	}
@@ -192,6 +196,7 @@ func (s *oauthSessionStore) SetError(state, message string) {
 	}
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
+	session.OpenDesign = nil
 	session.SIWCCommitting = false
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
@@ -218,6 +223,7 @@ func (s *oauthSessionStore) FailCommit(state, message string) {
 	}
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
+	session.OpenDesign = nil
 	session.Committing = false
 	session.SIWCCommitting = false
 	session.ExpiresAt = now.Add(s.ttl)
@@ -254,6 +260,7 @@ func (s *oauthSessionStore) FailPendingPoll(state, message string) (errStatus st
 	}
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
+	session.OpenDesign = nil
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
 	return session.Status, false, false, true
@@ -286,6 +293,7 @@ func (s *oauthSessionStore) CompleteWithOutcome(state, authID, savedGrantHash st
 	session.Status = ""
 	session.ProxyURL = ""
 	session.Metadata = nil
+	session.OpenDesign = nil
 	session.AuthID = authID
 	session.SavedGrantHash = strings.TrimSpace(savedGrantHash)
 	session.Saved = saved
@@ -368,6 +376,7 @@ func (s *oauthSessionStore) CompleteProvider(provider string, source string) int
 			session.Status = ""
 			session.ProxyURL = ""
 			session.Metadata = nil
+			session.OpenDesign = nil
 			session.Committing = false
 			session.SIWCCommitting = false
 			session.Completed = true
@@ -465,8 +474,56 @@ func (s *oauthSessionStore) Cancel(state string) bool {
 		session.SIWC.cancel()
 		session.SIWC.pkce = nil
 	}
+	session.OpenDesign = nil
 	delete(s.sessions, state)
 	return true
+}
+
+func (s *oauthSessionStore) SetOpenDesignSelection(state string, sel *openDesignPendingSelection) bool {
+	state = strings.TrimSpace(state)
+	if state == "" || sel == nil {
+		return false
+	}
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok || session.Completed || session.Status != "" || session.Committing || session.SIWCCommitting {
+		return false
+	}
+	if !strings.EqualFold(session.Provider, opendesign.Provider) {
+		return false
+	}
+	expiresAt := now.Add(s.ttl)
+	session.OpenDesign = sel
+	session.ExpiresAt = expiresAt
+	s.sessions[state] = session
+	ttl := s.ttl
+	time.AfterFunc(ttl, func() {
+		s.clearExpiredOpenDesignSelection(state, expiresAt)
+	})
+	return true
+}
+
+func (s *oauthSessionStore) clearExpiredOpenDesignSelection(state string, expectedExpiry time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[state]
+	if !ok || session.OpenDesign == nil || session.Committing || session.SIWCCommitting {
+		return
+	}
+	if !session.ExpiresAt.Equal(expectedExpiry) {
+		return
+	}
+	session.OpenDesign = nil
+	delete(s.sessions, state)
+}
+
+func SetOAuthSessionOpenDesignSelection(state string, sel *openDesignPendingSelection) bool {
+	return oauthSessions.SetOpenDesignSelection(state, sel)
 }
 
 func cloneOAuthSessionMetadata(in map[string]any) map[string]any {

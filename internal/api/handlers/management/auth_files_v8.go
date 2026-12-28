@@ -393,6 +393,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 			Email:            targetEmail,
 			AccountID:        targetAccountID,
 			OrganizationID:   targetOrgID,
+			WorkspaceID:      openDesignAuthField(effectiveTargetAuth, "workspace_id"),
 			VerifyAfterLogin: verifyAfterLogin,
 			VerifyModel:      verifyModel,
 		})

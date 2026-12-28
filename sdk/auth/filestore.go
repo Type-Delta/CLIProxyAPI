@@ -284,6 +284,23 @@ func (s *FileTokenStore) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteExact removes the exact auth file path without falling back to a
+// sibling ".json" file when the path has no extension.
+func (s *FileTokenStore) DeleteExact(_ context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("auth filestore: id is empty")
+	}
+	exactPath, _, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
+	if err != nil {
+		return fmt.Errorf("auth filestore: %w", err)
+	}
+	if err = os.Remove(exactPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("auth filestore: delete failed: %w", err)
+	}
+	return nil
+}
+
 func (s *FileTokenStore) resolveDeletePath(id string) (string, error) {
 	exactPath, fallbackJSONPath, err := cliproxyauth.ResolveDeleteAuthPath(id, s.baseDirSnapshot(), false)
 	if err != nil {
