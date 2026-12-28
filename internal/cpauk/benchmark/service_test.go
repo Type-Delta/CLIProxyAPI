@@ -18,7 +18,7 @@ func (c *fakeClock) advance(d time.Duration) { c.now = c.now.Add(d) }
 
 func testSettings() Settings {
 	settings := defaultSettings()
-	settings.TaskCount, settings.Repeats, settings.Concurrency = 2, 1, 2
+	settings.Repeats, settings.Concurrency = 1, 2
 	settings.Models = []ModelEntry{
 		{Model: "gpt-6.2-sol", Providers: []string{"codex"}, Efforts: []string{"high"}, Scheduled: true},
 		{Model: "claude-opus-5-6", Efforts: []string{"high"}},
@@ -42,7 +42,7 @@ func newTestService(t *testing.T, usage UsageReader) (*Service, *fakeClock, stri
 
 func poll(t *testing.T, service *Service, setID string, running []string, slots int) PollResponse {
 	t.Helper()
-	response, err := service.Poll(context.Background(), PollRequest{Host: "box", Version: "1", SuiteRevision: "rev", Cases: []string{"a", "b", "c"},
+	response, err := service.Poll(context.Background(), PollRequest{Host: "box", Version: "1", SuiteRevision: "rev", Cases: []string{"a", "b"},
 		SetID: setID, Running: running, FreeSlots: slots})
 	if err != nil {
 		t.Fatal(err)
@@ -421,7 +421,6 @@ func TestSettingsValidation(t *testing.T) {
 		"interval":    func(s *Settings) { s.IntervalDays = 0 },
 		"time":        func(s *Settings) { s.StartTime = "25:00" },
 		"zone":        func(s *Settings) { s.TimeZone = "Mars/Base" },
-		"tasks":       func(s *Settings) { s.TaskCount = 51 },
 		"concurrency": func(s *Settings) { s.Concurrency = 9 },
 		"headroom":    func(s *Settings) { s.TaskHeadroomMB = 16385 },
 		"cost":        func(s *Settings) { s.MaxCostUSD = math.NaN() },

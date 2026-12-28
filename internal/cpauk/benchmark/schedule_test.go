@@ -55,7 +55,7 @@ func entry(model string, efforts ...string) ModelEntry {
 // poll sends one heartbeat and returns the models that started.
 func (b *bench) poll() []string {
 	b.Helper()
-	request := PollRequest{Host: "box", Version: "1", SuiteRevision: "rev", Cases: []string{"a", "b", "c"},
+	request := PollRequest{Host: "box", Version: "1", SuiteRevision: "rev", Cases: []string{"a", "b"},
 		SetID: b.setID, Running: b.running, FreeSlots: 8 - len(b.running), MeasuresResources: b.measure, ResourceError: b.failing}
 	if b.measure && b.failing == "" {
 		sample := &ResourceSample{Host: b.host, Docker: b.docker}

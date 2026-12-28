@@ -592,9 +592,7 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 		}
 	}
 	settings, now := s.doc.Settings, s.options.Now().UTC()
-	// The suite's order is fixed and already mixes its repositories, so the
-	// first N tasks give every set the same comparable subset.
-	cases := s.doc.Runner.Cases[:min(settings.TaskCount, len(s.doc.Runner.Cases))]
+	cases := s.doc.Runner.Cases
 	set := &Set{ID: now.Format(setIDLayout), Trigger: trigger, State: SetRunning, StartedAt: now,
 		SuiteRevision: s.doc.Runner.SuiteRevision, TaskCount: len(cases), Repeats: settings.Repeats,
 		Concurrency: settings.Concurrency, Excluded: slices.Clone(settings.ExcludedCredentials),

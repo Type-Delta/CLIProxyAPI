@@ -125,9 +125,8 @@ type Settings struct {
 	// StartTime is the local HH:MM a scheduled set starts at.
 	StartTime string `json:"start_time"`
 	TimeZone  string `json:"time_zone"`
-	// TaskCount tasks run Repeats times each for every target.
-	TaskCount int `json:"task_count"`
-	Repeats   int `json:"repeats"`
+	// Repeats is how often each target tries every task the runner has.
+	Repeats int `json:"repeats"`
 	// Concurrency is the most tasks that may run at once. Fewer run while the
 	// runner's machine is busy or short of memory.
 	Concurrency int `json:"concurrency"`
@@ -141,12 +140,9 @@ type Settings struct {
 	MaxCostUSD float64 `json:"max_cost_usd"`
 }
 
-// MaxTaskCount limits how many tasks of the suite a run may use.
-const MaxTaskCount = 50
-
 func defaultSettings() Settings {
 	return Settings{Models: []ModelEntry{}, IntervalDays: 7, StartTime: "02:00", TimeZone: "UTC",
-		TaskCount: 8, Repeats: 3, Concurrency: 2, TaskHeadroomMB: 2048, ExcludedCredentials: []string{}, DropPercent: 30}
+		Repeats: 1, Concurrency: 2, TaskHeadroomMB: 2048, ExcludedCredentials: []string{}, DropPercent: 30}
 }
 
 func (s *Settings) normalize() error {
@@ -176,9 +172,6 @@ func (s *Settings) normalize() error {
 	}
 	if _, err := time.LoadLocation(s.TimeZone); err != nil {
 		return fmt.Errorf("unknown time zone %q", s.TimeZone)
-	}
-	if s.TaskCount < 1 || s.TaskCount > MaxTaskCount {
-		return fmt.Errorf("task_count must be between 1 and %d", MaxTaskCount)
 	}
 	if s.Repeats < 1 || s.Repeats > 10 {
 		return fmt.Errorf("repeats must be between 1 and 10")

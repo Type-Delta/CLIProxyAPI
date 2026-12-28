@@ -10,7 +10,7 @@ The tasks are 20 of the 113 in [DeepSWE v1.1](https://github.com/datacurve-ai/de
 
 The model works in a container that never holds the hidden tests. When it finishes, the runner takes the changes it committed, applies them to a fresh copy of the task without a network and runs the suite's own grader there. Work the model did not commit does not count; every prompt asks for a commit. A task container can look up only CPA and the servers its CLI is installed from, and a proxy checks the address and host name of each connection, so GitHub, its mirrors and package registries such as PyPI are out of reach by name and by IP address. Web search and page fetching are off: Codex CLI and Claude Code by their own settings, while Antigravity CLI cannot open pages and CPA refuses its searches, because it has no setting for them. CPA refuses declared search and page tools in requests made with the benchmark key, and the key works only on the endpoints these CLIs use. This covers what the CLIs send, not every request a model could write by hand with its key. A model may also remember a public fix from training, so this makes copying hard, not impossible. Some tasks are left out because their tests need something the prompt does not mention or rules out.
 
-One **run** covers every selected model. Each model does the same first N tasks of the suite, and each task is tried several times. A model can run at several efforts, and each effort does the full set of tasks and keeps its own history. You can limit a model to some providers or let CPA choose. Changing the providers starts a new history.
+One **run** covers every selected model. Each model does every task in the runner's list, and **tries per task** sets how often. The number of tasks is not a setting, because each task has to be checked before it can be trusted; [Change the tasks](#change-the-tasks) explains how. A model can run at several efforts, and each effort does the full set of tasks and keeps its own history. You can limit a model to some providers or let CPA choose. Changing the providers starts a new history.
 
 ## What runs when
 
@@ -69,7 +69,59 @@ The runner replaces its own file, so it needs write access to the directory it i
 - **Flagged.** After each task the runner searches the model's tool calls for signs that it looked for a published solution: GitHub or a mirror, the project's own package, another website or a web tool. Logs marks such a try and shows the first match of each kind. Most are attempts that failed because the server is out of reach. A flag never changes the score. Tries without a readable transcript are listed as not checked.
 - **Drop check.** CPA pools the last two runs and compares them with all earlier ones that used the same tasks. It reports a drop when a one-sided Fisher exact test gives p < 0.05 and the pass rate fell by at least the configured limit. A likely but smaller fall is shown as possibly lower. The first check needs three runs.
 - **Time left.** CPA plays the rest of the run forward with the speed of the same model and effort in this run, then in earlier runs, then of other models. It is unknown until the first task finishes.
-- **Official scores.** Published DeepSWE v1.1 scores for the same model and effort, stored in CPA with their source. A score from the official board covers the runner's own 20 tasks. The others cover all 113, so a few points of difference mean nothing. With 20 tasks tried once, chance alone moves a score by about 14 points either way.
+- **Earlier setups.** Results stay in the charts when the tasks or the way they are run change. A dotted line marks each change, and no score line crosses it, because the scores on either side are not comparable. The drop check, the usage comparison and the first and latest scores use only the newest setup. A model without a result in it shows its last score with the label Earlier tasks.
+- **Official scores.** Published DeepSWE v1.1 scores for the same model and effort, stored in CPA with their source and date. Their lines span the whole chart, because most were published before the first run. A score from the official board covers the runner's own 20 tasks. The others cover all 113, so a few points of difference mean nothing. With 20 tasks tried once, chance alone moves a score by about 14 points either way.
 - **Cost, tokens and time.** Cost and tokens come from CPA's own usage records for the task's session. Antigravity sends no session ID, so the runner adds the task to its key (`<key>.<task>`) and CPA uses that as the session. Time is how long the CLI worked.
 
 Results are stored in `benchmarks.json` beside the analytics state directory. CPA keeps the newest 200 runs. For tasks that failed, were not scored or were skipped, it also keeps resource samples and events in `benchmark-telemetry` for the newest 20 runs. Every measured task keeps its average and highest use.
+
+## Change the tasks
+
+This part is for people and agents who change the benchmark itself. The parts live in these places:
+
+| What | Where |
+| --- | --- |
+| Models, efforts, providers, schedule, tries, limits | Setup page, or `PUT /v8/management/analytics/benchmarks/settings` |
+| Task list and image digests | `suiteCases` in `cmd/benchmark-runner/suite.go` |
+| Suite repository and commit | `suiteName`, `suiteRepo` and `suiteCommit` in the same file |
+| CPU limit, servers a task can reach, grading | `taskCPUs` in `tools.go`, `installHosts` and `grade` in `suite.go` |
+| Memory limit | `--memory` of the runner |
+| Published scores | `internal/cpauk/benchmark/official.go` |
+| Suite names in the charts | `SUITE_NAMES` in the panel's `benchmarkModel.ts` |
+
+The runner sends its task list and **suite revision** to CPA. A run always uses the whole list, so no setting has to change with it. The revision joins the suite commit, the versions of the benchmark tool and `sealVersion`. Runs with another revision or number of tasks form a new setup.
+
+### Pick a task
+
+1. Leave out tasks with known faults. Check the suite's issue tracker and published reviews for hidden tests that reject valid solutions or need something the prompt does not say.
+2. Prefer tasks that some strong attempts pass and others fail. A task that everyone passes, or nobody passes, tells you nothing about a drop. The official board publishes every attempt.
+3. Compare the whole list with the full suite: over the models on the board, the average score on your tasks should stay close to the score on all tasks.
+4. Mix repositories and languages, and check that the image and its tests fit in the CPU and memory limits.
+
+### Check it before it ships
+
+Do this on the machine that runs the benchmark, or one with the same architecture. Emulated x86-64 can break tests that pass elsewhere.
+
+1. Pin the image by digest. Read it with `docker buildx imagetools inspect <image>:<tag>`; the tag is `docker_image` in the task's `task.toml`.
+2. Grade the untouched task. It must fail. A pass means the tests do not check the feature.
+3. Grade the suite's reference solution. It must pass, with the same CPU and memory limits as a real run. Repeat it a few times if the tests depend on time or parallel work.
+
+   With a checkout of the suite, both checks are one command each. Run it in the task's folder, first with an empty file as the patch and then with `solution/solution.patch`:
+
+   ```sh
+   docker run --rm --network none --cpus 2 --memory 8g --entrypoint bash \
+     -v "$PWD/tests:/tests:ro" -v "/path/to/patch:/logs/artifacts/model.patch:ro" <image>@sha256:<digest> \
+     -c 'mkdir -p /logs/verifier; bash /tests/test.sh >&2 </dev/null; cat /logs/verifier/reward.json'
+   ```
+
+   `"reward": 1` is a pass. The other numbers count the new (`f2p`) and existing (`p2p`) tests that passed.
+4. Run one real try for each CLI you use, so that installing and starting it in this image is tested too. Alpine images need extra care.
+5. After the first full run, open **Results by task** and switch it to **Models**. If every model fails a task, read `grading.log` in the runner's work folder and compare the pass rate on the official board before you keep it.
+
+### Ship it
+
+1. Edit `suiteCases`. Raise `sealVersion` if the change can move scores but the suite commit stays the same, for example when you swap a task and keep the count, or change limits, network rules or grading. Without that, CPA compares the new scores with the old ones.
+2. For another suite, also change its name, repository and commit, adapt `readCase` and `grade` to its files, and replace the published scores. Scores belong to one suite; `officialSuite` hides them for any other.
+3. For a published score, store the source, the link, the date and how many tasks it covers. Set `SameTasks` only if it was computed from exactly the runner's tasks, and recompute it when the list changes.
+4. Run `go test ./cmd/benchmark-runner ./internal/cpauk/benchmark`, update this file and `FORK.md`, and let CI publish the runner. A connected runner updates itself between runs.
+5. Start a run by hand and watch it. The drop check starts again and needs three runs.
