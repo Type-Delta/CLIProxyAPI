@@ -41,14 +41,14 @@ func (s *Store) EarliestRawEvent(ctx context.Context) (time.Time, error) {
 // A canceled request counts as succeeded in health figures but does not show that a provider works.
 const providerAnswered = "(succeeded=1 AND coalesce(outcome,'')!='canceled')"
 
-// workingModels lists "provider/model" pairs that ever succeeded. Models that never did are not
+// workingModels lists provider and model pairs that ever succeeded. Models that never did are not
 // served by the provider or set up wrongly, so their failures say nothing about its state.
 // Reading them takes the whole table, and the incident rules look at each period for hours,
 // so an answer that is up to an hour old will do.
 func (s *Store) workingModels(ctx context.Context) ([]string, error) {
 	s.workingMu.Lock()
 	defer s.workingMu.Unlock()
-	now := s.nowFunc()
+	now := time.Now()
 	if s.working != nil && now.Sub(s.workingAt) < time.Hour {
 		return s.working, nil
 	}
@@ -61,7 +61,7 @@ func (s *Store) workingModels(ctx context.Context) ([]string, error) {
 	return models, nil
 }
 
-const workingModelKey = "concat(provider,'/',model)"
+const workingModelKey = "concat(provider,'\\n',model)"
 
 // ProviderErrors lists 5xx answers, timeouts and connections that could not be made in
 // [start, end). Overload messages, connections that broke off and answers that stopped halfway
@@ -84,8 +84,8 @@ func (s *Store) ProviderErrors(ctx context.Context, start, end time.Time) ([]bac
 	// The last row of each provider carries its latest success.
 	statement := "SELECT requested_at_ns, provider, model, failed, last_success, position=total FROM (" +
 		"SELECT requested_at_ns, provider, model," +
-		" succeeded=0 AND NOT match(coalesce(upstream_error_body,''),'network is unreachable') AND" +
-		" (class='provider.timeout' AND status NOT BETWEEN 200 AND 299 OR class='provider.unavailable' AND status>=500 OR class='cpa.network' AND status=0) AS failed," +
+		" succeeded=0 AND" +
+		" (class='provider.timeout' AND status NOT BETWEEN 200 AND 299 OR class='provider.unavailable' AND status>=500 OR class='cpa.network' AND status=0 AND NOT match(coalesce(upstream_error_body,''),'(?i)network is unreachable')) AS failed," +
 		" maxIf(requested_at_ns, " + providerAnswered + ") OVER w AS last_success," +
 		" row_number() OVER w AS position, count() OVER (PARTITION BY provider) AS total" +
 		" FROM (SELECT *, " + failureclass.SQL("coalesce(error_class,'')") + " AS class, toInt32(coalesce(upstream_status_code,0)) AS status FROM (" + raw.SQL + "))" +

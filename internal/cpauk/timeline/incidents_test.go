@@ -2,6 +2,7 @@ package timeline
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -121,6 +122,8 @@ func TestIncidentDetector(t *testing.T) {
 		{name: "light healthy traffic closes after an hour", kind: KindOverload, providers: []string{"anthropic"}, closed: true,
 			end: 10 * time.Minute, attempts: 20, failed: 18,
 			buckets: []backend.FailureBucket{down(0), down(5), healthy(30, 4), healthy(60, 4)}},
+		{name: "refused requests are no recovery", kind: KindOverload, providers: []string{"anthropic"},
+			buckets: []backend.FailureBucket{down(0), down(5), bucket(30, "anthropic", 9, "provider.quota_exhausted", 9)}},
 		{name: "vanished provider closes after six hours", kind: KindOverload, providers: []string{"anthropic"}, closed: true,
 			end: 10 * time.Minute, attempts: 20, failed: 18,
 			buckets: []backend.FailureBucket{down(0), down(5)},
@@ -239,4 +242,42 @@ func TestIncidentRuleUpgradeReplacesCoveredAutomaticEvents(t *testing.T) {
 	if _, ok := journal.Get("stale"); ok || len(journal.events) != 2 || reader.scans[0][0] != start {
 		t.Fatalf("rule upgrade kept or removed the wrong events: %+v, scans %v", journal.events, reader.scans)
 	}
+}
+
+func TestIncidentRecordsSurviveRebuildAndExpiry(t *testing.T) {
+	start := time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC)
+	reader := &sourceTestFailureReader{first: start}
+	for _, minute := range []int{1, 2, 4, 6, 8} {
+		reader.answers = append(reader.answers, sourceTestAnswer{at: start.Add(time.Duration(minute) * time.Minute), provider: "a"})
+	}
+	journal, err := openJournal(filepath.Join(t.TempDir(), "timeline.json"), func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"provider.outage a 1-8 failed 5"}
+	check := func(step string, now time.Time) {
+		t.Helper()
+		if err := NewIncidentRecorder(journal, reader, func() time.Time { return now }).Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := describeIncidents(t, journal, start); !slices.Equal(got, want) {
+			t.Fatalf("%s: got %q", step, got)
+		}
+	}
+	check("found", start.Add(3*time.Hour))
+	var state incidentState
+	if _, err := journal.LoadState(incidentStateName, &state); err != nil {
+		t.Fatal(err)
+	}
+	state.RuleVersion--
+	if err := journal.SaveState(incidentStateName, state); err != nil {
+		t.Fatal(err)
+	}
+	check("rebuilt with new rules", start.Add(3*time.Hour))
+	// CPA was off for days and the requests expired.
+	reader.answers, reader.first = nil, time.Time{}
+	check("nothing left", start.Add(5*24*time.Hour))
+	reader.first = start.Add(5 * 24 * time.Hour)
+	check("new requests", start.Add(5*24*time.Hour+time.Hour))
+	check("later", start.Add(6*24*time.Hour))
 }

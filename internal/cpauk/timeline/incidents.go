@@ -6,6 +6,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,7 +17,7 @@ import (
 
 const (
 	incidentStateName   = "incidents"
-	incidentRuleVersion = 1
+	incidentRuleVersion = 2
 	incidentBucketWidth = 5 * time.Minute
 	// Read a day per query and give late usage events time to arrive.
 	incidentScanLimit = 24 * time.Hour
@@ -86,6 +87,8 @@ type incidentTrack struct {
 type incidentSample struct {
 	At               time.Time
 	Attempts, Failed int64
+	// Succeeded leaves out every failure, whether or not the rules count it.
+	Succeeded int64
 	// Replayed requests failed without reaching the provider and are no attempts.
 	Replayed          int64
 	Models, Providers []string
@@ -110,12 +113,38 @@ func (r *IncidentRecorder) Run(ctx context.Context) (err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() { r.available.Store(err == nil) }()
+	if empty, err := r.skipExpired(ctx); empty || err != nil {
+		return err
+	}
 	for {
 		done, err := r.scanDay(ctx)
 		if done || err != nil {
 			return err
 		}
 	}
+}
+
+// skipExpired moves the saved position to the first request that is left when the ones after it
+// expired while CPA was not scanning, and reports whether none are left. Missing requests must
+// not take recorded events back.
+func (r *IncidentRecorder) skipExpired(ctx context.Context) (empty bool, err error) {
+	var state incidentState
+	if _, err := r.journal.LoadState(incidentStateName, &state); err != nil {
+		return false, err
+	}
+	if state.ScannedUntil.IsZero() || state.RuleVersion != incidentRuleVersion || r.now().Sub(state.ScannedUntil) <= incidentScanLimit {
+		return false, nil
+	}
+	first, err := r.reader.EarliestRawEvent(ctx)
+	if err != nil || first.IsZero() {
+		return err == nil, err
+	}
+	first = first.UTC().Truncate(incidentBucketWidth)
+	if !first.After(state.ScannedUntil) {
+		return false, nil
+	}
+	put, remove := r.replacedIncidents(first)
+	return false, r.journal.Commit(incidentStateName, incidentState{Since: state.Since, ScannedUntil: first, RuleVersion: incidentRuleVersion}, put, remove)
 }
 
 // scanDay records what happened up to end, but saves the detector as it was incidentReplay
@@ -183,7 +212,7 @@ func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 		if _, ok := settled[id]; !ok {
 			state.Provisional = append(state.Provisional, id)
 		}
-		if current, ok := r.journal.Get(id); !ok || !reflect.DeepEqual(current, event) {
+		if current, ok := r.journal.Get(id); rescan || !ok || !reflect.DeepEqual(current, event) {
 			put = append(put, event)
 		}
 	}
@@ -317,11 +346,12 @@ func networkSample(at time.Time, buckets []backend.FailureBucket) (network incid
 	}
 	network.At = at
 	for _, bucket := range buckets {
-		network.Attempts += bucket.Attempts
+		lost := bucketSample(at, bucket, connections)
+		network.Attempts += lost.Attempts
+		network.Succeeded += lost.Succeeded
 		if !down {
 			continue
 		}
-		lost := bucketSample(at, bucket, connections)
 		network.Failed += lost.Failed
 		network.Models = append(network.Models, lost.Models...)
 		if lost.Failed != 0 && bucket.Provider != "" {
@@ -379,7 +409,7 @@ func (state *incidentState) closeIdle(at time.Time, network bool, events map[str
 		}
 		var succeeded int64
 		for _, sample := range track.Quiet {
-			succeeded += sample.Attempts - sample.Failed
+			succeeded += sample.Succeeded
 		}
 		quiet := at.Sub(track.LastBad)
 		if quiet >= incidentIdleLimit || quiet >= incidentQuietTime && succeeded >= recoveryMinSuccesses {
@@ -390,7 +420,12 @@ func (state *incidentState) closeIdle(at time.Time, network bool, events map[str
 
 // bucketSample counts the failures of the given classes.
 func bucketSample(at time.Time, bucket backend.FailureBucket, classes []string) incidentSample {
-	sample := incidentSample{At: at, Attempts: bucket.Attempts}
+	sample := incidentSample{At: at, Attempts: bucket.Attempts, Succeeded: bucket.Attempts}
+	for class, failed := range bucket.Failures {
+		if !strings.HasPrefix(class, "cached.") {
+			sample.Succeeded -= failed
+		}
+	}
 	for _, class := range classes {
 		sample.Failed += bucket.Failures[class]
 		sample.Models = append(sample.Models, bucket.Models[class]...)

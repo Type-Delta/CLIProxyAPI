@@ -2,11 +2,13 @@ package chstore
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/timeline"
 )
 
 func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
@@ -41,6 +43,7 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 		{"openai", "gpt", "provider.timeout", 21 * time.Minute, 200, ""},
 		{"openai", "gpt", "cpa.network", 22 * time.Minute, 0, "dial tcp [2001:db8::1]:443: connect: network is unreachable"},
 		{"openai", "gpt", "provider.timeout", 23 * time.Minute, 504, ""},
+		{"openai", "gpt", "provider.unavailable", 23*time.Minute + time.Second, 503, "backend network is unreachable"},
 		{"openai", "gpt", "provider.overloaded", 24 * time.Minute, 429, "We are experiencing unexpectedly high load"},
 	} {
 		event := c2r2LeaderboardEvent(i+1, row.name, row.provider, row.class == "")
@@ -81,7 +84,7 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 		t.Fatalf("incorrect provider errors: %+v, successes %v", providerErrors, successes)
 	}
 	providerErrors, _, err = s.ProviderErrors(ctx, start.Add(20*time.Minute), start.Add(25*time.Minute))
-	if err != nil || len(providerErrors) != 1 || !providerErrors[0].At.Equal(start.Add(23*time.Minute)) {
+	if err != nil || len(providerErrors) != 2 || !providerErrors[0].At.Equal(start.Add(23*time.Minute)) {
 		t.Fatalf("incorrect outage errors: %+v, %v", providerErrors, err)
 	}
 	got, err = s.ProviderFailureBuckets(ctx, start.Add(20*time.Minute), start.Add(25*time.Minute))
@@ -97,5 +100,38 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 	}
 	if first, err := s.EarliestRawEvent(ctx); err != nil || !first.IsZero() {
 		t.Fatalf("retained earliest event = %s, %v", first, err)
+	}
+}
+
+// The incident recorder on a store opened the way a server does it, with the real clock.
+func TestIncidentRecorderOnOpenedStore(t *testing.T) {
+	s := openTestStore(t)
+	start := time.Now().UTC().Add(-2 * time.Hour).Truncate(5 * time.Minute)
+	unavailable, status := "provider.unavailable", 503
+	var events []model.Event
+	for i, minute := range []int{0, 11, 12, 14, 16, 18, 30} {
+		event := c2r2LeaderboardEvent(i+1, "gpt", "openai", minute == 0 || minute == 30)
+		event.RequestedAt = start.Add(time.Duration(minute) * time.Minute)
+		event.UpstreamStatusCode = nil
+		if minute != 0 && minute != 30 {
+			event.ErrorClass, event.UpstreamStatusCode = &unavailable, &status
+		}
+		events = append(events, event)
+	}
+	c2r2WriteLeaderboardEvents(t, s, events)
+	service, err := timeline.New(timeline.Options{Path: filepath.Join(t.TempDir(), "timeline.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := timeline.NewIncidentRecorder(service.Journal(), s, nil)
+	for range 2 {
+		if err := recorder.Run(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		found := service.Journal().Select(nil)
+		if len(found) != 1 || found[0].Kind != timeline.KindOutage || found[0].End == nil ||
+			!found[0].Start.Equal(start.Add(11*time.Minute)) || !found[0].End.Equal(start.Add(18*time.Minute)) {
+			t.Fatalf("incorrect incidents: %+v", found)
+		}
 	}
 }

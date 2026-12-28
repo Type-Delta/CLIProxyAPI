@@ -26,7 +26,7 @@ An outage is a run of at least 5 errors over at least 5 minutes without one succ
 
 For overloads and network issues, requests are grouped by provider into 5-minute periods. An incident opens when 2 of 3 consecutive periods are bad, and closes after an hour without a bad period in which at least 5 requests got through, or after 6 hours when there is too little traffic to tell. It ends with the last bad period.
 
-CPA looks for incidents every few minutes and goes over the last 6 hours again each time. A recent event can therefore change or disappear, for example when a request that began during an apparent outage turns out to have succeeded.
+CPA looks for incidents every few minutes and goes over the last 6 hours again each time. A recent event can therefore change or disappear, for example when a request that began during an apparent outage turns out to have succeeded. A request stored more than 6 hours late is not considered.
 
 | Kind | What counts |
 | --- | --- |
