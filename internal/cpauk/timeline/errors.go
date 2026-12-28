@@ -2,12 +2,25 @@ package timeline
 
 import "time"
 
+// RecordPanic counts panics of a route while its record waits to be written, so a storm of them
+// queues one write.
 func (s *Service) RecordPanic(route string) {
 	if route == "" {
 		return
 	}
+	s.pendingMu.Lock()
+	s.panics[route]++
+	queued := s.panics[route] > 1
+	s.pendingMu.Unlock()
+	if queued {
+		return
+	}
 	now := s.now()
 	s.enqueue(func() {
+		s.pendingMu.Lock()
+		count := float64(s.panics[route])
+		delete(s.panics, route)
+		s.pendingMu.Unlock()
 		if !s.Enabled() {
 			return
 		}
@@ -19,14 +32,14 @@ func (s *Service) RecordPanic(route string) {
 			}
 			if last.Kind == KindError && last.Origin == OriginAutomatic && last.Title == "Request panic" && last.Details == route {
 				last = cloneEvent(last)
-				last.Stats["count"]++
+				last.Stats["count"] += count
 				s.logError(s.journal.Put(last))
 				return
 			}
 		}
 		event := automatic(KindError, now, "Request panic")
 		event.Severity, event.Details = SeverityCritical, route
-		event.Stats = map[string]float64{"count": 1}
+		event.Stats = map[string]float64{"count": count}
 		s.logError(s.journal.Put(event))
 	})
 }

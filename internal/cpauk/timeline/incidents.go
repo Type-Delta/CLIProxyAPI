@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 )
 
@@ -19,10 +21,15 @@ const (
 	// Read a day per query and give late usage events time to arrive.
 	incidentScanLimit = 24 * time.Hour
 	incidentScanLag   = 10 * time.Minute
+	// How much of the past each scan goes over again. It covers the time until an outage is
+	// certain, which is up to four errors an hour apart, and requests that took hours.
+	incidentReplay = 6 * time.Hour
 	// Two bad buckets out of three filter isolated spikes while allowing a brief recovery.
 	incidentWindow = 3 * incidentBucketWidth
 	// Overloads come and go for hours. A shorter pause belongs to the same incident.
 	incidentQuietTime = time.Hour
+	// This many requests must get through in that time to show that the provider recovered.
+	recoveryMinSuccesses = 5
 	// Bound stale incidents when a route goes idle and cannot confirm recovery.
 	incidentIdleLimit = 6 * time.Hour
 	// An overloaded provider still serves some requests. See outages.go for when it serves none.
@@ -65,6 +72,8 @@ type incidentState struct {
 	RuleVersion  int                       `json:"rule_version"`
 	Tracks       map[string]*incidentTrack `json:"tracks"`
 	Outages      map[string]*outageTrack   `json:"outages"`
+	// Provisional lists recorded events that the next scan may take back.
+	Provisional []string `json:"provisional,omitempty"`
 }
 
 type incidentTrack struct {
@@ -109,6 +118,9 @@ func (r *IncidentRecorder) Run(ctx context.Context) (err error) {
 	}
 }
 
+// scanDay records what happened up to end, but saves the detector as it was incidentReplay
+// before that. The next scan starts there again, so a request that is stored late or an outage
+// that becomes certain late corrects what earlier scans recorded.
 func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return true, err
@@ -117,16 +129,16 @@ func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 	if _, err := r.journal.LoadState(incidentStateName, &state); err != nil {
 		return true, err
 	}
-	rescan := state.RuleVersion != incidentRuleVersion
 	until := r.now().UTC().Add(-incidentScanLag).Truncate(incidentBucketWidth)
 	start := state.ScannedUntil
-	if start.IsZero() || rescan {
+	rescan := start.IsZero() || state.RuleVersion != incidentRuleVersion
+	if rescan {
 		first, err := r.reader.EarliestRawEvent(ctx)
 		if err != nil || first.IsZero() {
 			return true, err
 		}
 		start = first.UTC().Truncate(incidentBucketWidth)
-		state = incidentState{Since: start, RuleVersion: incidentRuleVersion, Tracks: make(map[string]*incidentTrack)}
+		state = incidentState{Since: start, ScannedUntil: start, RuleVersion: incidentRuleVersion}
 	}
 	if !start.Before(until) {
 		return true, nil
@@ -139,60 +151,58 @@ func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	providerErrors, successes, err := r.reader.ProviderErrors(ctx, start, end)
-	if err != nil {
+	scan := incidentScan{buckets: make(map[time.Time][]backend.FailureBucket)}
+	for _, bucket := range buckets {
+		// Requests that CPA answered itself are stored as provider "cpa" and say nothing here.
+		if at := bucket.Start.UTC(); bucket.Provider != "cpa" {
+			scan.buckets[at] = append(scan.buckets[at], bucket)
+		}
+	}
+	if scan.errors, scan.successes, err = r.reader.ProviderErrors(ctx, start, end); err != nil {
 		return true, err
 	}
 
-	if rescan {
-		if err := r.replaceIncidentRange(start); err != nil {
-			return true, err
-		}
-	}
-	if state.Tracks == nil {
-		state.Tracks = make(map[string]*incidentTrack)
-	}
-	if state.Outages == nil {
-		state.Outages = make(map[string]*outageTrack)
-	}
-	byTime := make(map[time.Time][]backend.FailureBucket)
-	for _, bucket := range buckets {
-		at := bucket.Start.UTC()
-		byTime[at] = append(byTime[at], bucket)
-	}
-	updated := make(map[string]Event)
-	state.scanErrors(providerErrors, successes, end, updated)
-	outages := state.outages(updated)
+	var put []Event
 	var remove []string
-	for at := start; at.Before(end); at = at.Add(incidentBucketWidth) {
-		remove = append(remove, state.scanBucket(at, byTime[at], outages, updated)...)
+	if rescan {
+		put, remove = r.replacedIncidents(start)
 	}
-	remove = append(remove, state.dropNetworkOutages(updated)...)
-	if len(remove) != 0 {
-		if err := r.journal.Remove(remove...); err != nil {
-			return true, err
+	live, err := state.clone()
+	if err != nil {
+		return true, err
+	}
+	provisional := append(state.Provisional, slices.Collect(maps.Keys(live.recorded()))...)
+	found := live.advance(&scan, start, end, true)
+	state.Provisional = nil
+	settled := make(map[string]Event)
+	if settle := end.Add(-incidentReplay); settle.After(start) {
+		settled = state.advance(&scan, start, settle, false)
+		state.ScannedUntil = settle
+	}
+	for id, event := range found {
+		if _, ok := settled[id]; !ok {
+			state.Provisional = append(state.Provisional, id)
+		}
+		if current, ok := r.journal.Get(id); !ok || !reflect.DeepEqual(current, event) {
+			put = append(put, event)
 		}
 	}
-	if len(updated) != 0 {
-		if err := r.journal.Put(slices.Collect(maps.Values(updated))...); err != nil {
-			return true, err
+	for _, id := range provisional {
+		if _, ok := found[id]; !ok {
+			remove = append(remove, id)
 		}
 	}
-	state.ScannedUntil = end
-	return !end.Before(until), r.journal.SaveState(incidentStateName, state)
+	return !end.Before(until), r.journal.Commit(incidentStateName, state, put, remove)
 }
 
-// A rule upgrade rebuilds the covered range. Keep the recorded portion of
-// incidents that began before the remaining raw data.
-func (r *IncidentRecorder) replaceIncidentRange(start time.Time) error {
-	old := r.journal.Select(func(event *Event) bool {
+// replacedIncidents prepares a rebuild of everything after start: later events go, and the
+// recorded portion of incidents that began before the remaining raw data stays.
+func (r *IncidentRecorder) replacedIncidents(start time.Time) (clipped []Event, remove []string) {
+	for _, event := range r.journal.Select(func(event *Event) bool {
 		return event.Origin == OriginAutomatic &&
 			(event.Kind == KindNetwork || event.Kind == KindOverload || event.Kind == KindOutage) &&
 			(!event.Start.Before(start) || event.Ongoing || event.End != nil && event.End.After(start))
-	})
-	var remove []string
-	var clipped []Event
-	for _, event := range old {
+	}) {
 		if event.Start.Before(start) {
 			event.Ongoing = false
 			event.End = &start
@@ -202,22 +212,94 @@ func (r *IncidentRecorder) replaceIncidentRange(start time.Time) error {
 			remove = append(remove, event.ID)
 		}
 	}
-	if len(clipped) != 0 {
-		if err := r.journal.Put(clipped...); err != nil {
-			return err
-		}
-	}
-	if len(remove) != 0 {
-		return r.journal.Remove(remove...)
-	}
-	return nil
+	return clipped, remove
 }
 
-// scanBucket returns the IDs of recorded overloads that turned out to be outages.
-func (state *incidentState) scanBucket(at time.Time, buckets []backend.FailureBucket, outages, updated map[string]Event) (remove []string) {
-	// Requests that CPA answered itself are stored as provider "cpa" and say nothing here.
-	buckets = slices.DeleteFunc(slices.Clone(buckets), func(bucket backend.FailureBucket) bool { return bucket.Provider == "cpa" })
-	serverErrors := []string{"provider.overloaded", "provider.unavailable", "provider.timeout"}
+// incidentScan holds the requests of one scan and what the whole scan makes of them.
+type incidentScan struct {
+	buckets   map[time.Time][]backend.FailureBucket
+	errors    []backend.ProviderError
+	successes map[string]time.Time
+	outages   []Event
+}
+
+func (state incidentState) clone() (clone incidentState, err error) {
+	data, err := json.Marshal(state)
+	if err == nil {
+		err = json.Unmarshal(data, &clone)
+	}
+	return clone, err
+}
+
+// recorded lists the events that may still change.
+func (state *incidentState) recorded() map[string]Event {
+	events := make(map[string]Event)
+	for _, track := range state.Tracks {
+		if track.Pending == nil {
+			events[track.Event.ID] = cloneEvent(track.Event)
+		}
+	}
+	for _, track := range state.Outages {
+		if track.Outage != nil {
+			events[track.Outage.ID] = cloneEvent(*track.Outage)
+		}
+	}
+	return events
+}
+
+// advance moves the detector from start to end and returns every event that was open or found
+// on the way. The pass over the whole scan comes first and leaves its outages in the scan, and
+// drops errors that CPA's own network caused, so the pass that is saved knows both.
+func (state *incidentState) advance(scan *incidentScan, start, end time.Time, whole bool) map[string]Event {
+	if state.Tracks == nil {
+		state.Tracks = make(map[string]*incidentTrack)
+	}
+	if state.Outages == nil {
+		state.Outages = make(map[string]*outageTrack)
+	}
+	events := state.recorded()
+	for at := start; at.Before(end); at = at.Add(incidentBucketWidth) {
+		network, _ := networkSample(at, scan.buckets[at])
+		state.observe(KindNetwork, "", network, networkMinFailures, networkMinRate, events)
+		state.closeIdle(at, true, events)
+	}
+	if whole {
+		scan.errors = slices.DeleteFunc(scan.errors, func(item backend.ProviderError) bool {
+			for _, issue := range events {
+				if issue.Kind != KindNetwork {
+					continue
+				}
+				issueEnd := issue.UpdatedAt
+				if issue.End != nil {
+					issueEnd = *issue.End
+				}
+				// The first and last failures can fall into a period that was not bad enough.
+				if !item.At.Before(issue.Start.Add(-incidentBucketWidth)) && item.At.Before(issueEnd.Add(incidentBucketWidth)) {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	state.scanErrors(scan.errors, scan.successes, end, events)
+	if whole {
+		for _, event := range events {
+			if event.Kind == KindOutage {
+				scan.outages = append(scan.outages, event)
+			}
+		}
+	}
+	for at := start; at.Before(end); at = at.Add(incidentBucketWidth) {
+		state.scanOverloads(at, scan.buckets[at], scan.outages, events)
+		state.closeIdle(at, false, events)
+	}
+	return events
+}
+
+// networkSample counts failed connections, and reports whether at least half of the requests
+// to every provider failed to connect. Then the network on CPA's side is to blame. With one
+// provider in use there is nothing to compare, so CPA's own network errors decide.
+func networkSample(at time.Time, buckets []backend.FailureBucket) (network incidentSample, down bool) {
 	connections := []string{"provider.connection", "cpa.network"}
 	providers, unreachable := 0, 0
 	for _, bucket := range buckets {
@@ -229,26 +311,40 @@ func (state *incidentState) scanBucket(at time.Time, buckets []backend.FailureBu
 			}
 		}
 	}
-	// When no provider can be reached, the network on CPA's side is down. With one provider in
-	// use there is nothing to compare, so CPA's own network errors decide.
-	networkDown := unreachable == providers
+	down = unreachable == providers
 	if providers < 2 {
-		networkDown, serverErrors, connections = true, append(serverErrors, "provider.connection"), []string{"cpa.network"}
+		down, connections = true, connections[1:]
 	}
-	network := incidentSample{At: at}
+	network.At = at
 	for _, bucket := range buckets {
 		network.Attempts += bucket.Attempts
-		classes := serverErrors
-		if networkDown {
-			lost := bucketSample(at, bucket, connections)
-			network.Failed += lost.Failed
-			network.Models = append(network.Models, lost.Models...)
-			if lost.Failed != 0 && bucket.Provider != "" {
-				network.Providers = append(network.Providers, bucket.Provider)
-			}
-		} else {
-			classes = slices.Concat(serverErrors, connections)
+		if !down {
+			continue
 		}
+		lost := bucketSample(at, bucket, connections)
+		network.Failed += lost.Failed
+		network.Models = append(network.Models, lost.Models...)
+		if lost.Failed != 0 && bucket.Provider != "" {
+			network.Providers = append(network.Providers, bucket.Provider)
+		}
+	}
+	return network, down
+}
+
+func (state *incidentState) scanOverloads(at time.Time, buckets []backend.FailureBucket, outages []Event, events map[string]Event) {
+	classes := []string{"provider.overloaded", "provider.unavailable", "provider.timeout"}
+	inUse := 0
+	for _, bucket := range buckets {
+		if bucket.Provider != "" && bucket.Attempts != 0 {
+			inUse++
+		}
+	}
+	if _, down := networkSample(at, buckets); !down {
+		classes = append(classes, "provider.connection", "cpa.network")
+	} else if inUse < 2 {
+		classes = append(classes, "provider.connection")
+	}
+	for _, bucket := range buckets {
 		if bucket.Provider == "" {
 			continue
 		}
@@ -256,9 +352,7 @@ func (state *incidentState) scanBucket(at time.Time, buckets []backend.FailureBu
 		for _, outage := range outages {
 			if outage.Subject.Providers[0] == bucket.Provider && overlaps(outage, at, at.Add(incidentBucketWidth)) {
 				down = true
-				if id := state.endOverload(bucket.Provider, outage, at, updated); id != "" {
-					remove = append(remove, id)
-				}
+				state.endOverload(bucket.Provider, outage, at, events)
 			}
 		}
 		if down {
@@ -267,21 +361,31 @@ func (state *incidentState) scanBucket(at time.Time, buckets []backend.FailureBu
 		sample := bucketSample(at, bucket, classes)
 		sample.Providers = []string{bucket.Provider}
 		sample.Replayed = bucket.Failures["cached.overloaded"] + bucket.Failures["cached.other"]
-		state.observe(KindOverload, bucket.Provider, sample, overloadMinFailures, overloadMinRate, updated)
+		state.observe(KindOverload, bucket.Provider, sample, overloadMinFailures, overloadMinRate, events)
 	}
-	state.observe(KindNetwork, "", network, networkMinFailures, networkMinRate, updated)
+}
+
+// closeIdle ends incidents that recovered or went quiet, and forgets single bad periods.
+func (state *incidentState) closeIdle(at time.Time, network bool, events map[string]Event) {
 	for key, track := range state.Tracks {
+		if network != (key == string(KindNetwork)) {
+			continue
+		}
 		if track.Pending != nil {
 			if at.Sub(track.Pending[0].At) >= incidentWindow-incidentBucketWidth {
 				delete(state.Tracks, key)
 			}
 			continue
 		}
-		if at.Sub(track.LastBad) >= incidentIdleLimit {
-			state.closeIncident(key, track, at.Add(incidentBucketWidth), updated)
+		var succeeded int64
+		for _, sample := range track.Quiet {
+			succeeded += sample.Attempts - sample.Failed
+		}
+		quiet := at.Sub(track.LastBad)
+		if quiet >= incidentIdleLimit || quiet >= incidentQuietTime && succeeded >= recoveryMinSuccesses {
+			state.closeIncident(key, track, at.Add(incidentBucketWidth), events)
 		}
 	}
-	return remove
 }
 
 // bucketSample counts the failures of the given classes.
@@ -331,13 +435,10 @@ func (state *incidentState) observe(kind Kind, provider string, sample incidentS
 		}
 		track.Pending = nil
 	}
-	end := sample.At.Add(incidentBucketWidth)
 	if !bad {
 		// End at the last bad bucket. Only include later samples in the
 		// incident's totals if another bad bucket extends its range.
-		if sample.Attempts >= minFailures && sample.At.Sub(track.LastBad) >= incidentQuietTime {
-			state.closeIncident(key, track, end, updated)
-		} else if sample.Attempts != 0 {
+		if sample.Attempts != 0 {
 			track.Quiet = append(track.Quiet, sample)
 		}
 		return
@@ -348,10 +449,8 @@ func (state *incidentState) observe(kind Kind, provider string, sample incidentS
 	track.Quiet = nil
 	track.LastBad = sample.At
 	track.addSample(sample)
-	event := track.Event
-	event.UpdatedAt = end
-	event.Stats = maps.Clone(event.Stats)
-	updated[event.ID] = event
+	track.Event.UpdatedAt = sample.At.Add(incidentBucketWidth)
+	updated[track.Event.ID] = cloneEvent(track.Event)
 }
 
 func (state *incidentState) closeIncident(key string, track *incidentTrack, at time.Time, updated map[string]Event) {

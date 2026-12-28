@@ -13,6 +13,9 @@ func TestTimelineErrorRangesAndPanicCounts(t *testing.T) {
 	s.RecordPanic("/requests/:id")
 	s.RecordPanic("/requests/:id")
 	s.RecordPanic("/other/:id")
+	if len(s.pending) != 2 {
+		t.Fatalf("%d writes queued for panics on two routes", len(s.pending))
+	}
 	s.RecordConfigLoad(true)
 	s.drain()
 	now = now.Add(time.Minute)

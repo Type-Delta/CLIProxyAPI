@@ -41,37 +41,58 @@ func (s *Store) EarliestRawEvent(ctx context.Context) (time.Time, error) {
 // A canceled request counts as succeeded in health figures but does not show that a provider works.
 const providerAnswered = "(succeeded=1 AND coalesce(outcome,'')!='canceled')"
 
-// workingModels leaves out models that never succeeded on a provider. The provider does not
-// serve them or they are set up wrongly, so their failures say nothing about its state.
-func (s *Store) workingModels() string {
-	return "(provider,model) IN (SELECT provider, model FROM " + s.table("analytics_events") +
-		" WHERE is_deleted=0 AND " + providerAnswered + ")"
+// workingModels lists "provider/model" pairs that ever succeeded. Models that never did are not
+// served by the provider or set up wrongly, so their failures say nothing about its state.
+// Reading them takes the whole table, and the incident rules look at each period for hours,
+// so an answer that is up to an hour old will do.
+func (s *Store) workingModels(ctx context.Context) ([]string, error) {
+	s.workingMu.Lock()
+	defer s.workingMu.Unlock()
+	now := s.nowFunc()
+	if s.working != nil && now.Sub(s.workingAt) < time.Hour {
+		return s.working, nil
+	}
+	models := []string{}
+	if err := s.db.Conn().QueryRow(ctx, "SELECT groupUniqArray("+workingModelKey+") FROM "+s.table("analytics_events")+
+		" WHERE is_deleted=0 AND "+providerAnswered).Scan(&models); err != nil {
+		return nil, fmt.Errorf("query working models: %w", err)
+	}
+	s.working, s.workingAt = models, now
+	return models, nil
 }
 
+const workingModelKey = "concat(provider,'/',model)"
+
 // ProviderErrors lists 5xx answers, timeouts and connections that could not be made in
-// [start, end). Overload messages and connections that broke off are left out, because a
-// provider under load does both.
+// [start, end). Overload messages, connections that broke off and answers that stopped halfway
+// are left out, because a provider under load does all of them. So are connections for which
+// CPA's host had no route.
 func (s *Store) ProviderErrors(ctx context.Context, start, end time.Time) ([]backend.ProviderError, map[string]time.Time, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
 		return nil, nil, ErrClosed
 	}
-	raw, err := s.rawSelection(ctx, model.Query{Start: start, End: end}, "requested_at_ns", "provider", "model", "succeeded", "outcome", "error_class", "upstream_status_code")
+	raw, err := s.rawSelection(ctx, model.Query{Start: start, End: end}, "requested_at_ns", "provider", "model", "succeeded", "outcome", "error_class", "upstream_status_code", "upstream_error_body")
+	if err != nil {
+		return nil, nil, err
+	}
+	working, err := s.workingModels(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	// The last row of each provider carries its latest success.
 	statement := "SELECT requested_at_ns, provider, model, failed, last_success, position=total FROM (" +
 		"SELECT requested_at_ns, provider, model," +
-		" succeeded=0 AND (class='provider.timeout' OR class='provider.unavailable' AND status>=500 OR class='cpa.network' AND status=0) AS failed," +
+		" succeeded=0 AND NOT match(coalesce(upstream_error_body,''),'network is unreachable') AND" +
+		" (class='provider.timeout' AND status NOT BETWEEN 200 AND 299 OR class='provider.unavailable' AND status>=500 OR class='cpa.network' AND status=0) AS failed," +
 		" maxIf(requested_at_ns, " + providerAnswered + ") OVER w AS last_success," +
 		" row_number() OVER w AS position, count() OVER (PARTITION BY provider) AS total" +
 		" FROM (SELECT *, " + failureclass.SQL("coalesce(error_class,'')") + " AS class, toInt32(coalesce(upstream_status_code,0)) AS status FROM (" + raw.SQL + "))" +
-		" WHERE provider NOT IN ('','cpa','mixed') AND " + s.workingModels() +
+		" WHERE provider NOT IN ('','cpa','mixed') AND has(?," + workingModelKey + ")" +
 		" WINDOW w AS (PARTITION BY provider ORDER BY requested_at_ns ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)" +
 		") WHERE failed OR position=total ORDER BY requested_at_ns"
-	rows, err := s.db.Conn().Query(ctx, statement, raw.Args...)
+	rows, err := s.db.Conn().Query(ctx, statement, append(raw.Args, working)...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("query provider errors: %w", err)
 	}
@@ -114,15 +135,19 @@ func (s *Store) ProviderFailureBuckets(ctx context.Context, start, end time.Time
 	if err != nil {
 		return nil, err
 	}
+	working, err := s.workingModels(ctx)
+	if err != nil {
+		return nil, err
+	}
 	const width = int64(5 * time.Minute)
 	statement := fmt.Sprintf("SELECT intDiv(requested_at_ns,%d)*%d AS bucket, provider,", width, width) +
 		" if(succeeded=1,''," + failureclass.SQL("if(error_class='rate_limited' AND coalesce(upstream_status_code,0)<500"+
 		" OR error_class='provider.overloaded' AND coalesce(upstream_status_code,0) BETWEEN 400 AND 499"+
-		" AND NOT match(coalesce(upstream_error_body,''),'(?i)overloaded|server_error'),'provider.rate_limited',coalesce(error_class,''))") + ") AS class," +
+		" AND NOT match(coalesce(upstream_error_body,''),'(?i)overloaded|server_error|high load'),'provider.rate_limited',coalesce(error_class,''))") + ") AS class," +
 		" toInt64(count()), groupUniqArrayIf(model, model!='' AND class IN " +
 		" ('provider.overloaded','provider.unavailable','provider.timeout','provider.connection','cpa.network'))" +
-		" FROM (" + raw.SQL + ") WHERE " + s.workingModels() + " GROUP BY bucket, provider, class ORDER BY bucket, provider, class"
-	rows, err := s.db.Conn().Query(ctx, statement, raw.Args...)
+		" FROM (" + raw.SQL + ") WHERE has(?," + workingModelKey + ") GROUP BY bucket, provider, class ORDER BY bucket, provider, class"
+	rows, err := s.db.Conn().Query(ctx, statement, append(raw.Args, working)...)
 	if err != nil {
 		return nil, fmt.Errorf("query provider failure buckets: %w", err)
 	}

@@ -197,4 +197,6 @@ type Journal interface {
 	// LoadState and SaveState keep a recorder's own progress next to its events, by name.
 	LoadState(name string, out any) (bool, error)
 	SaveState(name string, value any) error
+	// Commit removes and puts events and saves the state in one write.
+	Commit(name string, value any, put []Event, remove []string) error
 }

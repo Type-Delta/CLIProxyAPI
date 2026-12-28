@@ -65,6 +65,7 @@ type Service struct {
 
 	pendingMu sync.Mutex
 	pending   []func()
+	panics    map[string]int
 	wake      chan struct{}
 
 	runMu               sync.Mutex
@@ -96,6 +97,7 @@ func New(options Options) (*Service, error) {
 	service := &Service{
 		options: options, journal: journal, instance: rand.Text(), configHash: options.ConfigHash,
 		coverage: make(map[string]time.Time), credentialChanges: make(map[string]pendingCredential), wake: make(chan struct{}, 1),
+		panics: make(map[string]int),
 	}
 	if _, errState := journal.LoadState("coverage", &service.coverage); errState != nil || service.coverage == nil {
 		service.coverage = make(map[string]time.Time)

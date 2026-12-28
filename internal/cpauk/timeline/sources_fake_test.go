@@ -1,6 +1,7 @@
 package timeline
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/MoeForge/moego/json"
@@ -9,6 +10,8 @@ import (
 type sourceTestJournal struct {
 	events map[string]Event
 	state  map[string][]byte
+
+	failCommit bool
 }
 
 func newSourceTestJournal() *sourceTestJournal {
@@ -59,4 +62,11 @@ func (j *sourceTestJournal) SaveState(name string, value any) error {
 		j.state[name] = data
 	}
 	return err
+}
+
+func (j *sourceTestJournal) Commit(name string, value any, put []Event, remove []string) error {
+	if j.failCommit {
+		return errors.New("disk full")
+	}
+	return errors.Join(j.Remove(remove...), j.Put(put...), j.SaveState(name, value))
 }

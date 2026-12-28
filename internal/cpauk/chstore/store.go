@@ -45,6 +45,9 @@ type Store struct {
 	budgetUsed        int64
 	budgetFree        uint64
 	budgetReserved    int64
+	workingMu         sync.Mutex
+	workingAt         time.Time
+	working           []string
 }
 
 func Open(ctx context.Context, handle *clickhouse.Handle, config Config) (*Store, error) {

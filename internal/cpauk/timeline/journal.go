@@ -145,6 +145,10 @@ func (j *fileJournal) SaveState(name string, value any) error {
 	return j.update(nil, nil, false, name, value)
 }
 
+func (j *fileJournal) Commit(name string, value any, put []Event, remove []string) error {
+	return j.update(put, remove, false, name, value)
+}
+
 // update writes the next immutable snapshot before publishing it to readers.
 // Manual replacements and deletions must resolve to existing manual records.
 func (j *fileJournal) update(events []Event, remove []string, manual bool, state string, value any) error {

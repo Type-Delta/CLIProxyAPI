@@ -38,6 +38,10 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 		{"openai", "gpt", "transport_failure", 3 * time.Minute, 0, ""},
 		{"openai", "gpt", "upstream_unavailable", 5 * time.Minute, 503, ""},
 		{"openai", "gpt", "provider.connection", 11 * time.Minute, 200, ""},
+		{"openai", "gpt", "provider.timeout", 21 * time.Minute, 200, ""},
+		{"openai", "gpt", "cpa.network", 22 * time.Minute, 0, "dial tcp [2001:db8::1]:443: connect: network is unreachable"},
+		{"openai", "gpt", "provider.timeout", 23 * time.Minute, 504, ""},
+		{"openai", "gpt", "provider.overloaded", 24 * time.Minute, 429, "We are experiencing unexpectedly high load"},
 	} {
 		event := c2r2LeaderboardEvent(i+1, row.name, row.provider, row.class == "")
 		event.RequestedAt = start.Add(row.offset)
@@ -75,6 +79,14 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 		!providerErrors[1].At.Equal(start.Add(5*time.Minute)) || providerErrors[1].Model != "gpt" || !successes["openai"].IsZero() ||
 		!successes["anthropic"].Equal(start.Add(time.Minute)) {
 		t.Fatalf("incorrect provider errors: %+v, successes %v", providerErrors, successes)
+	}
+	providerErrors, _, err = s.ProviderErrors(ctx, start.Add(20*time.Minute), start.Add(25*time.Minute))
+	if err != nil || len(providerErrors) != 1 || !providerErrors[0].At.Equal(start.Add(23*time.Minute)) {
+		t.Fatalf("incorrect outage errors: %+v, %v", providerErrors, err)
+	}
+	got, err = s.ProviderFailureBuckets(ctx, start.Add(20*time.Minute), start.Add(25*time.Minute))
+	if err != nil || len(got) != 1 || got[0].Failures["provider.overloaded"] != 1 {
+		t.Fatalf("incorrect overload buckets: %+v, %v", got, err)
 	}
 	if _, err := s.ApplyRetention(ctx, start.Add(3*time.Hour), 1000); err != nil {
 		t.Fatal(err)
