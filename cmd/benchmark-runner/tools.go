@@ -161,7 +161,8 @@ const proxyImage = "gogost/gost:3.3.3@sha256:f266f957c6e4f8d433ed23202a5745fa496
 // content network itself refuses a request for another site there (Cloudflare answers 403).
 // The read timeout is long because a model can think for minutes before CPA answers.
 // The task has no right to change routes or rules or to send raw packets, and it loses its
-// network if the proxy stops.
+// network if the proxy stops. GOMEMLIMIT makes the proxy free memory well before Docker would
+// stop it: buffers of a long task once filled 128 MB between two collections.
 func dockerWrapper(workDir, memory string) string {
 	labels := `--label ` + shellQuote(containerLabel+"="+workDir) + ` --label "` + containerLabel + `-task=$CPA_TASK_ID"`
 	return `#!/bin/sh
@@ -186,7 +187,7 @@ done
 [ -n "$sealed" ] || { echo "the task did not start from its own image" >&2; exit 1; }
 container=$(docker run ` + labels + ` --cpus ` + taskCPUs + ` --memory ` + shellQuote(memory) + ` --cap-drop NET_RAW --dns 127.0.0.1 $CPA_TASK_HOSTS "$@")
 limit() {
-  proxy=$(docker run -d ` + labels + ` --platform "linux/$(docker version --format "{{.Server.Arch}}")" --memory 128m --log-driver none --cap-add NET_ADMIN --network "container:$container" --entrypoint sh ` + proxyImage + ` -c 'cat >/tmp/proxy.yaml <<END
+  proxy=$(docker run -d ` + labels + ` --platform "linux/$(docker version --format "{{.Server.Arch}}")" --memory 512m --env GOMEMLIMIT=256MiB --log-driver none --cap-add NET_ADMIN --network "container:$container" --entrypoint sh ` + proxyImage + ` -c 'cat >/tmp/proxy.yaml <<END
 services:
 - name: task
   addr: ":12345"
