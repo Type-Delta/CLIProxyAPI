@@ -3,23 +3,24 @@ package agentdocs_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/agentdocs"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse/chtest"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/benchmark"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
 )
 
@@ -94,6 +95,26 @@ func TestSQLExamplesThroughAgentQuery(t *testing.T) {
 	}
 	if err := db.Conn().Exec(ctx, "INSERT INTO "+table+"analytics_events (attempt_id,proxy_request_id,requested_at_ns,provider,credential_id,routing_trace_json,version) VALUES (?,?,?,?,?,?,?)", "attempt-1", "proxy-0", at.UnixNano(), "claude", "credential", `{"version":1}`, uint64(1)); err != nil {
 		t.Fatal(err)
+	}
+	if err = benchmark.MigrateLogs(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	const setID = "20261015T120000Z"
+	const tryID = setID + ":0:1"
+	for _, fixture := range []struct {
+		sql  string
+		args []any
+	}{
+		{"benchmark_tries (set_id,try_id,model,case_id,repeat,try,result,counted,session_id) VALUES (?,?,?,?,?,?,?,?,?)", []any{setID, tryID, "gpt-6.2-sol", "fixture", uint32(1), uint32(1), "fail", true, "codex:bench-fixture"}},
+		{"benchmark_steps (set_id,try_id,step,call,tool_name,arguments,output) VALUES (?,?,?,?,?,?,?)", []any{setID, tryID, uint32(1), uint32(1), "shell", "curl example.invalid", "network unavailable"}},
+		{"benchmark_files (set_id,try_id,name,content,bytes) VALUES (?,?,?,?,?)", []any{setID, tryID, "grading.log", "fixture test failed", uint64(19)}},
+		{"requests (request_id,proxy_request_id,started_at,path,status,session_id) VALUES (?,?,?,?,?,?)", []any{"bench-codex", "proxy-bench-codex", at, "/v1/responses", uint16(200), "codex:bench-fixture"}},
+		{"requests (request_id,proxy_request_id,started_at,path,status) VALUES (?,?,?,?,?)", []any{"bench-agy", "proxy-bench-agy", at, "/v1internal:streamGenerateContent", uint16(200)}},
+		{"analytics_events (attempt_id,proxy_request_id,requested_at_ns,provider,session_id,version) VALUES (?,?,?,?,?,?)", []any{"bench-agy-attempt", "proxy-bench-agy", at.UnixNano(), "antigravity", "agy:20261015T120000Z-1-1", uint64(1)}},
+	} {
+		if err = db.Conn().Exec(ctx, "INSERT INTO "+table+fixture.sql, fixture.args...); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cfg := &config.Config{ClickHouse: config.DefaultClickHouseConfig()}
 	h := management.NewHandler(cfg, "", nil)

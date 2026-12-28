@@ -393,6 +393,10 @@ func (t *tools) pruneRuns() {
 	}
 	slices.SortFunc(entries, func(a, b os.DirEntry) int { return started[a.Name()].Compare(started[b.Name()]) })
 	for _, entry := range entries[:len(entries)-keptRuns] {
-		_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+		// The log upload must not mistake a half-deleted folder for a finished task.
+		removed := filepath.Join(root, "removed-"+entry.Name())
+		if os.Rename(filepath.Join(root, entry.Name()), removed) == nil {
+			_ = os.RemoveAll(removed)
+		}
 	}
 }

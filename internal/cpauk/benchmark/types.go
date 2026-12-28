@@ -340,21 +340,22 @@ func (a *Attempt) lease(setID string) string {
 
 // Set is one scheduled or manual run over a group of targets.
 type Set struct {
-	ID            string    `json:"id"`
-	Trigger       string    `json:"trigger"`
-	State         SetState  `json:"state"`
-	Reason        string    `json:"reason,omitempty"`
-	StartedAt     time.Time `json:"started_at"`
-	EndedAt       time.Time `json:"ended_at,omitzero"`
-	SuiteRevision string    `json:"suite_revision"`
-	TaskCount     int       `json:"task_count"`
-	Repeats       int       `json:"repeats"`
-	Concurrency   int       `json:"concurrency"`
-	Excluded      []string  `json:"excluded_credentials,omitempty"`
-	MaxCostUSD    float64   `json:"max_cost_usd,omitempty"`
-	Wait          *Wait     `json:"wait,omitempty"`
-	Targets       []Target  `json:"targets"`
-	Attempts      []Attempt `json:"attempts"`
+	ID            string            `json:"id"`
+	Trigger       string            `json:"trigger"`
+	State         SetState          `json:"state"`
+	Reason        string            `json:"reason,omitempty"`
+	StartedAt     time.Time         `json:"started_at"`
+	EndedAt       time.Time         `json:"ended_at,omitzero"`
+	SuiteRevision string            `json:"suite_revision"`
+	TaskCount     int               `json:"task_count"`
+	CaseTitles    map[string]string `json:"case_titles,omitempty"`
+	Repeats       int               `json:"repeats"`
+	Concurrency   int               `json:"concurrency"`
+	Excluded      []string          `json:"excluded_credentials,omitempty"`
+	MaxCostUSD    float64           `json:"max_cost_usd,omitempty"`
+	Wait          *Wait             `json:"wait,omitempty"`
+	Targets       []Target          `json:"targets"`
+	Attempts      []Attempt         `json:"attempts"`
 }
 
 func (s *Set) target(id string) Target {

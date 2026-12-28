@@ -25,6 +25,7 @@ type runner struct {
 	// finished gets each lease once CPA has its result.
 	finished chan string
 	tasks    sync.WaitGroup
+	logs     *logUploader
 }
 
 // loop polls until ctx ends, then stops running tasks. CPA repeats them later.
@@ -32,6 +33,11 @@ func (r *runner) loop(ctx context.Context) error {
 	taskCtx, stopTasks := context.WithCancel(context.WithoutCancel(ctx))
 	defer r.tasks.Wait()
 	defer stopTasks()
+	logCtx, stopLogs := context.WithCancel(ctx)
+	defer stopLogs()
+	r.logs = &logUploader{client: r.client, workDir: r.tools.workDir, wake: make(chan struct{}, 1),
+		active: make(map[string]bool), keys: make(map[string]string)}
+	go r.logs.run(logCtx)
 	backoff := pollInterval
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -135,9 +141,12 @@ func (r *runner) start(ctx context.Context, assignment benchmark.Assignment, ver
 	r.resources.trackTask(assignment.Lease)
 	task := task{assignment: assignment, cliVersion: version, key: r.key, cpaURL: r.cpaURL}
 	log.WithFields(log.Fields{"lease": assignment.Lease, "model": assignment.Model, "effort": assignment.Effort, "case": assignment.Case}).Info("task started")
+	id := taskID(assignment.Lease)
+	r.logs.begin(id)
 	r.tasks.Go(func() {
 		defer cancel()
 		r.deliver(ctx, r.tools.execute(taskCtx, task))
+		r.logs.finish(id, task.key)
 		select {
 		case r.finished <- assignment.Lease:
 		case <-ctx.Done():

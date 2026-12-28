@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -79,6 +80,7 @@ type Options struct {
 	Now          func() time.Time
 	// RunnerRelease overrides the build's RunnerRelease in tests.
 	RunnerRelease string
+	ClickHouse    *clickhouse.Handle
 }
 
 type document struct {
@@ -138,6 +140,7 @@ type Service struct {
 	// parallel is the last decision about starting another task.
 	parallel Parallel
 	live     liveState
+	archive  *logArchive
 	// release is the runner build this CPA wants.
 	release release
 }
@@ -153,6 +156,17 @@ func New(options Options) (*Service, error) {
 	if options.Path != "" {
 		if err := service.load(); err != nil {
 			return nil, err
+		}
+	}
+	if options.ClickHouse != nil && options.ClickHouse.Configured() {
+		archive := &logArchive{handle: options.ClickHouse, upload: make(chan struct{}, 1),
+			wake: make(chan struct{}, 1), dirty: make(map[string]*dirtyLogSet)}
+		if options.Path != "" {
+			archive.dir = filepath.Join(filepath.Dir(options.Path), "benchmark-sample-spool")
+		}
+		service.archive = archive
+		for _, set := range service.doc.Sets {
+			service.dirtyArchiveLocked(set, -1)
 		}
 	}
 	service.publishLocked()
@@ -382,6 +396,16 @@ func (s *Service) activeLocked() *Set {
 
 // Run drives the schedule and finishes attempts until ctx ends.
 func (s *Service) Run(ctx context.Context) {
+	if s.archive != nil {
+		// Shutdown waits for the samples on disk, not for ClickHouse, which may
+		// be unreachable. The next start sends the rest.
+		go s.runLogArchive(ctx)
+		if s.archive.dir != "" {
+			var spool sync.WaitGroup
+			spool.Go(func() { s.runSampleSpool(ctx) })
+			defer spool.Wait()
+		}
+	}
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
@@ -497,6 +521,7 @@ func (s *Service) finishLocked(ctx context.Context, set *Set, attempt *Attempt, 
 		s.recordTryLocked(set, attempt)
 	}
 	attempt.State = AttemptDone
+	s.dirtyArchiveLocked(set, attempt.ID)
 	if retry {
 		discarded := *attempt
 		discarded.Discarded = nil
@@ -561,6 +586,7 @@ func (s *Service) advance() {
 func (s *Service) endSetLocked(set *Set, state SetState, reason string) {
 	set.State, set.Reason, set.EndedAt, set.Wait = state, reason, s.options.Now().UTC(), nil
 	s.doc.KeyHash = ""
+	s.dirtyArchiveLocked(set, -1)
 	s.eventLocked(Event{Kind: EventRunEnded, Result: string(state), Reason: reason})
 }
 
@@ -596,7 +622,7 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 	set := &Set{ID: now.Format(setIDLayout), Trigger: trigger, State: SetRunning, StartedAt: now,
 		SuiteRevision: s.doc.Runner.SuiteRevision, TaskCount: len(cases), Repeats: settings.Repeats,
 		Concurrency: settings.Concurrency, Excluded: slices.Clone(settings.ExcludedCredentials),
-		MaxCostUSD: settings.MaxCostUSD, Targets: slices.Clone(targets)}
+		MaxCostUSD: settings.MaxCostUSD, Targets: slices.Clone(targets), CaseTitles: maps.Clone(s.doc.Runner.CaseTitles)}
 	for _, target := range targets {
 		for repeat := range settings.Repeats {
 			for _, name := range cases {
@@ -604,6 +630,9 @@ func (s *Service) startLocked(trigger string, targets []Target) error {
 					Case: name, Repeat: repeat + 1, State: AttemptPending})
 			}
 		}
+	}
+	if s.archive != nil && len(s.doc.Sets) >= keptSets {
+		delete(s.archive.dirty, s.doc.Sets[0].ID)
 	}
 	s.doc.Sets = append(s.doc.Sets[max(0, len(s.doc.Sets)-keptSets+1):], set)
 	s.doc.KeyHash = ""
@@ -920,6 +949,7 @@ func (s *Service) Report(report Report) error {
 	attempt.Scan = report.Scan.clean()
 	attempt.EndedAt = s.options.Now().UTC()
 	attempt.Resources = s.live.finishTry(report.Lease)
+	s.dirtyArchiveLocked(set, attempt.ID)
 	// The last check still counted this task. The next poll checks again.
 	s.parallel = Parallel{}
 	return s.persistLocked()

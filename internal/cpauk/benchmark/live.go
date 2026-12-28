@@ -85,6 +85,19 @@ func (s *Service) recordSampleLocked(request PollRequest, leases map[string]*Att
 		}
 		task.TargetID, task.Case = attempt.TargetID, attempt.Case
 		sample.Tasks = append(sample.Tasks, task)
+		if a := s.archive; a != nil {
+			switch {
+			case len(a.pending) < maxPendingSamples:
+				setID, _, _ := strings.Cut(task.Lease, ":")
+				a.pending = append(a.pending, logSample{SetID: setID, At: now, Task: task, Host: sample.Host})
+				if a.dir == "" {
+					a.signal()
+				}
+			case !a.sampleOverflow:
+				a.sampleOverflow = true
+				log.Warn("benchmark sample buffer is full")
+			}
+		}
 		try := s.live.tries[task.Lease]
 		if try == nil {
 			if s.live.tries == nil {

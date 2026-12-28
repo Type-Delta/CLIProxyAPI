@@ -2,6 +2,8 @@ package api
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -90,7 +92,8 @@ func TestBenchmarkRunnerFlow(t *testing.T) {
 		t.Fatalf("second run = %d", got.Code)
 	}
 	var work struct {
-		Key string `json:"key"`
+		Key         string                   `json:"key"`
+		Assignments []struct{ Lease string } `json:"assignments"`
 	}
 	decode(call(http.MethodPost, "/v8/benchmark-runner/poll", paired.Token, poll), &work)
 	models := func(token string) int { return call(http.MethodGet, "/v1/models", token, "").Code }
@@ -99,6 +102,32 @@ func TestBenchmarkRunnerFlow(t *testing.T) {
 	}
 	if got := call(http.MethodPost, base+"/cancel", managementKey, `{}`); got.Code != http.StatusOK || models(work.Key) != http.StatusUnauthorized {
 		t.Fatalf("cancel = %d and the key still works = %v", got.Code, models(work.Key) == http.StatusOK)
+	}
+	if len(work.Assignments) != 1 {
+		t.Fatalf("assignments = %+v", work.Assignments)
+	}
+	for _, tc := range []struct {
+		token, lease string
+		want         int
+	}{
+		{managementKey, work.Assignments[0].Lease, http.StatusUnauthorized},
+		{paired.Token, "missing:0:1", http.StatusGone},
+		{paired.Token, work.Assignments[0].Lease, http.StatusNotFound},
+	} {
+		var body bytes.Buffer
+		compressor := gzip.NewWriter(&body)
+		_, _ = compressor.Write([]byte(`{"try_id":"` + tc.lease + `"}`))
+		if err := compressor.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v8/benchmark-runner/logs", &body)
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Encoding", "gzip")
+		recorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(recorder, req)
+		if recorder.Code != tc.want {
+			t.Fatalf("runner logs status = %d, want %d: %s", recorder.Code, tc.want, recorder.Body)
+		}
 	}
 
 	// Limited to a provider without credentials, the same model must not be handed out.

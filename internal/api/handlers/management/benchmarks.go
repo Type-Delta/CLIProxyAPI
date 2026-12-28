@@ -34,7 +34,7 @@ var errBenchmarkNeedsClientKey = fmt.Errorf("%w: add a client API key first, so 
 // client authentication and credential selection.
 func (h *Handler) EnableBenchmarks(path string) error {
 	service, err := benchmark.New(benchmark.Options{Path: path, Usage: h.benchmarkUsage,
-		EnsureKey: h.ensureBenchmarkKey, Availability: h.benchmarkAvailability})
+		EnsureKey: h.ensureBenchmarkKey, Availability: h.benchmarkAvailability, ClickHouse: h.clickHouse.handle})
 	if err != nil {
 		return err
 	}
@@ -565,4 +565,35 @@ func (h *Handler) ReportBenchmarkRunner(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusNoContent)
+}
+
+// UploadBenchmarkRunnerLogs stores logs independently of the task result.
+func (h *Handler) UploadBenchmarkRunnerLogs(c *gin.Context) {
+	logging.SkipGinRequestLogging(c)
+	service := h.requireBenchmarks(c)
+	if service == nil {
+		return
+	}
+	if !strings.EqualFold(c.GetHeader("Content-Encoding"), "gzip") {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "expected_gzip"})
+		return
+	}
+	switch err := service.StoreRunnerLogs(c.Request.Context(), c.Request.Body); {
+	case err == nil:
+		c.Status(http.StatusNoContent)
+	case errors.Is(err, benchmark.ErrUnknownTry):
+		c.JSON(http.StatusGone, gin.H{"error": "unknown_try"})
+	case errors.Is(err, benchmark.ErrTryRunning):
+		c.JSON(http.StatusConflict, gin.H{"error": "try_running"})
+	case errors.Is(err, benchmark.ErrNoLogStore):
+		// The runner treats this like a CPA without the route and asks again later.
+		c.JSON(http.StatusNotFound, gin.H{"error": "benchmark_logs_need_clickhouse"})
+	case errors.Is(err, benchmark.ErrLogTooLarge):
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "logs_too_large"})
+	case errors.Is(err, benchmark.ErrInvalid):
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_logs"})
+	default:
+		log.WithError(err).Warn("failed to store benchmark runner logs")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "benchmark_logs_unavailable"})
+	}
 }

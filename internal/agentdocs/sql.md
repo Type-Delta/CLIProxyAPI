@@ -49,6 +49,10 @@ Queries use a separate read-only ClickHouse account with SELECT on the configure
 | `analytics_outcomes` | Client completion patches. Apply only to listed `attempt_ids`, ordered by `sequence`, joined by `proxy_request_id`. Event detail/query API applies these overlays for you; raw event client status may predate them. |
 | `analytics_rollups`, `analytics_request_rollups`, `analytics_retention_heads` | Retained aggregate generations and publication heads. Use the structured analytics API for totals across retention; summing all physical generations double-counts data. |
 | `analytics_quota_history` | Append-only quota observations; current cooldown is runtime state, queried through credentials and dry run. |
+| `benchmark_tries` | One row per lease or skipped task, including discarded tries. Contains model, case, result, canonical `session_id`, settled usage, resources and scan findings. |
+| `benchmark_steps` | Ordered trajectory steps and tool calls with matched observations. Join on `(set_id, try_id)`. |
+| `benchmark_files` | Redacted artifacts by `(set_id, try_id, name)`, with original byte count and truncation flag. |
+| `benchmark_samples` | Task and host measurements by `(set_id, try_id, at)`, including passing tries. |
 | `cpa_jobs` | Durable one-time import jobs and migration state. Inspect `state`, `detail`, `updated_at` for incomplete imports. |
 | `analytics_metadata`, `analytics_control`, `analytics_control_heads` | Internal analytics metadata and revisioned control state; use management APIs to interpret or modify it. |
 
@@ -212,3 +216,82 @@ LIMIT 100
 ```
 
 The mapping already returns `routing_trace_json` if only the trace is needed. GET `/v8/management/analytics/events/ATTEMPT_ID?start=START&end=END&time_zone=UTC` resolves trace labels and credential filename; supply RFC3339 bounds covering the attempt. SQL `routing_trace_json` is a nullable JSON String; candidate identifiers are credential pseudonyms. A null trace is missing evidence, not evidence that no rule matched. For current cooldown start with GET `/v8/management/routing/credentials` and its `cooldowns`; GET `/v8/management/credentials` adds file-credential detail, and POST `/v8/management/routing/dry-run` explains model-specific eligibility as shown in management docs. Historical SQL cannot establish current cooldown state.
+
+## Benchmark runs
+
+Use `set_id` to select the run and `try_id` to join its tries, transcript, files and resource samples. Use `FINAL` for current rows. `counted` is true for the final finished try of a task. Discarded tries stay available for diagnosis. Skips have a synthetic Logs ID shared by the target and reason, with separate rows for each case and repeat.
+
+List a model's tries in the latest run with archived rows. Inspect the effort, case and result before selecting a lease.
+
+```sql
+-- test-params: {"benchmark_model":"gpt-6.2-sol"}
+SELECT set_id, try_id, effort, case_id, repeat, try, result, reason, counted, session_id, total_tokens
+FROM benchmark_tries FINAL
+WHERE set_id = (SELECT max(set_id) FROM benchmark_tries)
+  AND model = {benchmark_model:String}
+ORDER BY effort, case_id, repeat, try
+LIMIT 200
+```
+
+Read the transcript in order. A step with multiple tool calls carries its message and reasoning on the first call row.
+
+```sql
+-- test-params: {"benchmark_set":"20261015T120000Z","benchmark_try":"20261015T120000Z:0:1"}
+SELECT step, call, at, source, message, reasoning, tool_name, tool_call_id, arguments, output
+FROM benchmark_steps FINAL
+WHERE set_id = {benchmark_set:String} AND try_id = {benchmark_try:String}
+ORDER BY step, call
+LIMIT 500
+```
+
+See what failed in grading. The grader writes its summary at the end, and the runner preserves that tail when it truncates the file. If there is no grading log, start with the try's `reason` and `detail`, then look for `margin.log` or a CLI log in `benchmark_files`.
+
+```sql
+-- test-params: {"benchmark_set":"20261015T120000Z","benchmark_try":"20261015T120000Z:0:1"}
+SELECT name, bytes, truncated, right(content, 16384) AS grading_tail
+FROM benchmark_files FINAL
+WHERE set_id = {benchmark_set:String} AND try_id = {benchmark_try:String} AND name = 'grading.log'
+```
+
+Find tool calls in a run whose arguments match a regular expression. A match is evidence of the command the model requested. Check the output to see what happened.
+
+```sql
+-- test-params: {"benchmark_set":"20261015T120000Z","command_pattern":"(?i)curl|wget"}
+SELECT try_id, step, call, tool_name, arguments, output
+FROM benchmark_steps FINAL
+WHERE set_id = {benchmark_set:String} AND call > 0 AND match(arguments, {command_pattern:String})
+ORDER BY try_id, step, call
+LIMIT 200
+```
+
+Find raw requests for Codex CLI and Claude Code using the try's canonical session ID. The prefix match includes children sharing that session; a child with its own session needs a separate lookup. Set the time bounds to cover the try.
+
+```sql
+-- test-params: {"benchmark_session":"codex:bench-fixture","start":"2026-10-15 12:00:00","end":"2026-10-15 12:30:00"}
+SELECT request_id, proxy_request_id, started_at, path, status
+FROM requests FINAL
+WHERE started_at >= toDateTime64({start:String}, 3, 'UTC')
+  AND started_at < toDateTime64({end:String}, 3, 'UTC')
+  AND (session_id = {benchmark_session:String} OR startsWith(session_id, concat({benchmark_session:String}, ':agent:')))
+ORDER BY started_at
+LIMIT 200
+```
+
+Antigravity's benchmark session is recorded on analytics events. Use those events' proxy request IDs to find raw requests, whose session column can be empty. Raw requests and events follow their own capture and retention settings.
+
+```sql
+-- test-params: {"agy_benchmark_session":"agy:20261015T120000Z-1-1","start":"2026-10-15 12:00:00","end":"2026-10-15 12:30:00"}
+SELECT request_id, proxy_request_id, started_at, path, status
+FROM requests FINAL
+WHERE started_at >= toDateTime64({start:String}, 3, 'UTC')
+  AND started_at < toDateTime64({end:String}, 3, 'UTC')
+  AND proxy_request_id IN (
+    SELECT proxy_request_id
+    FROM analytics_events FINAL
+    WHERE is_deleted = 0 AND session_id = {agy_benchmark_session:String} AND proxy_request_id != ''
+      AND requested_at_ns >= toUnixTimestamp64Nano(toDateTime64({start:String}, 9, 'UTC'))
+      AND requested_at_ns < toUnixTimestamp64Nano(toDateTime64({end:String}, 9, 'UTC'))
+  )
+ORDER BY started_at
+LIMIT 200
+```

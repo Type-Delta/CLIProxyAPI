@@ -130,6 +130,7 @@ func (s *Service) startTasksLocked(ctx context.Context, set *Set, request PollRe
 		target := set.target(next.TargetID)
 		next.State, next.StartedAt = AttemptRunning, now
 		next.Tries++
+		s.dirtyArchiveLocked(set, next.ID)
 		response.Assignments = append(response.Assignments, Assignment{Lease: next.lease(set.ID), Case: next.Case,
 			Harness: target.Harness, Model: target.Model, Effort: target.Effort, TimeoutSeconds: int(attemptTimeout / time.Second)})
 		s.eventLocked(Event{Kind: EventTaskStarted, TargetID: next.TargetID, Case: next.Case})
@@ -416,6 +417,7 @@ func (s *Service) skipLocked(set *Set, reasonFor func(Target) string, now time.T
 		for index := range set.Attempts {
 			if attempt := &set.Attempts[index]; attempt.TargetID == target.ID && attempt.State == AttemptPending {
 				attempt.State, attempt.Outcome, attempt.Reason, attempt.EndedAt = AttemptDone, OutcomeInvalid, reason, now
+				s.dirtyArchiveLocked(set, attempt.ID)
 				skipped = append(skipped, attempt)
 			}
 		}

@@ -21,6 +21,7 @@ func (s *Server) registerManagementV8Routes() {
 	runner.Use(s.managementAvailabilityMiddleware(), s.mgmt.BenchmarkRunnerMiddleware())
 	runner.POST("/poll", s.mgmt.PollBenchmarkRunner)
 	runner.POST("/report", s.mgmt.ReportBenchmarkRunner)
+	runner.POST("/logs", s.mgmt.UploadBenchmarkRunnerLogs)
 
 	v8 := s.engine.Group(prefix)
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {

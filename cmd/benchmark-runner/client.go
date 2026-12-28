@@ -42,12 +42,28 @@ func (c *client) post(ctx context.Context, path string, body, target any) error 
 	if err != nil {
 		return err
 	}
+	return c.postBytes(ctx, path, data, "", target)
+}
+
+type postError struct {
+	status int
+	body   string
+}
+
+func (e *postError) Error() string {
+	return fmt.Sprintf("CPA returned HTTP %d: %.200s", e.status, e.body)
+}
+
+func (c *client) postBytes(ctx context.Context, path string, data []byte, encoding string, target any) error {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(data))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Content-Type", "application/json")
+	if encoding != "" {
+		request.Header.Set("Content-Encoding", encoding)
+	}
 	request.Header.Set("User-Agent", "cpa-benchmark-runner/"+runnerVersion)
 	response, err := c.http.Do(request)
 	if err != nil {
@@ -62,7 +78,7 @@ func (c *client) post(ctx context.Context, path string, body, target any) error 
 	case response.StatusCode == http.StatusUnauthorized:
 		return errUnauthorized
 	case response.StatusCode >= http.StatusMultipleChoices:
-		return fmt.Errorf("CPA returned HTTP %d: %.200s", response.StatusCode, payload)
+		return &postError{status: response.StatusCode, body: string(payload[:min(len(payload), 200)])}
 	case target == nil:
 		return nil
 	}
