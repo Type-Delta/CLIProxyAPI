@@ -41,6 +41,8 @@ const (
 
 	KindOutage        Kind = "provider.outage"
 	KindOverload      Kind = "provider.overload"
+	KindAuthRejected  Kind = "provider.auth_rejected"
+	KindServiceDenied Kind = "provider.service_denied"
 	KindLimitsChanged Kind = "provider.limits_changed"
 
 	KindRestarted          Kind = "cpa.restarted"
@@ -73,7 +75,7 @@ var kinds = []KindInfo{
 	{KindPriceChanged, ClassMarket, true}, {KindModelAdded, ClassMarket, false}, {KindModelRemoved, ClassMarket, false},
 	{KindBenchmarkRun, ClassBenchmark, false}, {KindBenchmarkConfig, ClassBenchmark, false}, {KindBenchmarkSuite, ClassBenchmark, false},
 	{KindBenchmarkResult, ClassBenchmark, true}, {KindBenchmarkRelease, ClassBenchmark, true},
-	{KindOutage, ClassProvider, true}, {KindOverload, ClassProvider, true}, {KindLimitsChanged, ClassProvider, true},
+	{KindOutage, ClassProvider, true}, {KindOverload, ClassProvider, true}, {KindAuthRejected, ClassProvider, false}, {KindServiceDenied, ClassProvider, false}, {KindLimitsChanged, ClassProvider, true},
 	{KindConfigChanged, ClassCPA, true}, {KindUpdated, ClassCPA, false}, {KindRestarted, ClassCPA, false}, {KindUncleanStop, ClassCPA, false},
 	{KindCredentialAdded, ClassCPA, false}, {KindCredentialRemoved, ClassCPA, false}, {KindCredentialDisabled, ClassCPA, false},
 	{KindCredentialEnabled, ClassCPA, false}, {KindError, ClassCPA, true}, {KindNetwork, ClassCPA, true},

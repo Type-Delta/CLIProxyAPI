@@ -45,6 +45,8 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 		{"openai", "gpt", "provider.timeout", 23 * time.Minute, 504, ""},
 		{"openai", "gpt", "provider.unavailable", 23*time.Minute + time.Second, 503, "backend network is unreachable"},
 		{"openai", "gpt", "provider.overloaded", 24 * time.Minute, 429, "We are experiencing unexpectedly high load"},
+		{"brandnew", "never-worked-auth", "provider.auth_rejected", 31 * time.Minute, 401, ""},
+		{"brandnew", "never-worked-denied", "provider.service_denied", 32 * time.Minute, 403, ""},
 	} {
 		event := c2r2LeaderboardEvent(i+1, row.name, row.provider, row.class == "")
 		event.RequestedAt = start.Add(row.offset)
@@ -90,6 +92,13 @@ func TestProviderFailureBucketsReadRawEvents(t *testing.T) {
 	got, err = s.ProviderFailureBuckets(ctx, start.Add(20*time.Minute), start.Add(25*time.Minute))
 	if err != nil || len(got) != 1 || got[0].Failures["provider.overloaded"] != 1 {
 		t.Fatalf("incorrect overload buckets: %+v, %v", got, err)
+	}
+	got, err = s.ProviderFailureBuckets(ctx, start.Add(30*time.Minute), start.Add(35*time.Minute))
+	if err != nil || len(got) != 1 || got[0].Provider != "brandnew" ||
+		got[0].Failures["provider.auth_rejected"] != 1 || got[0].Failures["provider.service_denied"] != 1 ||
+		!reflect.DeepEqual(got[0].Models["provider.auth_rejected"], []string{"never-worked-auth"}) ||
+		!reflect.DeepEqual(got[0].Models["provider.service_denied"], []string{"never-worked-denied"}) {
+		t.Fatalf("access errors on never-worked models missing from buckets: %+v, %v", got, err)
 	}
 	if _, err := s.ApplyRetention(ctx, start.Add(3*time.Hour), 1000); err != nil {
 		t.Fatal(err)

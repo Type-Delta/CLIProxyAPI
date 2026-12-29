@@ -331,3 +331,56 @@ func TestAntigravityOAuthSafeguardRejectionExplainsHarnessCompatibility(t *testi
 		t.Fatalf("rejection = %v, want actionable safeguard guidance", err)
 	}
 }
+
+func TestAntigravityOAuthSafeguardNanoBanana3UsesImageGenRequestType(t *testing.T) {
+	const ua = "antigravity/cli/1.5.15 (aidev_client; os_type=windows; arch=amd64; cl=1027820220; auth_method=consumer)"
+	const body = `{"contents":[{"role":"user","parts":[{"text":"Draw a banana"}]}]}`
+	const response = "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}}\n\n"
+	cfg := &config.Config{}
+	cfg.Antigravity.OAuthSafeguard = true
+	exec := NewAntigravityExecutor(cfg)
+	exec.referenceLoader = func() (*antigravitycapture.Profile, error) {
+		return &antigravitycapture.Profile{Version: "1.5.15", UserAgent: ua, ContentType: "application/json", EnvelopeUserAgent: "antigravity"}, nil
+	}
+	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", Metadata: map[string]any{
+		"access_token": "fixture-token", "project_id": "fixture-project", "expired": time.Now().Add(time.Hour).Format(time.RFC3339),
+	}}
+	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(upstream *http.Request) (*http.Response, error) {
+		wire, err := io.ReadAll(upstream.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := ojson.NewDoc(wire)
+		if doc.Get("requestType").Str != "image_gen" {
+			t.Fatalf("requestType = %q, want image_gen; wire=%s", doc.Get("requestType").Str, wire)
+		}
+		if !strings.HasPrefix(doc.Get("requestId").Str, "image_gen/") {
+			t.Fatalf("requestId = %q, want image_gen/ prefix; wire=%s", doc.Get("requestId").Str, wire)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(response))}, nil
+	}))
+	req := cliproxyexecutor.Request{Model: "gemini-nano-banana-3", Payload: []byte(body)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, Stream: true, Headers: http.Header{
+		"User-Agent": {"google-genai-sdk/1.79.1"}, "Content-Type": {"application/json"},
+	}}
+	stream, err := exec.ExecuteStream(ctx, auth, req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk := range stream.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+	}
+}
+
+func TestAntigravityOAuthEnvelopeMismatchAllowsCustomAgentWithSession(t *testing.T) {
+	withSession := ojson.NewDoc([]byte(`{"model":"gemini-4-neon","project":"p","requestId":"r1","userAgent":"antigravity","requestType":"custom_agent","request":{"sessionId":"s1","contents":[]}}`))
+	if reason := helps.AntigravityOAuthEnvelopeMismatch(withSession, false, "antigravity"); reason != "" {
+		t.Fatalf("custom_agent with sessionId rejected: %s", reason)
+	}
+	withoutSession := ojson.NewDoc([]byte(`{"model":"gemini-4-neon","project":"p","requestId":"r1","userAgent":"antigravity","requestType":"custom_agent","request":{"contents":[]}}`))
+	if reason := helps.AntigravityOAuthEnvelopeMismatch(withoutSession, false, "antigravity"); reason == "" {
+		t.Fatalf("custom_agent without sessionId unexpectedly allowed")
+	}
+}

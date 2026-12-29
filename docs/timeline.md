@@ -12,7 +12,7 @@ Every event has one kind, and the kind decides its class. Both are fixed in code
 | --- | --- | --- |
 | Models | launched, updated, retired, price changed, added to CPA, removed from CPA | Launch dates, retirement and prices come from the models.dev catalog that CPA already downloads for pricing. Added, removed and updated compare CPA's own model catalog between refreshes. |
 | Benchmarks | run, configuration changed, suite changed, published result, published suite | Runs and their changes are read from the [benchmark](benchmarks.md) results when asked. Published ones ship with CPA, each with a link to its source. |
-| Providers | outage, overload, limits changed | Outages and overloads are detected in stored requests. Limit changes are added by hand. |
+| Providers | outage, overload, authentication rejected, service denied, limits changed | Outages, overloads, auth rejections and service denials are detected in stored requests. Limit changes are added by hand. |
 | CPA | configuration changed, updated, restarted, stopped unexpectedly, credential added, removed, disabled or enabled, error, network issue | Recorded by CPA as they happen. |
 | Other | note | Added by hand. |
 
@@ -32,12 +32,13 @@ CPA looks for incidents every few minutes and goes over the last 6 hours again e
 | --- | --- |
 | Overload | At least 5 requests to a provider failed because its server broke down or could not be reached, and they are at least 30% of its requests |
 | Network issue | At least 8 connections failed, they are at least 50% of all requests, and at least half of the requests to every provider failed to connect |
+| Authentication rejected / Service denied | Any `provider.auth_rejected` or `provider.service_denied` error opens an incident immediately and closes after an hour without another occurrence |
 
 A server failure is a 5xx answer, a timeout, a connection that failed or broke off, or an overload error inside a response that had already started.
 
-A model that never succeeded on a provider is left out of all rules, because the provider does not serve it or it is set up wrongly.
+A model that never succeeded on a provider is left out of outage, overload and network rules, because the provider does not serve it or it is set up wrongly. `provider.auth_rejected` and `provider.service_denied` bypass that filter so newly added or always-denied credentials still appear.
 
-A 429 limits the caller and does not count, unless its message says that the server is overloaded. Neither do quota errors and rejected credentials. After a failure CPA may answer further requests with the same error until a cooldown ends. Those replayed errors count towards the minimum number of failures once 2 requests in the period really failed, but not towards the percentage, which covers only requests that reached the provider. When only one provider is in use, failures on CPA's own side of the network count as a network issue, because there is no other provider to compare with.
+A 429 limits the caller and does not count, unless its message says that the server is overloaded. Quota errors do not count either. After a failure CPA may answer further requests with the same error until a cooldown ends. Those replayed errors count towards the minimum number of failures once 2 requests in the period really failed, but not towards the percentage, which covers only requests that reached the provider. When only one provider is in use, failures on CPA's own side of the network count as a network issue, because there is no other provider to compare with.
 
 Configuration changes list the settings that changed, never their values. Saves within 10 minutes of each other become one event. Credential changes are noticed within a few minutes, and several of one provider become one event.
 

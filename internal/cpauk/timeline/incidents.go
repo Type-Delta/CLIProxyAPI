@@ -17,7 +17,7 @@ import (
 
 const (
 	incidentStateName   = "incidents"
-	incidentRuleVersion = 2
+	incidentRuleVersion = 3
 	incidentBucketWidth = 5 * time.Minute
 	// Read a day per query and give late usage events time to arrive.
 	incidentScanLimit = 24 * time.Hour
@@ -229,7 +229,8 @@ func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 func (r *IncidentRecorder) replacedIncidents(start time.Time) (clipped []Event, remove []string) {
 	for _, event := range r.journal.Select(func(event *Event) bool {
 		return event.Origin == OriginAutomatic &&
-			(event.Kind == KindNetwork || event.Kind == KindOverload || event.Kind == KindOutage) &&
+			(event.Kind == KindNetwork || event.Kind == KindOverload || event.Kind == KindOutage ||
+				event.Kind == KindAuthRejected || event.Kind == KindServiceDenied) &&
 			(!event.Start.Before(start) || event.Ongoing || event.End != nil && event.End.After(start))
 	}) {
 		if event.Start.Before(start) {
@@ -320,6 +321,7 @@ func (state *incidentState) advance(scan *incidentScan, start, end time.Time, wh
 	}
 	for at := start; at.Before(end); at = at.Add(incidentBucketWidth) {
 		state.scanOverloads(at, scan.buckets[at], scan.outages, events)
+		state.scanAccessErrors(at, scan.buckets[at], events)
 		state.closeIdle(at, false, events)
 	}
 	return events
@@ -395,6 +397,51 @@ func (state *incidentState) scanOverloads(at time.Time, buckets []backend.Failur
 	}
 }
 
+// scanAccessErrors records provider.auth_rejected and provider.service_denied errors.
+// A single occurrence is enough because CPA immediately cools down or disables the affected credential.
+func (state *incidentState) scanAccessErrors(at time.Time, buckets []backend.FailureBucket, events map[string]Event) {
+	accessKinds := []struct {
+		kind  Kind
+		class string
+		title string
+	}{
+		{KindAuthRejected, "provider.auth_rejected", "Authentication rejected"},
+		{KindServiceDenied, "provider.service_denied", "Service denied"},
+	}
+	for _, bucket := range buckets {
+		if bucket.Provider == "" {
+			continue
+		}
+		for _, spec := range accessKinds {
+			sample := bucketSample(at, bucket, []string{spec.class})
+			sample.Providers = []string{bucket.Provider}
+			state.observeImmediate(spec.kind, spec.title, bucket.Provider, sample, events)
+		}
+	}
+}
+
+func (state *incidentState) observeImmediate(kind Kind, title, provider string, sample incidentSample, updated map[string]Event) {
+	if sample.Failed == 0 {
+		return
+	}
+	key := string(kind) + ":" + provider
+	track := state.Tracks[key]
+	if track == nil {
+		track = &incidentTrack{
+			Event: Event{
+				ID: fmt.Sprintf("%s:%d", key, sample.At.Unix()), Kind: kind, Class: ClassProvider,
+				Start: sample.At, Ongoing: true, Precision: PrecisionExact, Severity: SeverityCritical,
+				Title: title, Origin: OriginAutomatic, Stats: make(map[string]float64),
+			},
+		}
+		state.Tracks[key] = track
+	}
+	track.LastBad = sample.At
+	track.addSample(sample)
+	track.Event.UpdatedAt = sample.At.Add(incidentBucketWidth)
+	updated[track.Event.ID] = cloneEvent(track.Event)
+}
+
 // closeIdle ends incidents that recovered or went quiet, and forgets single bad periods.
 func (state *incidentState) closeIdle(at time.Time, network bool, events map[string]Event) {
 	for key, track := range state.Tracks {
@@ -407,11 +454,19 @@ func (state *incidentState) closeIdle(at time.Time, network bool, events map[str
 			}
 			continue
 		}
+		quiet := at.Sub(track.LastBad)
+		if track.Event.Kind == KindAuthRejected || track.Event.Kind == KindServiceDenied {
+			// Access errors affect a single credential that CPA immediately disables or cools down,
+			// so unrelated successes on other credentials are not recovery evidence.
+			if quiet >= incidentQuietTime {
+				state.closeIncident(key, track, at.Add(incidentBucketWidth), events)
+			}
+			continue
+		}
 		var succeeded int64
 		for _, sample := range track.Quiet {
 			succeeded += sample.Succeeded
 		}
-		quiet := at.Sub(track.LastBad)
 		if quiet >= incidentIdleLimit || quiet >= incidentQuietTime && succeeded >= recoveryMinSuccesses {
 			state.closeIncident(key, track, at.Add(incidentBucketWidth), events)
 		}

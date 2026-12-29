@@ -145,8 +145,9 @@ func (s *Store) ProviderFailureBuckets(ctx context.Context, start, end time.Time
 		" OR error_class='provider.overloaded' AND coalesce(upstream_status_code,0) BETWEEN 400 AND 499"+
 		" AND NOT match(coalesce(upstream_error_body,''),'(?i)overloaded|server_error|high load'),'provider.rate_limited',coalesce(error_class,''))") + ") AS class," +
 		" toInt64(count()), groupUniqArrayIf(model, model!='' AND class IN " +
-		" ('provider.overloaded','provider.unavailable','provider.timeout','provider.connection','cpa.network'))" +
-		" FROM (" + raw.SQL + ") WHERE has(?," + workingModelKey + ") GROUP BY bucket, provider, class ORDER BY bucket, provider, class"
+		" ('provider.overloaded','provider.unavailable','provider.timeout','provider.connection','provider.auth_rejected','provider.service_denied','cpa.network'))" +
+		" FROM (" + raw.SQL + ") WHERE has(?," + workingModelKey + ") OR class IN ('provider.auth_rejected','provider.service_denied')" +
+		" GROUP BY bucket, provider, class ORDER BY bucket, provider, class"
 	rows, err := s.db.Conn().Query(ctx, statement, append(raw.Args, working)...)
 	if err != nil {
 		return nil, fmt.Errorf("query provider failure buckets: %w", err)

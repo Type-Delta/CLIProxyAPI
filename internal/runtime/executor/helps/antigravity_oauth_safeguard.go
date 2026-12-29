@@ -81,12 +81,13 @@ func AntigravityOAuthEnvelopeMismatch(doc *ojson.Doc, countTokens bool, envelope
 		return "the envelope userAgent must be antigravity"
 	}
 	switch doc.Get("requestType").Str {
-	case "agent":
+	case "agent", "custom_agent":
 		session := doc.Get("request.sessionId")
 		if session.Type != ojson.String || strings.TrimSpace(session.Str) == "" {
 			return "agent requests require a session ID"
 		}
-	case "image_gen", "web_search":
+	case "image_gen", "web_search", "chat", "eval", "plan", "mquery", "command", "fastapply",
+		"checkpoint", "context_check", "agent_monitoring", "antigravity_review", "generate_commit_message":
 	default:
 		return "requestType must be a supported Antigravity request type"
 	}

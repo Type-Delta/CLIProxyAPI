@@ -103,7 +103,7 @@ func TestIncidentDetector(t *testing.T) {
 			bucket(0, "anthropic", 20, "cached.overloaded", 20), bucket(5, "anthropic", 20, "cached.overloaded", 20),
 			bucket(10, "anthropic", 20, "provider.rate_limited", 20), bucket(15, "anthropic", 20, "provider.rate_limited", 20),
 			bucket(20, "anthropic", 20, "provider.quota_exhausted", 20), bucket(25, "anthropic", 20, "provider.quota_exhausted", 20),
-			bucket(30, "anthropic", 20, "provider.auth_rejected", 20), bucket(35, "anthropic", 20, "provider.auth_rejected", 20),
+			bucket(30, "anthropic", 20, "cached.auth_rejected", 20), bucket(35, "anthropic", 20, "cached.service_denied", 20),
 		}},
 		{name: "flapping provider", kind: KindOverload, providers: []string{"anthropic"}, closed: true, end: 25 * time.Minute, attempts: 75, failed: 15,
 			buckets: []backend.FailureBucket{overload(0), healthy(5, 15), overload(10), healthy(15, 15), overload(20), healthy(80, 15)}},
@@ -280,4 +280,92 @@ func TestIncidentRecordsSurviveRebuildAndExpiry(t *testing.T) {
 	reader.first = start.Add(5 * 24 * time.Hour)
 	check("new requests", start.Add(5*24*time.Hour+time.Hour))
 	check("later", start.Add(6*24*time.Hour))
+}
+
+func TestIncidentDetectorAccessErrors(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, time.June, 1, 0, 0, 0, 0, time.UTC)
+	bucket := func(minutes int, provider string, attempts int64, class string, failed int64) backend.FailureBucket {
+		return backend.FailureBucket{
+			Start:    start.Add(time.Duration(minutes) * time.Minute),
+			Provider: provider,
+			Attempts: attempts,
+			Failures: map[string]int64{class: failed},
+			Models:   map[string][]string{class: {provider + "-model"}},
+		}
+	}
+	healthy := func(minutes int, provider string, attempts int64) backend.FailureBucket {
+		return backend.FailureBucket{
+			Start:    start.Add(time.Duration(minutes) * time.Minute),
+			Provider: provider,
+			Attempts: attempts,
+		}
+	}
+
+	for _, tt := range []struct {
+		name     string
+		class    string
+		wantKind Kind
+		buckets  []backend.FailureBucket
+		runAt    time.Duration
+		closed   bool
+		wantEnd  time.Duration
+		failed   float64
+	}{
+		{
+			name:     "single auth_rejected triggers immediately",
+			class:    "provider.auth_rejected",
+			wantKind: KindAuthRejected,
+			buckets:  []backend.FailureBucket{bucket(0, "antigravity", 1, "provider.auth_rejected", 1)},
+			runAt:    15 * time.Minute,
+			closed:   false,
+			failed:   1,
+		},
+		{
+			name:     "service_denied groups repeats and closes after quiet time without unrelated traffic",
+			class:    "provider.service_denied",
+			wantKind: KindServiceDenied,
+			buckets: []backend.FailureBucket{
+				bucket(0, "codex", 1, "provider.service_denied", 1),
+				healthy(5, "codex", 50),
+				bucket(10, "codex", 2, "provider.service_denied", 2),
+			},
+			runAt:   90 * time.Minute,
+			closed:  true,
+			wantEnd: 15 * time.Minute,
+			failed:  3,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			journal := newSourceTestJournal()
+			reader := &sourceTestFailureReader{first: start, buckets: tt.buckets}
+			recorder := NewIncidentRecorder(journal, reader, func() time.Time { return start.Add(tt.runAt) })
+			if err := recorder.Run(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if len(journal.events) != 1 {
+				t.Fatalf("expected 1 event, got %d: %+v", len(journal.events), journal.events)
+			}
+			for _, event := range journal.events {
+				if event.Kind != tt.wantKind {
+					t.Fatalf("kind = %s, want %s", event.Kind, tt.wantKind)
+				}
+				if event.Class != ClassProvider || event.Severity != SeverityCritical {
+					t.Fatalf("class=%s severity=%s, want provider/critical", event.Class, event.Severity)
+				}
+				if event.Ongoing == tt.closed {
+					t.Fatalf("ongoing=%v, want closed=%v", event.Ongoing, tt.closed)
+				}
+				if tt.closed && (event.End == nil || !event.End.Equal(start.Add(tt.wantEnd))) {
+					t.Fatalf("end=%v, want %v", event.End, start.Add(tt.wantEnd))
+				}
+				if event.Stats["failed"] != tt.failed {
+					t.Fatalf("failed=%.0f, want %.0f (stats=%+v)", event.Stats["failed"], tt.failed, event.Stats)
+				}
+				if len(event.Subject.Providers) != 1 || len(event.Subject.Models) != 1 {
+					t.Fatalf("unexpected subject: %+v", event.Subject)
+				}
+			}
+		})
+	}
 }
