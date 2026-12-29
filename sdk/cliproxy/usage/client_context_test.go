@@ -39,3 +39,27 @@ func TestClientContextAsExecutionParent(t *testing.T) {
 		t.Fatalf("cause=%v", context.Cause(execution))
 	}
 }
+
+func TestCancelCausePrefersClientDisconnectWithoutAfterFuncRace(t *testing.T) {
+	for i := 0; i < 1000; i++ {
+		client, closeClient := context.WithCancel(context.Background())
+		root := WithClientRequestContext(context.Background(), client)
+		execution, cancel := context.WithCancelCause(root)
+		// Immediately cancel execution right after closing client, racing with AfterFunc.
+		closeClient()
+		CancelCause(root, cancel)
+		if !ClientRequestCanceled(execution) {
+			t.Fatalf("iteration %d: client disconnect lost to internal cancel (cause=%v)", i, context.Cause(execution))
+		}
+	}
+
+	// Internal cancellation before client disconnect must remain internal.
+	client, closeClient := context.WithCancel(context.Background())
+	root := WithClientRequestContext(context.Background(), client)
+	execution, cancel := context.WithCancelCause(root)
+	CancelCause(root, cancel)
+	closeClient()
+	if ClientRequestCanceled(execution) {
+		t.Fatalf("internal cancel misattributed as client disconnect (cause=%v)", context.Cause(execution))
+	}
+}

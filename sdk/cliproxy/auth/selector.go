@@ -975,6 +975,9 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 
 	availableByPriority, cooldownCount, earliest := collectAvailableByPriorityForRequest(ctx, auths, model, now, clientHeaders...)
 	if len(availableByPriority) == 0 {
+		lastCandidateErr := latestCandidateErrorForModel(auths, func(*Auth) string {
+			return model
+		})
 		if cooldownCount == len(auths) && !earliest.IsZero() {
 			providerForError := provider
 			if providerForError == "mixed" {
@@ -987,7 +990,7 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(*Auth) string {
 				return model
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, lastCandidateErr, claudeCooldown, claudeSignals)
 		}
 		var blockingReasons CredentialBlockingSummary
 		for _, candidate := range auths {
@@ -996,7 +999,7 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 				blockingReasons.RecordCandidate(ctx, candidate, model, now, clientHeaders...)
 			}
 		}
-		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, nil, blockingReasons.BlockingSummary())
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil

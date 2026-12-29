@@ -1011,12 +1011,14 @@ Credential retry, quota-force, independent-force and non-quota deadlines compose
 
 Credential refresh keeps independent fork cooldown state alongside upstream’s separately persisted non-auth deadlines. TOS suspension still takes precedence over request-error classification and later quota observations.
 
-**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`. `sdk/cliproxy/auth/{conductor_cooldown.go,conductor_lifecycle.go,cooldown_state.go,quota_observation.go,provider_quota_models.go,quota_reserve.go}`,
+`ApplyProviderQuotaBarsForModels` keeps an active quota cooldown intact when a bar reports only a tiny residual fraction (under 5%) whose `ResetAt` matches the active cooldown's reset window within 5 minutes, preventing oscillating provider summaries (such as Antigravity reporting 0.05%-0.54% remaining for an exhausted weekly window) from repeatedly clearing the cooldown and triggering repeated upstream 429s. A genuine recovery (remaining quota jumping to at least 5%, such as after a plan upgrade, or the reset window advancing past the 5-minute tolerance) still clears the cooldown immediately.
+
+**Implementation evidence:** `sdk/cliproxy/auth/conductor_cooldown.go`. `sdk/cliproxy/auth/{conductor_cooldown.go,conductor_lifecycle.go,cooldown_state.go,quota_observation.go,provider_quota_models.go,quota_reserve.go,quota_residual_and_cause_test.go}`,
 `internal/api/handlers/management/{api_tools.go,usage_probe.go,quota_reconcile.go,quota_reserve_probe.go,plugin_quota.go,config_v8.go,config_auth_index.go}`,
 `internal/pluginhost/quota_provider.go`, and the CPAMC quota adapters under
 `web/management-center/src/features/quota/providers/`.
 
-**Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/conductor_cooldown.go` now compares every new independent deadline as well as scoped layers; save/restore and reset epochs preserve provenance. Quota reconciliation, scoped-family/reset, delayed-restore, independent-cause and terminal-TOS tests pass.
+**Recorded validation:** On 2026-12-29, `TestApplyProviderQuotaBarsPreservesSameResetResidualCooldown`, `TestApplyProviderQuotaBarsRecoversWhenResetWindowAdvances`, the full `sdk/cliproxy/auth` suite, and management quota reconciliation tests pass (including `-race`). On 2026-11-18, `sdk/cliproxy/auth/conductor_cooldown.go` now compares every new independent deadline as well as scoped layers; save/restore and reset epochs preserve provenance. Quota reconciliation, scoped-family/reset, delayed-restore, independent-cause and terminal-TOS tests pass.
 
 On 2026-11-17, regressions reproduced blocked credentials after upstream manual
 resets, fresh quota reads bypassing reconciliation, and reserve saves waiting
@@ -1036,7 +1038,7 @@ and updated quota cards at desktop and mobile sizes with synthetic management
 responses, exactly one claim and no blanket reset. A disposable Docker container
 serves the panel and authenticated APIs with a matching packaged panel digest.
 
-**Last updated:** 2026-11-26
+**Last updated:** 2026-12-29
 
 ### DL023 — Retry rounds cover transport and status-less failures
 
@@ -2285,11 +2287,14 @@ Observed transport status is stored separately from the terminal failure.
 
 A request is canceled by the client only when its own request context closes first. The request
 bridge and reporter keep the first cancellation cause: internal cleanup, Home release and drain,
-retry siblings, and WebSocket cleanup carry an internal cause and fail on a CPA hop, and an
-observed provider error outranks a later disconnect. Stream executors retain usage observed
-before a read error, send interruption, or cancellation. Canceled events keep legacy
-`succeeded=true` and count as successes in aggregates, but are excluded from latency, generation
-time, throughput, and model speed cohorts.
+retry siblings, and WebSocket cleanup cancel through `usage.CancelCause`, which checks whether the
+bridged client request context has already ended before recording `ErrInternalCancellation` so the
+asynchronous `context.AfterFunc` bridge cannot lose a scheduling race to a handler's
+`<-c.Request.Context().Done()` select arm. Genuine internal cancellations carry an internal cause
+and fail on a CPA hop, and an observed provider error outranks a later disconnect. Stream executors
+retain usage observed before a read error, send interruption, or cancellation. Canceled events keep
+legacy `succeeded=true` and count as successes in aggregates, but are excluded from latency,
+generation time, throughput, and model speed cohorts.
 
 Historical rows are classified at read time by one shared classifier: failure hops are repaired,
 and attempts whose own error is `context canceled` read as canceled with an unknown source.
@@ -2315,17 +2320,18 @@ accepted ones in the background, so service shutdown keeps its full budget.
 
 **Implementation evidence:** `internal/runtime/executor/helps/usage_helpers.go`. `internal/cpauk/store/migrations/019_event_outcomes.sql`,
 `internal/cpauk/model/event_outcome.go`, `internal/cpauk/collector/{adapter.go,sanitizer.go}`,
-`sdk/cliproxy/usage/{manager.go,client_context.go}`, `sdk/api/handlers/handlers.go`,
+`sdk/cliproxy/usage/{manager.go,client_context.go,client_context_test.go}`, `sdk/api/handlers/{handlers.go,handlers_hop_metadata_test.go}`,
+`sdk/cliproxy/auth/home_selection.go`, `internal/runtime/executor/codex_websockets_duplex.go`,
 `internal/runtime/executor/helps/usage_helpers.go`, and the Claude, Codex, and
 OpenAI-compatible stream executors. `internal/runtime/executor/{gemini_vertex_executor.go,aistudio_executor.go,xai_executor_stream.go,stream_partial_usage_test.go}` cover these stream paths. `internal/runtime/executor/{codex_openai_images.go,codex_openai_images_cancellation_test.go}` and `TestCodexDirectImageClientCancellationRetainsObservedUsage` cover interrupted direct image delivery.
 `sdk/cliproxy/usage/detail.go` defines the clone, and
 `sdk/cliproxy/usage/manager_test.go` covers `TestManagerDeepClonesMeasurementsAcrossConsumersAndCaller`.
 
-**Recorded validation:** On 2026-11-18, `internal/runtime/executor/helps/usage_helpers.go` retains once-only failures, original cancellation cause, partial detail and observed upstream status. Native image, Claude Thread, Vertex/AI Studio/xAI partial-usage and collector outcome tests remain; executor/analytics suites and focused races pass.
+**Recorded validation:** On 2026-12-29, `TestCancelCausePrefersClientDisconnectWithoutAfterFuncRace` (1,000 iterations) and `TestHandlerCancelImmediatelyAfterClientDisconnectPreservesClientCause` (500 iterations) pass with `-race`, alongside `sdk/cliproxy/usage`, `sdk/api/handlers/...`, and `internal/runtime/executor/helps`. On 2026-11-18, `internal/runtime/executor/helps/usage_helpers.go` retains once-only failures, original cancellation cause, partial detail and observed upstream status. Native image, Claude Thread, Vertex/AI Studio/xAI partial-usage and collector outcome tests remain; executor/analytics suites and focused races pass.
 
 After delivering a translated Claude SSE error, the conductor retains the corresponding provider failure even when the downstream client closes in response to that frame. AI Studio's HTTP and relay stream fixtures exercise the ordering. Antigravity queues an in-band failure and its buffered usage before the conductor receives the error, including during bootstrap. The test holds downstream acknowledgement until after a usage queue fence.
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-29
 
 ### DL059 — Quota window history and hourly collection
 
@@ -4340,17 +4346,17 @@ complete executor package passes.
 
 ### DL096 — Failures classified by root cause
 
-Every failed attempt stores an `error_class` of the form `<category>.<subclass>`. The category names who caused the failure: `client`, `cpa`, `provider`, or `cached` (CPA replayed a stored cooldown or last error without contacting the provider). A format refusal by an OAuth safeguard is the client's (`client.safeguard_rejected`); a safeguard that cannot do its check, for example without a reference capture, is CPA's (`cpa.safeguard_failed`). An API key that reached its own CPA limit is also a client failure (`client.key_limit_reached`), because the limit works as configured. `internal/failureclass` is the only classifier. It reads the error envelope and message before the status code, because providers reuse 400 and 429 for quota, billing, account and capacity failures. Once an event has a class of this form, later reads and jobs keep it, since the evidence stored with an event is smaller than what was available when it was recorded. `docs/management-api-v8.md` and `internal/agentdocs/sql.md` list the values and the mapping for older rows.
+Every failed attempt stores an `error_class` of the form `<category>.<subclass>`. The category names who caused the failure: `client`, `cpa`, `provider`, or `cached` (CPA replayed a stored cooldown or last error without contacting the provider). A format refusal by an OAuth safeguard is the client's (`client.safeguard_rejected`); a safeguard that cannot do its check, for example without a reference capture, is CPA's (`cpa.safeguard_failed`). An API key that reached its own CPA limit (`client.key_limit_reached`) or hit a local benchmark-key restriction (`client.policy_denied`) is also a client failure. Upstream account, org, plan, ToS, verification, OAuth-for-org, model-access, and geo-hosting refusals classify under `provider.service_denied` (and `cached.service_denied`), keeping `provider.auth_rejected` for credential/token failures. `cached.timeout`, `cached.unavailable`, and `cached.model_unavailable` preserve cached timeout, outage, and missing-model causes, and Antigravity attempt checks, candidate selection, and quota-reserve pool cooldowns propagate the underlying candidate/quota cause instead of `nil` or `auth_not_found`. `internal/failureclass` is the only classifier. It reads the error envelope and message before the status code, because providers reuse 400, 422, and 429 for quota, billing, account, availability, and capacity failures; it also classifies Cloudflare 524 timeouts, `cpa_to_client` `http2: response body closed` interruptions, Claude account rate-limit/credits exhaustion, and structured `model_not_found` errors ahead of broad prose matches. Once an event has a class of this form, later reads and jobs keep it, since the evidence stored with an event is smaller than what was available when it was recorded. `docs/management-api-v8.md` and `internal/agentdocs/sql.md` list the values and the mapping for older rows.
 
 An inference request that fails before any executor runs (bad key, unknown model, malformed body, key limit) is recorded once, as provider and model `cpa`/`unknown` with the requested model as alias. Requests without a valid key share a budget of 5 events per second with a burst of 100, so a flood of them cannot displace real attempts. Unknown URLs, model lists, token counting and management calls are not recorded.
 
 A startup job reclassifies stored failures once. It saves its position after each acknowledged batch, writes a new row version only when a class changes, and republishes rollups only where all their raw events still exist. Older rollups are normalized when read.
 
-**Implementation evidence:** `internal/failureclass/`, `internal/api/failure_recorder.go`, `sdk/cliproxy/usage/{correlation.go,delivery.go}`, `sdk/api/handlers/{handlers.go,handlers_routing.go}`, `internal/cpauk/collector/sanitizer.go`, `internal/cpauk/model/event_outcome.go`, `internal/cpauk/chstore/{reclassify.go,reclassify_rollups.go}`, `internal/api/analytics_options.go`, and their tests; `internal/api/failure_recorder_server_test.go` runs the real server.
+**Implementation evidence:** `internal/failureclass/`, `internal/api/failure_recorder.go`, `sdk/cliproxy/usage/{correlation.go,delivery.go}`, `sdk/cliproxy/auth/{antigravity_attempt.go,selector.go,conductor_selection.go,quota_residual_and_cause_test.go}`, `sdk/api/handlers/{handlers.go,handlers_routing.go}`, `internal/cpauk/collector/sanitizer.go`, `internal/cpauk/model/event_outcome.go`, `internal/cpauk/chstore/{reclassify.go,reclassify_rollups.go}`, `internal/api/analytics_options.go`, `internal/agentdocs/sql.md`, and their tests; `internal/api/failure_recorder_server_test.go` runs the real server.
 
-**Recorded validation:** On 2026-12-26, the classifier was replayed over 45 days of failures from a live deployment. A running server with ClickHouse and a scripted upstream stored the expected class for overload, quota, 5xx, rejected credential, broken stream, invalid parameter, unknown model, malformed body and wrong key, one event each.
+**Recorded validation:** On 2026-12-29, production audit regressions for `provider.service_denied`, `client.policy_denied`, `cached.{service_denied,timeout,unavailable,model_unavailable}`, Claude account rate/credits quota, Cloudflare 524 timeouts, `cpa_to_client` `http2: response body closed`, and cooldown error-cause propagation pass in `internal/failureclass`, `sdk/cliproxy/auth`, and `internal/cpauk/...`. On 2026-12-26, the classifier was replayed over 45 days of failures from a live deployment. A running server with ClickHouse and a scripted upstream stored the expected class for overload, quota, 5xx, rejected credential, broken stream, invalid parameter, unknown model, malformed body and wrong key, one event each.
 
-**Last updated:** 2026-12-26
+**Last updated:** 2026-12-29
 
 ### DL097 — Request health and its projection
 

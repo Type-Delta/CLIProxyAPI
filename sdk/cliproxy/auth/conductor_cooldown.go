@@ -2463,18 +2463,27 @@ func (m *Manager) ApplyProviderQuotaReport(ctx context.Context, authID string, e
 	return m.ApplyProviderQuotaReportForModels(ctx, authID, exhausted, resetAt, nil)
 }
 
+const (
+	// residualQuotaRecoveryThresholdPercent keeps tiny oscillating fractions
+	// reported for the same reset window (such as Antigravity 0.05%-0.54%)
+	// from clearing an active quota cooldown until the window actually resets
+	// or remaining quota jumps meaningfully (for example after a plan upgrade).
+	residualQuotaRecoveryThresholdPercent = 5.0
+	residualQuotaResetMatchWindow         = 5 * time.Minute
+)
+
 // ApplyProviderQuotaReportForModels applies a provider quota report to the
 // selected model states. A nil model list keeps the historical credential-wide
 // behavior; a non-nil list lets providers with independent model allowances
 // recover one family without clearing another family's cooldown.
 func (m *Manager) ApplyProviderQuotaReportForModels(ctx context.Context, authID string, exhausted bool, resetAt time.Time, modelIDs []string) (bool, error) {
-	return m.applyProviderQuotaReport(ctx, authID, exhausted, resetAt, modelIDs, false, false)
+	return m.applyProviderQuotaReport(ctx, authID, exhausted, resetAt, modelIDs, false, false, nil)
 }
 
 // ApplyProviderQuotaRecovery releases a recovered allowance, including an older
 // credential-wide quota refusal. Independent limits on other models survive.
 func (m *Manager) ApplyProviderQuotaRecovery(ctx context.Context, authID string, modelIDs []string) (bool, error) {
-	return m.applyProviderQuotaReport(ctx, authID, false, time.Time{}, modelIDs, true, false)
+	return m.applyProviderQuotaReport(ctx, authID, false, time.Time{}, modelIDs, true, false, nil)
 }
 
 // ApplyProviderQuotaBars reconciles credential-wide normalized quota windows.
@@ -2489,15 +2498,20 @@ func (m *Manager) ApplyProviderQuotaBarsForModels(ctx context.Context, authID st
 	if len(bars) == 0 {
 		return false, nil
 	}
+	now := time.Now()
 	var reset time.Time
+	var residualResets []time.Time
 	for _, bar := range bars {
 		if math.IsNaN(bar.RemainingPercent) || math.IsInf(bar.RemainingPercent, 0) || bar.RemainingPercent < 0 || bar.RemainingPercent > 100 {
 			return false, nil
 		}
 		if bar.RemainingPercent > 0 {
+			if bar.RemainingPercent < residualQuotaRecoveryThresholdPercent && bar.ResetAt.After(now) {
+				residualResets = append(residualResets, bar.ResetAt.Round(0))
+			}
 			continue
 		}
-		if !bar.ResetAt.After(time.Now()) {
+		if !bar.ResetAt.After(now) {
 			return false, nil
 		}
 		if reset.IsZero() || bar.ResetAt.Before(reset) {
@@ -2505,12 +2519,12 @@ func (m *Manager) ApplyProviderQuotaBarsForModels(ctx context.Context, authID st
 		}
 	}
 	if reset.IsZero() {
-		return m.ApplyProviderQuotaRecovery(ctx, authID, modelIDs)
+		return m.applyProviderQuotaReport(ctx, authID, false, time.Time{}, modelIDs, true, false, residualResets)
 	}
 	return m.ApplyProviderQuotaReportForModels(ctx, authID, true, reset, modelIDs)
 }
 
-func (m *Manager) applyProviderQuotaReport(ctx context.Context, authID string, exhausted bool, resetAt time.Time, modelIDs []string, recoverCredential bool, resetObservation bool) (bool, error) {
+func (m *Manager) applyProviderQuotaReport(ctx context.Context, authID string, exhausted bool, resetAt time.Time, modelIDs []string, recoverCredential bool, resetObservation bool, residualResets []time.Time) (bool, error) {
 	if m == nil {
 		return false, nil
 	}
@@ -2549,6 +2563,14 @@ func (m *Manager) applyProviderQuotaReport(ctx context.Context, authID string, e
 	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) || m.cooldownDisabledForAuth(auth) {
 		m.mu.Unlock()
 		return false, nil
+	}
+	if !exhausted && len(residualResets) > 0 {
+		var keep bool
+		modelIDs, recoverCredential, keep = filterResidualQuotaRecoveryModels(auth, modelIDs, recoverCredential, residualResets, now)
+		if !keep {
+			m.mu.Unlock()
+			return false, nil
+		}
 	}
 	if !exhausted {
 		if resetObservation {
@@ -2789,6 +2811,83 @@ func recoverProviderQuotaState(auth *Auth, selectedModels map[string]struct{}, s
 		auth.Status = StatusActive
 	}
 	return changed
+}
+
+func quotaCooldownMatchesResidualReset(quota QuotaState, nextRetry time.Time, residualResets []time.Time, now time.Time) bool {
+	if len(residualResets) == 0 {
+		return false
+	}
+	target := quota.NextRecoverAt
+	if target.IsZero() {
+		target = nextRetry
+	}
+	if !target.After(now) {
+		return false
+	}
+	for _, resetAt := range residualResets {
+		diff := target.Sub(resetAt)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= residualQuotaResetMatchWindow {
+			return true
+		}
+	}
+	return false
+}
+
+// filterResidualQuotaRecoveryModels removes target models (and credential-wide
+// recovery) whose active quota cooldown matches a residual-fraction reset window.
+func filterResidualQuotaRecoveryModels(auth *Auth, modelIDs []string, recoverCredential bool, residualResets []time.Time, now time.Time) ([]string, bool, bool) {
+	if auth == nil || len(residualResets) == 0 {
+		return modelIDs, recoverCredential, true
+	}
+	credBlocked := (auth.Quota.Exceeded || auth.Unavailable) &&
+		isRecoverableQuotaCooldown(auth.Quota, auth.LastError) &&
+		quotaCooldownMatchesResidualReset(auth.Quota, auth.NextRetryAfter, residualResets, now)
+	if modelIDs == nil {
+		if credBlocked {
+			return nil, false, false
+		}
+		var allowed []string
+		anyBlocked := false
+		for modelID, state := range auth.ModelStates {
+			if state == nil || state.Status == StatusDisabled {
+				continue
+			}
+			if isRecoverableQuotaCooldown(state.Quota, state.LastError) &&
+				quotaCooldownMatchesResidualReset(state.Quota, state.NextRetryAfter, residualResets, now) {
+				anyBlocked = true
+				continue
+			}
+			allowed = append(allowed, modelID)
+		}
+		if !anyBlocked {
+			return nil, recoverCredential, true
+		}
+		if len(allowed) == 0 {
+			return nil, false, false
+		}
+		return allowed, false, true
+	}
+	filtered := make([]string, 0, len(modelIDs))
+	anyBlocked := credBlocked
+	for _, modelID := range modelIDs {
+		if state := existingModelState(auth, modelID); state != nil &&
+			isRecoverableQuotaCooldown(state.Quota, state.LastError) &&
+			quotaCooldownMatchesResidualReset(state.Quota, state.NextRetryAfter, residualResets, now) {
+			anyBlocked = true
+			continue
+		}
+		filtered = append(filtered, modelID)
+	}
+	if anyBlocked {
+		recoverCredential = false
+	}
+	if len(filtered) == 0 && !recoverCredential {
+		return nil, false, false
+	}
+	return filtered, recoverCredential, true
 }
 
 func isRecoverableQuotaCooldown(quota QuotaState, lastError *Error) bool {

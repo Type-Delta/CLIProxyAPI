@@ -144,7 +144,8 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 					deadline = state.nonQuotaCooldownUntil
 				}
 				if deadline.After(now) {
-					return &trustedRetryAfterError{cause: newModelCooldownError(model, "antigravity", deadline.Sub(now)), deadline: deadline}
+					cause := latestCandidateErrorForModel([]*Auth{auth}, func(*Auth) string { return model })
+					return &trustedRetryAfterError{cause: newModelCooldownErrorWithCause(model, "antigravity", deadline.Sub(now), cause), deadline: deadline}
 				}
 				return &Error{Message: "selected Antigravity model is unavailable", HTTPStatus: http.StatusServiceUnavailable}
 			}
@@ -152,7 +153,8 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 		}
 		if blocked && !(useCredits && antigravityCreditsAllowsTargetQuota(auth, state, now)) {
 			recordAntigravityAttemptedModel(ctx, auth.ID, model)
-			return &trustedRetryAfterError{cause: newModelCooldownError(model, "antigravity", next.Sub(now)), deadline: next}
+			cause := latestCandidateErrorForModel([]*Auth{auth}, func(*Auth) string { return model })
+			return &trustedRetryAfterError{cause: newModelCooldownErrorWithCause(model, "antigravity", next.Sub(now), cause), deadline: next}
 		}
 	}
 	return nil

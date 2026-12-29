@@ -837,7 +837,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 		parentCtx = coreusage.WithClientRequestContext(parentCtx, requestCtx)
 	}
 	newCtx, cancelCause := context.WithCancelCause(parentCtx)
-	cancel := func() { cancelCause(coreusage.ErrInternalCancellation) }
+	cancel := func() { coreusage.CancelCause(parentCtx, cancelCause) }
 
 	endpoint := ""
 	if c != nil && c.Request != nil {

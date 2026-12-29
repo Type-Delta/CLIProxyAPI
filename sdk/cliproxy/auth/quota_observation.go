@@ -107,5 +107,5 @@ func (m *Manager) applyProviderQuotaReset(ctx context.Context, authID string, mo
 		ctx = context.Background()
 	}
 	ctx = context.WithValue(ctx, quotaResetBarsKey{}, barIDs)
-	return m.applyProviderQuotaReport(ctx, authID, false, time.Time{}, modelIDs, recoverCredential, true)
+	return m.applyProviderQuotaReport(ctx, authID, false, time.Time{}, modelIDs, recoverCredential, true, nil)
 }

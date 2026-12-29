@@ -19,10 +19,10 @@ type Input struct {
 }
 
 var validClasses = []string{
-	"client.invalid_api_key", "client.invalid_request", "client.unsupported_parameter", "client.context_length", "client.payload_too_large", "client.model_not_found", "client.content_policy", "client.not_found", "client.safeguard_rejected", "client.key_limit_reached",
+	"client.invalid_api_key", "client.invalid_request", "client.unsupported_parameter", "client.context_length", "client.payload_too_large", "client.model_not_found", "client.content_policy", "client.not_found", "client.safeguard_rejected", "client.policy_denied", "client.key_limit_reached",
 	"cpa.safeguard_failed", "cpa.credential_unavailable", "cpa.network", "cpa.upstream_request_invalid", "cpa.interrupted", "cpa.internal",
-	"provider.overloaded", "provider.quota_exhausted", "provider.rate_limited", "provider.auth_rejected", "provider.unavailable", "provider.timeout", "provider.connection", "provider.model_unavailable", "provider.other",
-	"cached.quota_exhausted", "cached.overloaded", "cached.rate_limited", "cached.auth_rejected", "cached.credential_unavailable", "cached.other",
+	"provider.overloaded", "provider.quota_exhausted", "provider.rate_limited", "provider.auth_rejected", "provider.service_denied", "provider.unavailable", "provider.timeout", "provider.connection", "provider.model_unavailable", "provider.other",
+	"cached.quota_exhausted", "cached.overloaded", "cached.rate_limited", "cached.auth_rejected", "cached.service_denied", "cached.unavailable", "cached.timeout", "cached.model_unavailable", "cached.credential_unavailable", "cached.other",
 }
 
 const maxScanBytes = 16 * 1024
@@ -101,7 +101,8 @@ func classify(in Input, depth int) string {
 	}
 	// Once the provider answered, these phrases describe the provider's own calls.
 	answered := in.UpstreamStatus >= http.StatusBadRequest
-	if !answered && strings.Contains(text, "context canceled") {
+	cpaToClient := strings.EqualFold(strings.TrimSpace(in.FailureHop), "cpa_to_client")
+	if !answered && (strings.Contains(text, "context canceled") || (cpaToClient && strings.Contains(text, "http2: response body closed"))) {
 		return "cpa.interrupted"
 	}
 	if !answered && isNetwork(text) {
@@ -112,7 +113,7 @@ func classify(in Input, depth int) string {
 	// client wording in the message does not count.
 	if in.UpstreamStatus >= http.StatusInternalServerError {
 		switch {
-		case isPolicy(code, typ, ""):
+		case isPolicy(code, typ, "", ""):
 			return "client.content_policy"
 		case isContextLength(code, "", ""):
 			return "client.context_length"
@@ -129,7 +130,7 @@ func classify(in Input, depth int) string {
 	}
 
 	// Structured client errors take precedence over status fallbacks.
-	if isPolicy(code, typ, text) {
+	if isPolicy(code, typ, message, text) {
 		return "client.content_policy"
 	}
 	if isContextLength(code, message, text) {
@@ -145,16 +146,24 @@ func classify(in Input, depth int) string {
 		switch {
 		case status == http.StatusPaymentRequired || isQuota(code, typ, reason, message, text):
 			return "provider.quota_exhausted"
+		case isServiceDenied(code, typ, message, text):
+			return "provider.service_denied"
 		case status == http.StatusUnauthorized || status == http.StatusForbidden:
 			return "provider.auth_rejected"
 		case status >= http.StatusInternalServerError && isOverloaded(code, typ, reason, message, text):
 			return "provider.overloaded"
 		}
 	}
+	if isModelNotFound(code, typ, message, text) {
+		if upstream || (text == "not_found" && (in.Status == http.StatusNotFound || in.UpstreamStatus == http.StatusNotFound)) {
+			return "provider.model_unavailable"
+		}
+		return "client.model_not_found"
+	}
 	if isUnsupported(code, message, text) {
 		return "client.unsupported_parameter"
 	}
-	if in.Status == http.StatusRequestEntityTooLarge || in.UpstreamStatus == http.StatusRequestEntityTooLarge {
+	if in.Status == http.StatusRequestEntityTooLarge || in.UpstreamStatus == http.StatusRequestEntityTooLarge || strings.Contains(text, "decoded body exceeds") {
 		return "client.payload_too_large"
 	}
 	if isInvalidAPIKey(code, message, text) {
@@ -163,16 +172,13 @@ func classify(in Input, depth int) string {
 		}
 		return "client.invalid_api_key"
 	}
-	if isModelNotFound(code, typ, message, text) {
-		if upstream || (text == "not_found" && (in.Status == http.StatusNotFound || in.UpstreamStatus == http.StatusNotFound)) {
-			return "provider.model_unavailable"
-		}
-		return "client.model_not_found"
+	if isClientPolicyDenied(text, upstream) {
+		return "client.policy_denied"
 	}
 	if isClientNotFound(text) {
 		return "client.not_found"
 	}
-	if code == "invalid_request_error" || typ == "invalid_request_error" || strings.Contains(text, "invalid_request_error") || strings.Contains(text, "invalid request") && (in.Status == http.StatusBadRequest || in.Status == http.StatusUnprocessableEntity || in.UpstreamStatus == http.StatusBadRequest || in.UpstreamStatus == http.StatusUnprocessableEntity) || strings.Contains(reason, "request_body_invalid") || strings.Contains(text, "too many inline media segments") || strings.Contains(text, "incorrect role information") || strings.Contains(text, "message content does not match any supported variant") || fields.status == "invalid_argument" || strings.Contains(typ, "badrequest") || in.UpstreamStatus == http.StatusUnprocessableEntity {
+	if code == "invalid_request_error" || typ == "invalid_request_error" || strings.Contains(text, "invalid_request_error") || strings.Contains(text, "invalid request") && (in.Status == http.StatusBadRequest || in.Status == http.StatusUnprocessableEntity || in.UpstreamStatus == http.StatusBadRequest || in.UpstreamStatus == http.StatusUnprocessableEntity) || strings.Contains(reason, "request_body_invalid") || strings.Contains(text, "too many inline media segments") || strings.Contains(text, "incorrect role information") || strings.Contains(text, "message content does not match any supported variant") || strings.Contains(text, "failed to deserialize the json body") || fields.status == "invalid_argument" || strings.Contains(typ, "badrequest") || (in.UpstreamStatus == http.StatusUnprocessableEntity && !isUnavailable(code, typ, message, text, in)) {
 		return "client.invalid_request"
 	}
 
@@ -180,6 +186,9 @@ func classify(in Input, depth int) string {
 	// quota, route limits, and capacity failures distinct when all use 429.
 	if isQuota(code, typ, reason, message, text) {
 		return "provider.quota_exhausted"
+	}
+	if isServiceDenied(code, typ, message, text) {
+		return "provider.service_denied"
 	}
 	if isAuthRejected(code, typ, message, text, in) {
 		return "provider.auth_rejected"
@@ -193,9 +202,6 @@ func classify(in Input, depth int) string {
 	if !upstream && (code == "internal_server_error" || code == "internal_error" || text == "internal error" || message == "internal error") {
 		return "cpa.internal"
 	}
-	if in.Status == http.StatusTooManyRequests || in.Status == 529 || in.UpstreamStatus == http.StatusTooManyRequests || in.UpstreamStatus == 529 {
-		return "provider.overloaded"
-	}
 	if isConnection(text) {
 		return "provider.connection"
 	}
@@ -204,6 +210,9 @@ func classify(in Input, depth int) string {
 	}
 	if isUnavailable(code, typ, message, text, in) {
 		return "provider.unavailable"
+	}
+	if in.Status == http.StatusTooManyRequests || in.Status == 529 || in.UpstreamStatus == http.StatusTooManyRequests || in.UpstreamStatus == 529 {
+		return "provider.overloaded"
 	}
 
 	if in.Status == http.StatusBadRequest && !upstream {
@@ -296,15 +305,18 @@ func isSafeguardFailure(code, text string) bool {
 }
 
 func isUpstreamRequestInvalid(code, typ, reason, text string) bool {
-	return code == "missingsessionid" || typ == "missingsessionid" || reason == "missingsessionid" || strings.Contains(text, "missingsessionid") || strings.Contains(text, "invalid gemini function call history") || strings.Contains(text, "missingsessionid")
+	return code == "missingsessionid" || typ == "missingsessionid" || reason == "missingsessionid" || strings.Contains(text, "missingsessionid") || strings.Contains(text, "invalid gemini function call history")
 }
 
-func isPolicy(code, typ, text string) bool {
+func isPolicy(code, typ, message, text string) bool {
 	switch code {
 	case "cyber_policy", "cyber_policy_violation", "bio_policy", "misalignment_policy_violation", "content_policy_violation", "image_content_policy_violation":
 		return true
 	}
 	if typ == "content_policy_error" || typ == "policy_violation" {
+		return true
+	}
+	if message == "request blocked." || message == "request blocked" {
 		return true
 	}
 	return strings.HasPrefix(text, "claude refusal") || text == "safety system refusal" || strings.Contains(text, "misalignment_policy_violation") || strings.Contains(text, "blocked by our safety systems") || strings.Contains(text, "cybersecurity risk")
@@ -315,7 +327,11 @@ func isContextLength(code, message, text string) bool {
 }
 
 func isUnsupported(code, message, text string) bool {
-	return code == "unsupported_value" || code == "unsupported_parameter" || strings.HasPrefix(message, "unsupported parameter") || strings.Contains(message, "not supported") || strings.Contains(text, "level \"minimal\" not supported") || strings.Contains(text, "hosted tool") && strings.Contains(text, "not supported") || strings.Contains(text, "does not support file input") || strings.Contains(text, "include_server_side_tool_invocations")
+	return code == "unsupported_value" || code == "unsupported_parameter" || strings.HasPrefix(message, "unsupported parameter") || strings.Contains(message, "not supported") || strings.Contains(message, "does not support") || strings.Contains(text, "does not support") || strings.Contains(text, "only text and image_url are supported") || strings.Contains(text, "level \"minimal\" not supported") || strings.Contains(text, "hosted tool") && strings.Contains(text, "not supported") || strings.Contains(text, "include_server_side_tool_invocations")
+}
+
+func isClientPolicyDenied(text string, upstream bool) bool {
+	return !upstream && (strings.Contains(text, "for benchmark tasks") || strings.Contains(text, "benchmark tasks cannot use"))
 }
 
 func isInvalidAPIKey(code, message, text string) bool {
@@ -334,31 +350,58 @@ func isQuota(code, typ, reason, message, text string) bool {
 	if code == "usage_limit_reached" || typ == "usage_limit_reached" || code == "subscription_sharing_usage_limit_exceeded" || code == "insufficient_balance" || code == "insufficient_quota" || code == "quota_exceeded" || code == "quota-exceeded" || code == "credential_quota" || code == "billing_hard_limit_reached" || strings.Contains(message, "credit balance is too low") || strings.EqualFold(reason, "monthly_request_count") {
 		return true
 	}
-	if text == "quota exhausted" || text == "credential_quota" || strings.HasPrefix(text, "you have reached the limit") {
+	if text == "quota" || text == "quota exhausted" || text == "credential_quota" || strings.HasPrefix(text, "you have reached the limit") {
 		return true
 	}
-	return strings.Contains(message, "individual quota reached") || strings.Contains(message, "usage limit has been reached") || strings.Contains(message, "usage limit reached") || strings.Contains(text, "insufficient_balance") || strings.Contains(text, "individual quota reached") || strings.Contains(text, "usage limit has been reached") || strings.Contains(text, "usage limit reached") || strings.Contains(text, "usage_limit_reached") || strings.Contains(text, "gousagelimiterror")
+	return strings.Contains(message, "individual quota reached") || strings.Contains(message, "usage limit has been reached") || strings.Contains(message, "usage limit reached") || strings.Contains(message, "would exceed your account's rate limit") || strings.Contains(text, "would exceed your account's rate limit") || strings.Contains(text, "credits_required") || strings.Contains(text, "usage credits are required") || strings.Contains(text, "insufficient_balance") || strings.Contains(text, "individual quota reached") || strings.Contains(text, "usage limit has been reached") || strings.Contains(text, "usage limit reached") || strings.Contains(text, "usage_limit_reached") || strings.Contains(text, "gousagelimiterror")
+}
+
+func isServiceDenied(code, typ, message, text string) bool {
+	if code == "oauth_not_allowed" || code == "oauth_not_allowed_for_organization" || code == "unsupported_country_region_territory" {
+		return true
+	}
+	for _, marker := range []string{
+		"oauth_not_allowed_for_organization",
+		"authentication is currently not allowed",
+		"organization has been disabled",
+		"hosted outside europe and the united states",
+		"country, region, or territory not supported",
+		"model access is disabled",
+		"service has been disabled in this account",
+		"violation of terms of service",
+		"verify your account to continue",
+		"subscription is required",
+		"account_on_hold",
+	} {
+		if strings.Contains(message, marker) || strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAuthRejected(code, typ, message, text string, in Input) bool {
-	if code == "oauth_not_allowed" || code == "authentication_error" || code == "permission_error" || typ == "authentication_error" || strings.Contains(message, "oauth access token has been revoked") || strings.Contains(message, "bearer token included in the request is invalid") || strings.Contains(message, "authentication is currently not allowed") || strings.Contains(text, "account_on_hold") || strings.Contains(text, "oauth access token has been revoked") {
+	if code == "authentication_error" || code == "permission_error" || typ == "authentication_error" || strings.Contains(message, "oauth access token has been revoked") || strings.Contains(message, "bearer token included in the request is invalid") || strings.Contains(text, "oauth access token has been revoked") {
 		return true
 	}
 	return (in.UpstreamStatus == http.StatusUnauthorized || in.UpstreamStatus == http.StatusForbidden || in.Status == http.StatusUnauthorized || in.Status == http.StatusForbidden) && (in.UpstreamSent || in.UpstreamStatus != 0) && !strings.Contains(text, "oauth safeguard")
 }
 
 func isRateLimited(code, typ, message, text string) bool {
-	if code == "route_rate_limit_exceeded" || code == "rate_limit_exceeded" || typ == "rate_limit_error" || strings.Contains(text, "route_rate_limit_exceeded") {
-		return !strings.Contains(message, "servers are currently overloaded") && !strings.Contains(message, "inference service is overloaded") && !strings.Contains(message, "usage limit")
+	if code == "tier_limit_exceeded" || strings.Contains(message, "concurrency limit exceeded") {
+		return true
 	}
-	return strings.Contains(message, "would exceed your account's rate limit") || strings.Contains(text, "credits_required")
+	if code == "route_rate_limit_exceeded" || code == "rate_limit_exceeded" || typ == "rate_limit_error" || strings.Contains(text, "route_rate_limit_exceeded") || strings.Contains(message, "rate limit exceeded") || strings.Contains(message, "rate limit reached") {
+		return !strings.Contains(message, "servers are currently overloaded") && !strings.Contains(message, "inference service is overloaded") && !strings.Contains(message, "usage limit") && !strings.Contains(message, "at capacity")
+	}
+	return false
 }
 
 func isOverloaded(code, typ, reason, message, text string) bool {
 	if code == "server_is_overloaded" || code == "overloaded_error" || typ == "overloaded_error" || code == "upstream_rate_limited" || strings.Contains(text, "upstream_rate_limited") || typ == "service_unavailable_error" && strings.Contains(message, "overload") || strings.EqualFold(reason, "model_temporarily_unavailable") {
 		return true
 	}
-	for _, marker := range []string{"inference service is overloaded", "servers are currently overloaded", "stream disconnected", "stream closed before [done]", "incomplete sse data frame", "internal_error; received from peer", "stream internal_error", "upstream stream ended with incomplete sse data frame", "upstream stream closed before", "service is temporarily unavailable", "temporarily overloaded", "engine is currently overloaded", "unexpectedly high load", "no capacity available"} {
+	for _, marker := range []string{"inference service is overloaded", "servers are currently overloaded", "stream disconnected", "stream closed before [done]", "incomplete sse data frame", "internal_error; received from peer", "stream internal_error", "upstream stream ended with incomplete sse data frame", "upstream stream closed before", "temporarily overloaded", "engine is currently overloaded", "unexpectedly high load", "no capacity available", "at capacity"} {
 		if strings.Contains(text, marker) {
 			return true
 		}
@@ -367,7 +410,7 @@ func isOverloaded(code, typ, reason, message, text string) bool {
 }
 
 func isConnection(text string) bool {
-	return strings.Contains(text, "connection reset by peer") || strings.Contains(text, "protocol_error") || strings.Contains(text, "protocol error") || strings.Contains(text, "http2: response body closed") || strings.Contains(text, "goaway and closed the connection") || strings.Contains(text, "unexpected eof") || strings.Contains(text, "broken pipe")
+	return strings.Contains(text, "connection reset by peer") || strings.Contains(text, "protocol_error") || strings.Contains(text, "protocol error") || strings.Contains(text, "http2: response body closed") || strings.Contains(text, "goaway and closed the connection") || strings.Contains(text, "unexpected eof") || strings.HasSuffix(text, ": eof") || text == "eof" || strings.Contains(text, "use of closed network connection") || strings.Contains(text, "broken pipe")
 }
 
 func isNetwork(text string) bool {
@@ -375,14 +418,14 @@ func isNetwork(text string) bool {
 }
 
 func isTimeout(text string, in Input) bool {
-	if !strings.Contains(text, "dial tcp") && (strings.Contains(text, "i/o timeout") || strings.Contains(text, "deadline exceeded") || strings.Contains(text, "timed out") || strings.Contains(text, "tls handshake timeout")) {
+	if !strings.Contains(text, "dial tcp") && (strings.Contains(text, "i/o timeout") || strings.Contains(text, "deadline exceeded") || strings.Contains(text, "timed out") || strings.Contains(text, "tls handshake timeout") || strings.Contains(text, "a timeout occurred")) {
 		return true
 	}
-	return in.Status == http.StatusRequestTimeout || in.Status == http.StatusGatewayTimeout || in.UpstreamStatus == http.StatusRequestTimeout || in.UpstreamStatus == http.StatusGatewayTimeout
+	return in.Status == http.StatusRequestTimeout || in.Status == http.StatusGatewayTimeout || in.Status == 524 || in.UpstreamStatus == http.StatusRequestTimeout || in.UpstreamStatus == http.StatusGatewayTimeout || in.UpstreamStatus == 524
 }
 
 func isUnavailable(code, typ, message, text string, in Input) bool {
-	if code == "upstream_error" || strings.Contains(code, "upstream_unavailable") || strings.Contains(message, "upstream model service failed") || strings.Contains(text, "upstream model service failed") || strings.Contains(text, "upstream stream returned an error payload") || strings.Contains(text, "antigravity_target_unavailable") {
+	if code == "upstream_error" || strings.Contains(code, "upstream_unavailable") || strings.Contains(message, "upstream model service failed") || strings.Contains(text, "upstream model service failed") || strings.Contains(text, "upstream stream returned an error payload") || strings.Contains(text, "antigravity_target_unavailable") || strings.Contains(text, "dns resolution error") && strings.Contains(text, "cloudflare") {
 		return true
 	}
 	if in.UpstreamStatus >= 500 && in.UpstreamStatus <= 599 || in.Status >= 500 && in.Status <= 599 && (in.UpstreamSent || in.UpstreamStatus != 0) {

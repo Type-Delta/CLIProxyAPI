@@ -1824,6 +1824,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 				} else if strings.TrimSpace(state.StatusMessage) != "" {
 					modelErr = errors.New(state.StatusMessage)
 					modelTime = state.UpdatedAt
+				} else if state.Quota.Exceeded && strings.TrimSpace(state.Quota.Reason) != "" {
+					modelErr = errors.New(strings.TrimSpace(state.Quota.Reason))
+					modelTime = state.UpdatedAt
 				}
 			}
 		}
@@ -1846,6 +1849,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 			authTime = candidate.UpdatedAt
 		} else if strings.TrimSpace(candidate.StatusMessage) != "" {
 			authErr = errors.New(candidate.StatusMessage)
+			authTime = candidate.UpdatedAt
+		} else if candidate.Quota.Exceeded && strings.TrimSpace(candidate.Quota.Reason) != "" {
+			authErr = errors.New(strings.TrimSpace(candidate.Quota.Reason))
 			authTime = candidate.UpdatedAt
 		}
 		if authErr != nil {
@@ -4701,6 +4707,7 @@ type poolAvailabilitySnapshot struct {
 	totalCandidates   int
 	otherCandidates   int
 	reserveFirst      bool
+	latestErr         error
 }
 
 func (m *Manager) inspectPoolAvailabilityForModelAt(
@@ -4738,6 +4745,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 	hasExcluded := len(excluded) > 0
 
 	var snap poolAvailabilitySnapshot
+	var blockedCandidates []*Auth
 	for _, candidate := range m.auths {
 		if isAuthDisabled(candidate) {
 			continue
@@ -4809,6 +4817,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 		if reason == blockReasonCooldown {
 			snap.hasQuotaCooldown = true
 		}
+		blockedCandidates = append(blockedCandidates, candidate)
 		// Count every timed auto-recovery toward the pool's earliest reset,
 		// including transient non-cooldown blocks and timed reserve holds.
 		if reason != blockReasonDisabled && !next.IsZero() && next.After(now) {
@@ -4817,6 +4826,11 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 				snap.reserveFirst = held
 			}
 		}
+	}
+	if !snap.hasUnblocked && len(blockedCandidates) > 0 {
+		snap.latestErr = latestCandidateErrorForModel(blockedCandidates, func(candidate *Auth) string {
+			return m.selectionModelForAuth(candidate, model)
+		})
 	}
 	return snap
 }
@@ -4893,7 +4907,11 @@ func (m *Manager) annotatePoolCooldownTerminalErrorWithAttemptedAt(ctx context.C
 					break
 				}
 			}
-			return newModelCooldownErrorForCandidates(model, providerForError, snap.earliest.Sub(now), lastErr, isClaudeCooldownProvider(providerForError), nil)
+			cause := snap.latestErr
+			if cause == nil {
+				cause = &Error{Code: "credential_quota", Message: "quota exhausted"}
+			}
+			return newModelCooldownErrorForCandidates(model, providerForError, snap.earliest.Sub(now), cause, isClaudeCooldownProvider(providerForError), nil)
 		}
 		return lastErr
 	}

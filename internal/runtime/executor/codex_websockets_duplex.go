@@ -43,7 +43,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancelCause := context.WithCancelCause(ctx)
-	cancel := func() { cancelCause(coreusage.ErrInternalCancellation) }
+	cancel := func() { coreusage.CancelCause(ctx, cancelCause) }
 	// Duplex successors bypass dispatch, including automatic steering responses.
 	// Reader usage reporting uses ctx so post-cancel failure publishing still has
 	// request metadata; writer-side local HTTP calls derive from streamCtx so an

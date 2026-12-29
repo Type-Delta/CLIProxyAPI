@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -11,7 +12,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
-	"golang.org/x/net/context"
 )
 
 // Handlers build their execution context on context.Background(), so the
@@ -126,5 +126,22 @@ func TestRequestContextParentKeepsClientCancellationCause(t *testing.T) {
 	<-execution.Done()
 	if !coreusage.ClientRequestCanceled(execution) {
 		t.Fatalf("client cancellation was lost: %v", execution.Err())
+	}
+}
+
+func TestHandlerCancelImmediatelyAfterClientDisconnectPreservesClientCause(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := &BaseAPIHandler{Cfg: &config.SDKConfig{}}
+	for i := 0; i < 500; i++ {
+		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		client, closeClient := context.WithCancel(context.Background())
+		ginCtx.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(client)
+		execution, cancel := handler.GetContextWithCancel(nil, ginCtx, context.Background())
+		// Mimics select { case <-c.Request.Context().Done(): cancel(c.Request.Context().Err()) }.
+		closeClient()
+		cancel(client.Err())
+		if !coreusage.ClientRequestCanceled(execution) {
+			t.Fatalf("iteration %d: handler cancel beat AfterFunc and recorded internal cancellation (cause=%v)", i, context.Cause(execution))
+		}
 	}
 }

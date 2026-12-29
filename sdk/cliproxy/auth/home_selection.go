@@ -315,7 +315,7 @@ func (s *HomeDispatchSelection) AttemptContext(ctx context.Context) (context.Con
 		ctx = context.Background()
 	}
 	attemptCtx, cancelCause := context.WithCancelCause(ctx)
-	cancelAttempt := func() { cancelCause(usage.ErrInternalCancellation) }
+	cancelAttempt := func() { usage.CancelCause(ctx, cancelCause) }
 	if s == nil || s.attemptCancels == nil {
 		cancelAttempt()
 		return nil, func() {}, fmt.Errorf("Home dispatch selection has no attempt cancels")
