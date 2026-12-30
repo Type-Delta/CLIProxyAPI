@@ -306,6 +306,21 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 		_, _ = w.Write(baseDevin)
 	}))
 	t.Cleanup(devinSrv.Close)
+	promptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"tag_name":"rust-v0.180.0"}`))
+		case "/rust-v0.180.0/codex-rs/models-manager/src/model_info.rs":
+			_, _ = w.Write([]byte(`pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");`))
+		case "/rust-v0.180.0/codex-rs/models-manager/prompt.md":
+			_, _ = w.Write([]byte("You are Codex, a test fallback."))
+		case "/rust-v0.180.0/codex-rs/models-manager/models.json":
+			_, _ = w.Write([]byte(`{"models":[{"slug":"test-codex-official-prompt","base_instructions":"Exact prompt"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(promptSrv.Close)
 
 	var proxiedHits atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -345,6 +360,7 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 		Models: config.ModelCatalogs{
 			Catalog:      generalSrv.URL,
 			CodexCatalog: codexSrv.URL,
+			CodexPrompt:  promptSrv.URL,
 			DevinCatalog: devinSrv.URL,
 		},
 	}
@@ -359,8 +375,11 @@ func TestRefreshModelDefinitions_UsesConfiguredProxy(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
 	}
-	if proxiedHits.Load() != 3 {
-		t.Fatalf("proxiedHits = %d, want 3 (all three catalogs routed via configured proxy-url)", proxiedHits.Load())
+	if proxiedHits.Load() != 8 {
+		t.Fatalf("proxiedHits = %d, want 8 (catalogs and both prompt sources use proxy-url)", proxiedHits.Load())
+	}
+	if !strings.Contains(rec.Body.String(), promptSrv.URL+"/rust-v0.180.0/codex-rs/models-manager/models.json") {
+		t.Fatal("refresh response omitted the exact model prompt source")
 	}
 }
 

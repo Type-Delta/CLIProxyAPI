@@ -4322,13 +4322,13 @@ The Astra 6.3 and Sol rechecks found and the follow-up changes fixed alias-aware
 Serialized all ClickHouse pricing mutations with online reprice, and protected reprice’s legacy-import/close lifecycle check under the store lock. This closes the final audit concern about stale catalog writes and concurrent backend shutdown during online reprocessing.
 ### DL094 — Codex catalog prompt resolution
 
-The Codex model catalog keeps the upstream template for catalogued models. An uncatalogued `gpt-*` model inherits the nearest same-family template by version, or receives the generic prompt extracted from the latest pinned OpenAI Codex release. Non-GPT models retain the compact fallback so the serialized catalog remains within Codex's 1 MiB limit. Prompt refreshes keep the last accepted value and the embedded release prompt when a source, release tag, include path, or content validation fails. A configurable `models.codex-prompt` source follows the existing catalog source policy.
+CPA refreshes exact-model prompts from the latest OpenAI Codex release on startup, periodic catalog refresh, and manual refresh. It resolves prompts for the underlying model of an alias. Prompt precedence is the last valid official exact-model snapshot, an exact configured or upstream template, an exact bundled template, then the generic Codex prompt for GPT models or the compact fallback. A family template can supply capability metadata only. The legacy instruction field and instruction template use the same selected source. For catalogs near the 1 MiB limit, clients that support the canonical instruction template can omit redundant legacy copies. A failed prompt refresh retains the last valid snapshot and reports its status independently of model availability. A custom Markdown `models.codex-prompt` source supplies only the generic fallback.
 
 **Implementation evidence:** `internal/client/codex/models/models.go`, `internal/registry/{codex_prompt.go,catalog_config.go,catalog_sources.go}`, `internal/registry/models/codex_prompt.md`, `scripts/update-codex-prompt.sh`, and the focused catalog and prompt extraction tests.
 
-**Recorded validation:** Focused model and registry tests, `go vet ./...`, and the disposable server build pass. The full suite was run and reported unrelated pre-existing environment and management-panel artifact failures; the touched packages pass independently.
+**Recorded validation:** A Dockerized CPA refreshed a mirrored OpenAI Codex v0.180.0 release and emitted a 1,032,908-byte catalog with 65 models, all 15 exact release prompts, and an alias retaining the official prompt. Codex CLI v0.180.0 decoded the full catalog. Focused tests cover precedence, refresh failure, proxy use, and the response size limit.
 
-**Last updated:** 2026-12-17
+**Last updated:** 2026-12-30
 
 ### DL095 — Bounded Codex stream recovery and telemetry body reuse
 

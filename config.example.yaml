@@ -18,6 +18,8 @@ config-version: 8
 models:
   catalog: ""
   codex-catalog: ""
+  # The default reads prompts from the latest OpenAI Codex release.
+  # A Markdown source supplies the generic fallback only.
   codex-prompt: ""
   devin-catalog: ""
 

@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"fmt"
@@ -26,6 +27,7 @@ type codexPromptStore struct {
 	mu       sync.RWMutex
 	value    string
 	revision uint64
+	models   CodexModelPrompts
 }
 
 var codexClientPromptStore = &codexPromptStore{}
@@ -76,6 +78,118 @@ type codexPromptRelease struct {
 	TagName string `json:"tag_name"`
 }
 
+// CodexModelPrompt contains the instruction fields from one OpenAI Codex model.
+type CodexModelPrompt struct {
+	Base      string          `json:"base_instructions"`
+	Template  string          `json:"instructions_template"`
+	Variables json.RawMessage `json:"instructions_variables"`
+}
+
+// CodexModelPrompts is an immutable snapshot of model-specific release prompts.
+type CodexModelPrompts struct {
+	bySlug map[string]CodexModelPrompt
+}
+
+// GetCodexModelPrompts returns the most recent valid OpenAI release snapshot.
+func GetCodexModelPrompts() CodexModelPrompts {
+	codexClientPromptStore.mu.RLock()
+	defer codexClientPromptStore.mu.RUnlock()
+	return codexClientPromptStore.models
+}
+
+var bundledCodexModelPrompts, _ = parseCodexModelPrompts(embeddedCodexClientModelsJSON)
+
+// GetBundledCodexModelPrompts returns model-specific prompts shipped with CPA.
+func GetBundledCodexModelPrompts() CodexModelPrompts {
+	return bundledCodexModelPrompts
+}
+
+// Lookup returns the exact model's prompt, with an independent copy of its variables.
+func (p CodexModelPrompts) Lookup(slug string) CodexModelPrompt {
+	prompt := p.bySlug[slug]
+	prompt.Variables = bytes.Clone(prompt.Variables)
+	return prompt
+}
+
+func publishCodexModelPrompts(data []byte) ([]string, error) {
+	prompts, errParse := parseCodexModelPrompts(data)
+	if errParse != nil {
+		return nil, errParse
+	}
+	codexClientPromptStore.mu.Lock()
+	codexClientPromptStore.models = prompts
+	codexClientPromptStore.mu.Unlock()
+	return nil, nil
+}
+
+func parseCodexModelPrompts(data []byte) (CodexModelPrompts, error) {
+	var catalog struct {
+		Models []struct {
+			Slug     string           `json:"slug"`
+			Base     string           `json:"base_instructions"`
+			Messages CodexModelPrompt `json:"model_messages"`
+		} `json:"models"`
+	}
+	if errDecode := json.Unmarshal(data, &catalog); errDecode != nil {
+		return CodexModelPrompts{}, fmt.Errorf("decode Codex model prompts: %w", errDecode)
+	}
+	prompts := make(map[string]CodexModelPrompt, len(catalog.Models))
+	seen := make(map[string]struct{}, len(catalog.Models))
+	for _, model := range catalog.Models {
+		slug := strings.TrimSpace(model.Slug)
+		if slug == "" {
+			return CodexModelPrompts{}, fmt.Errorf("Codex model prompt has an empty slug")
+		}
+		if _, exists := seen[slug]; exists {
+			return CodexModelPrompts{}, fmt.Errorf("duplicate Codex model prompt for %q", slug)
+		}
+		seen[slug] = struct{}{}
+		prompt := model.Messages
+		prompt.Base = model.Base
+		if strings.TrimSpace(prompt.Base) == "" && strings.TrimSpace(prompt.Template) == "" {
+			continue
+		}
+		if raw := bytes.TrimSpace(prompt.Variables); len(raw) != 0 && raw[0] != '{' && !bytes.Equal(raw, []byte("null")) {
+			return CodexModelPrompts{}, fmt.Errorf("invalid Codex instruction variables for %q", slug)
+		}
+		prompts[slug] = prompt
+	}
+	if len(prompts) == 0 {
+		return CodexModelPrompts{}, fmt.Errorf("Codex release has no model prompts")
+	}
+	return CodexModelPrompts{bySlug: prompts}, nil
+}
+
+var codexModelPromptUpdater = &catalogUpdater{
+	fetchWithSource: func(ctx context.Context, source string) ([]byte, string, error) {
+		modelInfoURL, errURL := fetchCodexReleaseModelInfoURL(ctx, source)
+		if errURL != nil {
+			return nil, source, errURL
+		}
+		catalogURL, errCatalogURL := codexPromptURL(modelInfoURL, "../models.json")
+		if errCatalogURL != nil {
+			return nil, modelInfoURL, errCatalogURL
+		}
+		data, errRead := readCatalogSource(ctx, catalogURL)
+		return data, catalogURL, errRead
+	},
+	publish: publishCodexModelPrompts,
+}
+
+// Explicit prompt files only configure the generic fallback.
+func codexModelPromptSource(source string, local bool) string {
+	if source == embeddedCatalogSource || source == "disabled" {
+		return "disabled"
+	}
+	if isAbsoluteLocalPath(source) || strings.HasSuffix(strings.ToLower(source), ".md") {
+		if local {
+			return "disabled"
+		}
+		return ""
+	}
+	return source
+}
+
 func fetchCodexClientPrompt(ctx context.Context, source string) ([]byte, string, error) {
 	if source == embeddedCatalogSource {
 		return embeddedCodexPrompt, embeddedCatalogSource, nil
@@ -87,19 +201,7 @@ func fetchCodexClientPrompt(ctx context.Context, source string) ([]byte, string,
 		data, errRead := readCatalogSource(ctx, source)
 		return data, source, errRead
 	}
-	data, errRead := readCatalogSource(ctx, source)
-	if errRead != nil {
-		return nil, source, errRead
-	}
-	var release codexPromptRelease
-	if errDecode := json.Unmarshal(data, &release); errDecode != nil {
-		return nil, source, fmt.Errorf("decode Codex release metadata: %w", errDecode)
-	}
-	tag := strings.TrimSpace(release.TagName)
-	if tag == "" {
-		return nil, source, fmt.Errorf("Codex release metadata has no tag_name")
-	}
-	modelInfoURL, errURL := codexModelInfoURL(source, tag)
+	modelInfoURL, errURL := fetchCodexReleaseModelInfoURL(ctx, source)
 	if errURL != nil {
 		return nil, source, errURL
 	}
@@ -120,6 +222,25 @@ func fetchCodexClientPrompt(ctx context.Context, source string) ([]byte, string,
 	}
 	prompt, errRead := readCatalogSource(ctx, promptURL)
 	return prompt, promptURL, errRead
+}
+
+func fetchCodexReleaseModelInfoURL(ctx context.Context, source string) (string, error) {
+	if source == "" {
+		source = defaultCodexPromptSource
+	}
+	data, errRead := readCatalogSource(ctx, source)
+	if errRead != nil {
+		return "", errRead
+	}
+	var release codexPromptRelease
+	if errDecode := json.Unmarshal(data, &release); errDecode != nil {
+		return "", fmt.Errorf("decode Codex release metadata: %w", errDecode)
+	}
+	tag := strings.TrimSpace(release.TagName)
+	if tag == "" {
+		return "", fmt.Errorf("Codex release metadata has no tag_name")
+	}
+	return codexModelInfoURL(source, tag)
 }
 
 func isAbsoluteLocalPath(source string) bool {

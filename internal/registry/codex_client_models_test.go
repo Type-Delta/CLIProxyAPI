@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -129,6 +131,50 @@ func TestPublishCodexClientPromptKeepsLastValidValue(t *testing.T) {
 	got, _ := GetCodexClientGenericInstructions()
 	if got != "You are Codex, a valid test prompt." {
 		t.Fatalf("prompt after invalid publish = %q", got)
+	}
+}
+
+func TestCodexModelPromptRefreshKeepsLastValidCatalog(t *testing.T) {
+	previous := GetCodexModelPrompts()
+	t.Cleanup(func() {
+		codexClientPromptStore.mu.Lock()
+		codexClientPromptStore.models = previous
+		codexClientPromptStore.mu.Unlock()
+	})
+	const catalog = `{"models":[{"slug":"gpt-test-prompt","base_instructions":"","model_messages":{"instructions_template":"Exact official prompt","instructions_variables":{"a":"b"}}}]}`
+	var broken atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			_, _ = w.Write([]byte(`{"tag_name":"rust-v0.180.0"}`))
+		case "/rust-v0.180.0/codex-rs/models-manager/models.json":
+			if broken.Load() {
+				_, _ = w.Write([]byte(`{"models":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(catalog))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	updater := &catalogUpdater{fetchWithSource: codexModelPromptUpdater.fetchWithSource, publish: publishCodexModelPrompts}
+	got, errRefresh := updater.refreshOnDemand(context.Background(), server.URL, nil)
+	if errRefresh != nil || !got.Refreshed || !strings.HasSuffix(got.Source, "/rust-v0.180.0/codex-rs/models-manager/models.json") {
+		t.Fatalf("refresh = %+v, %v", got, errRefresh)
+	}
+	prompt := GetCodexModelPrompts().Lookup("gpt-test-prompt")
+	if prompt.Base != "" || prompt.Template != "Exact official prompt" || string(prompt.Variables) != `{"a":"b"}` {
+		t.Fatalf("wrong prompt: %+v", prompt)
+	}
+	prompt.Variables[0] = 'x'
+	broken.Store(true)
+	if _, errRefresh = updater.refreshOnDemand(context.Background(), server.URL, nil); errRefresh == nil {
+		t.Fatal("invalid release replaced the prompt snapshot")
+	}
+	kept := GetCodexModelPrompts().Lookup("gpt-test-prompt")
+	if kept.Template != "Exact official prompt" || string(kept.Variables) != `{"a":"b"}` {
+		t.Fatalf("refresh failure changed the snapshot: %+v", kept)
 	}
 }
 

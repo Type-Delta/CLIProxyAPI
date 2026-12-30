@@ -1877,6 +1877,59 @@ func TestCodexClientModelsResponse_NonTemplateCatalogStaysWithinOneMiB(t *testin
 	}
 }
 
+func TestCodexClientModelsResponse_GenericPromptBudgetIncludesEscapingAndCatalog(t *testing.T) {
+	generic, _ := registry.GetCodexClientGenericInstructions()
+	models := []map[string]any{{"id": "gpt-6.2-sol"}}
+	for i := 0; i < (1<<20)/(2*len(generic)); i++ {
+		models = append(models, map[string]any{"id": fmt.Sprintf("gpt-9.%d-unknown", i)})
+	}
+	result := BuildResponseForClient(models, nil, false, "")
+	body, errMarshal := MarshalCompact(result)
+	if errMarshal != nil || len(body) >= 1<<20 {
+		t.Fatalf("catalog size = %d, error = %v, want < 1MiB", len(body), errMarshal)
+	}
+	exact := 0
+	for _, model := range result["models"].([]map[string]any) {
+		if model["slug"] == "gpt-6.2-sol" {
+			exact = len(stringModelValue(model, "base_instructions"))
+		}
+	}
+	if exact <= len(codexClientFallbackInstructions) {
+		t.Fatal("size guard stripped exact instructions")
+	}
+}
+
+func TestCodexClientModelsResponse_PromptBudgetPreservesCanonicalAliasPrompts(t *testing.T) {
+	var inputs []map[string]any
+	for i := 0; i < 14; i++ {
+		inputs = append(inputs, map[string]any{"id": fmt.Sprintf("alias-%d/gpt-6.2-sol", i)})
+	}
+	legacy := BuildResponseForClient(inputs, nil, false, "0.153.4")
+	legacyModels := legacy["models"].([]map[string]any)
+	for _, version := range []string{"0.156.0", "", "cpa", "pi"} {
+		modern := BuildResponseForClient(inputs, nil, false, version)
+		body, errMarshal := MarshalCompact(modern)
+		if errMarshal != nil || len(body) >= 1<<20 {
+			t.Fatalf("catalog size for %q = %d, error = %v, want < 1MiB", version, len(body), errMarshal)
+		}
+		elided := 0
+		for i, model := range modern["models"].([]map[string]any) {
+			previous := legacyModels[i]
+			oldMessages := previous["model_messages"].(map[string]any)
+			newMessages := model["model_messages"].(map[string]any)
+			if previous["slug"] != model["slug"] || previous["base_instructions"] == "" || oldMessages["instructions_template"] != newMessages["instructions_template"] {
+				t.Fatalf("changed canonical prompt for %v (client %q)", model["slug"], version)
+			}
+			if model["base_instructions"] == "" {
+				elided++
+			}
+		}
+		if elided == 0 {
+			t.Fatalf("test did not exercise the redundant legacy field budget for %q", version)
+		}
+	}
+}
+
 func TestCodexClientModelsResponse_ResolvesUncataloguedGPTInstructions(t *testing.T) {
 	raw, revision := registry.GetCodexClientModelsSnapshot()
 	var payload codexClientModelsPayload
@@ -1914,6 +1967,7 @@ func TestCodexClientModelsResponse_ResolvesUncataloguedGPTInstructions(t *testin
 
 	response := BuildResponseForClient([]map[string]any{
 		{"id": "gpt-6.3-astra"},
+		{"id": "gpt-8.1-astra"},
 		{"id": "gpt-9.1-unknown"},
 		{"id": "claude-uncatalogued"},
 	}, nil, false, "")
@@ -1922,21 +1976,62 @@ func TestCodexClientModelsResponse_ResolvesUncataloguedGPTInstructions(t *testin
 	for _, entry := range entries {
 		bySlug[stringModelValue(entry, "slug")] = entry
 	}
-	family := bySlug["gpt-6.3-astra"]
-	templates, _, err := loadCodexClientModelTemplatesSnapshot(customCatalog, revision+1)
-	if err != nil {
-		t.Fatalf("reload custom catalog: %v", err)
+	wantBundled := registry.GetBundledCodexModelPrompts().Lookup("gpt-6.3-astra").Base
+	if wantBundled == "" || stringModelValue(bySlug["gpt-6.3-astra"], "base_instructions") != wantBundled {
+		t.Fatal("missing live exact template should use the bundled exact prompt")
 	}
-	if stringModelValue(family, "base_instructions") != stringModelValue(templates["gpt-6.2-astra"], "base_instructions") {
-		t.Fatalf("family fallback instructions did not match gpt-6.2-astra")
-	}
-	generic := bySlug["gpt-9.1-unknown"]
 	wantGeneric, _ := registry.GetCodexClientGenericInstructions()
-	if stringModelValue(generic, "base_instructions") != wantGeneric {
-		t.Fatalf("generic fallback instructions = %q, want embedded Codex prompt", stringModelValue(generic, "base_instructions"))
+	for _, id := range []string{"gpt-8.1-astra", "gpt-9.1-unknown"} {
+		entry := bySlug[id]
+		messages, _ := entry["model_messages"].(map[string]any)
+		if stringModelValue(entry, "base_instructions") != wantGeneric || stringModelValue(messages, "instructions_template") != wantGeneric {
+			t.Errorf("%s should use the generic prompt in both fields", id)
+		}
 	}
 	if stringModelValue(bySlug["claude-uncatalogued"], "base_instructions") != codexClientFallbackInstructions {
 		t.Fatalf("non-GPT fallback unexpectedly changed")
+	}
+}
+
+func TestCodexClientModelPromptPrecedence(t *testing.T) {
+	upstream := map[string]any{
+		"base_instructions": "Upstream base",
+		"model_messages": map[string]any{
+			"instructions_template":  "Upstream template",
+			"instructions_variables": map[string]any{"personality": "upstream"},
+		},
+	}
+	bundled := registry.CodexModelPrompt{Base: "Bundled base", Template: "Bundled template"}
+	official := registry.CodexModelPrompt{
+		Template:  "Official template",
+		Variables: json.RawMessage(`{"personality":"official"}`),
+	}
+	for _, tc := range []struct {
+		name       string
+		official   registry.CodexModelPrompt
+		upstream   map[string]any
+		wantBase   string
+		wantPrompt string
+		wantVars   string
+	}{
+		{"official template only", official, upstream, "Official template", "Official template", `{"personality":"official"}`},
+		{"upstream exact", registry.CodexModelPrompt{}, upstream, "Upstream base", "Upstream template", `{"personality":"upstream"}`},
+		{"bundled exact", registry.CodexModelPrompt{}, nil, "Bundled base", "Bundled template", "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := cloneCodexClientModelMap(upstream)
+			if !applyCodexClientModelPrompt(entry, tc.official, bundled, tc.upstream) {
+				t.Fatal("no prompt selected")
+			}
+			messages := entry["model_messages"].(map[string]any)
+			variables, errMarshal := json.Marshal(messages["instructions_variables"])
+			if errMarshal != nil || string(variables) != tc.wantVars {
+				t.Errorf("instruction variables = %s, error = %v, want %s", variables, errMarshal, tc.wantVars)
+			}
+			if entry["base_instructions"] != tc.wantBase || messages["instructions_template"] != tc.wantPrompt {
+				t.Errorf("prompt fields mismatched: %v / %v", entry["base_instructions"], messages["instructions_template"])
+			}
+		})
 	}
 }
 

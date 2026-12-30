@@ -135,17 +135,10 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 	}
 
 	result := make([]map[string]any, 0, len(models))
+	officialPrompts := registry.GetCodexModelPrompts()
+	bundledPrompts := registry.GetBundledCodexModelPrompts()
 	genericInstructions, _ := registry.GetCodexClientGenericInstructions()
-	genericGPTCount := 0
-	for _, model := range models {
-		id := codexClientMetadataModelID(strings.TrimSpace(stringModelValue(model, "id")))
-		if strings.HasPrefix(strings.ToLower(id), "gpt-") && templates[id] == nil && nearestCodexClientFamilyTemplate(id, templates) == nil && genericInstructions != "" {
-			genericGPTCount++
-		}
-	}
-	if genericGPTCount > 0 && len(genericInstructions)*(genericGPTCount+1) > 1<<20 {
-		genericInstructions = ""
-	}
+	var genericFallbacks []map[string]any
 	for _, model := range models {
 		id := strings.TrimSpace(stringModelValue(model, "id"))
 		if id == "" {
@@ -154,21 +147,22 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 
 		metadataID := codexClientMetadataModelID(id)
 
-		template, exactTemplate := templates[metadataID]
-		inheritedTemplate := false
-		genericPrompt := false
-		if !exactTemplate && strings.HasPrefix(strings.ToLower(metadataID), "gpt-") {
-			if familyTemplate := nearestCodexClientFamilyTemplate(metadataID, templates); familyTemplate != nil {
-				template = familyTemplate
-				inheritedTemplate = true
-			} else {
-				genericPrompt = true
-			}
+		exactTemplate := templates[metadataID]
+		template := exactTemplate
+		isGPT := strings.HasPrefix(strings.ToLower(metadataID), "gpt-")
+		if template == nil && isGPT {
+			template = nearestCodexClientFamilyTemplate(metadataID, templates)
 		}
+		official := officialPrompts.Lookup(metadataID)
+		bundled := bundledPrompts.Lookup(metadataID)
 
-		if template != nil && !genericPrompt {
+		if template != nil {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
+			if exactTemplate == nil {
+				// Family templates supply metadata only. Their prompts belong to another model.
+				applyCodexClientInstructions(entry, codexClientFallbackInstructions)
+			}
 			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
 				filtered := filterCodexTemplateInputModalities(inherited)
 				entry["input_modalities"] = filtered
@@ -183,7 +177,12 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 				entry["display_name"] = registry.GenerateModelDisplayName(id)
 			}
 			applyCodexClientDescription(entry, model)
-			applyCodexClientBaseInstructions(entry, model)
+			if !applyCodexClientModelPrompt(entry, official, bundled, model, exactTemplate) {
+				applyCodexClientInstructions(entry, codexClientFallbackInstructions)
+				if isGPT {
+					genericFallbacks = append(genericFallbacks, entry)
+				}
+			}
 			applyCodexClientMaxContextLengthOverride(entry, model)
 			applyCodexClientMaxTokens(entry, model)
 			if thinkingSupport := codexClientThinkingSupport(model); thinkingSupport != nil {
@@ -201,20 +200,14 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			templateFreeform := entry["apply_patch_tool_type"] == "freeform"
 			applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
 			applyCodexClientOpenAIGrammarToolCapability(entry, id, model, templateFreeform, grammarToolProvidersForModel, clientVersion)
-			if inheritedTemplate {
-				warnCodexClientInstructionFallback(id, "nearest family template")
-			}
 			result = append(result, entry)
 			continue
 		}
 
 		entry := cloneCodexClientModelMap(defaultTemplate)
 		applyCodexClientModelMetadataWithProviders(entry, id, model, providersForModel, optimizeMultiAgentV2, clientVersion)
-		if genericPrompt {
-			if genericInstructions != "" {
-				applyCodexClientInstructions(entry, genericInstructions)
-				warnCodexClientInstructionFallback(id, "Codex release prompt")
-			}
+		if !applyCodexClientModelPrompt(entry, official, bundled, model, exactTemplate) && isGPT {
+			genericFallbacks = append(genericFallbacks, entry)
 		}
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
@@ -233,7 +226,54 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		return codexClientModelPriority(result[i]) < codexClientModelPriority(result[j])
 	})
 
+	applyCodexClientPromptBudget(result, genericFallbacks, genericInstructions, clientVersion)
 	return result
+}
+
+func applyCodexClientPromptBudget(models, fallbacks []map[string]any, generic, clientVersion string) {
+	const catalogLimit = 1 << 20
+	cmp, hasVersion := compareDottedVersions(clientVersion, "0.156.0")
+	supportsCanonical := !hasVersion || cmp >= 0
+	hasGeneric := generic != "" && len(fallbacks) > 0
+	if !supportsCanonical && !hasGeneric {
+		return
+	}
+	body, errBody := MarshalCompact(map[string]any{"models": models})
+	if errBody != nil {
+		return
+	}
+	size := len(body)
+	if size >= catalogLimit && supportsCanonical {
+		// Modern Codex reads the canonical template when present. Elide legacy
+		// copies only when they duplicate it, preserving the full exact prompt.
+		for _, model := range models {
+			base := stringModelValue(model, "base_instructions")
+			messages, _ := model["model_messages"].(map[string]any)
+			if len(base) <= len(codexClientFallbackInstructions) || base != stringModelValue(messages, "instructions_template") {
+				continue
+			}
+			quoted, errPrompt := MarshalCompact(base)
+			if errPrompt == nil {
+				model["base_instructions"] = ""
+				size -= len(quoted) - 2
+			}
+			if size < catalogLimit {
+				break
+			}
+		}
+	}
+	if !hasGeneric {
+		return
+	}
+	// Optional generic text consumes space in both instruction fields.
+	quoted, errPrompt := MarshalCompact(generic)
+	added := 2 * (len(quoted) - len(codexClientFallbackInstructions) - 2) * len(fallbacks)
+	if errPrompt == nil && size+added < catalogLimit {
+		for _, entry := range fallbacks {
+			applyCodexClientInstructions(entry, generic)
+			warnCodexClientInstructionFallback(stringModelValue(entry, "slug"), "Codex release prompt")
+		}
+	}
 }
 
 type codexClientModelVersion struct {
@@ -341,7 +381,7 @@ func warnCodexClientInstructionFallback(model, source string) {
 	}
 	codexClientInstructionWarningsMu.Unlock()
 	if !alreadyLogged {
-		log.Warnf("Codex model %s has no catalog template; using %s", model, source)
+		log.Warnf("Codex model %s has no exact prompt; using %s", model, source)
 	}
 }
 
@@ -564,10 +604,50 @@ func applyCodexClientDescription(entry map[string]any, model map[string]any) {
 	}
 }
 
-func applyCodexClientBaseInstructions(entry map[string]any, model map[string]any) {
-	if baseInstructions := stringModelValue(model, "base_instructions"); baseInstructions != "" {
-		entry["base_instructions"] = baseInstructions
+func applyCodexClientModelPrompt(entry map[string]any, official, bundled registry.CodexModelPrompt, sources ...map[string]any) bool {
+	base := official.Base
+	template := official.Template
+	var variables any
+	if len(official.Variables) != 0 {
+		variables = official.Variables
 	}
+	if strings.TrimSpace(base) == "" && strings.TrimSpace(template) == "" {
+		for _, source := range sources {
+			messages, _ := source["model_messages"].(map[string]any)
+			base = stringModelValue(source, "base_instructions")
+			template = stringModelValue(messages, "instructions_template")
+			variables = messages["instructions_variables"]
+			if strings.TrimSpace(base) != "" || strings.TrimSpace(template) != "" {
+				break
+			}
+		}
+	}
+	if strings.TrimSpace(base) == "" && strings.TrimSpace(template) == "" {
+		base, template = bundled.Base, bundled.Template
+		variables = nil
+		if len(bundled.Variables) != 0 {
+			variables = bundled.Variables
+		}
+	}
+	if strings.TrimSpace(base) == "" {
+		base = template
+	}
+	if strings.TrimSpace(base) == "" {
+		return false
+	}
+	if strings.TrimSpace(template) == "" {
+		template = base
+		variables = nil
+	}
+	entry["base_instructions"] = base
+	messages, _ := entry["model_messages"].(map[string]any)
+	if messages == nil {
+		applyCodexClientInstructions(entry, base)
+		messages = entry["model_messages"].(map[string]any)
+	}
+	messages["instructions_template"] = template
+	messages["instructions_variables"] = cloneCodexClientModelValue(variables)
+	return true
 }
 
 func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID string, info *registry.ModelInfo, model map[string]any, providersForModel ProvidersForModelFunc, clientVersion string) {
@@ -820,21 +900,6 @@ const (
 	codexClientFallbackMinimalClientVersion = "0.124.0"
 )
 
-// useCompactCodexClientInstructions replaces cloned template prompts with a short literal.
-// Both the legacy and canonical instruction fields must be present for catalog decoding.
-func useCompactCodexClientInstructions(entry map[string]any) {
-	entry["base_instructions"] = codexClientFallbackInstructions
-	entry["model_messages"] = map[string]any{
-		"instructions_template":  codexClientFallbackInstructions,
-		"instructions_variables": nil,
-		"approvals":              nil,
-		"collaboration_modes":    nil,
-		"auto_review":            nil,
-		"permissions":            nil,
-		"multi_agent":            nil,
-	}
-}
-
 func isPureCodexProvider(id string, providersForModel ProvidersForModelFunc) bool {
 	if providersForModel == nil {
 		return true
@@ -971,7 +1036,7 @@ func applyCodexClientModelMetadataWithProviders(entry map[string]any, id string,
 	// Codex 0.156+ caps an explicit model_catalog_url body at 1MiB. Cloning the
 	// full template instructions onto every non-template model exceeds that limit
 	// and the client keeps its bundled catalog.
-	useCompactCodexClientInstructions(entry)
+	applyCodexClientInstructions(entry, codexClientFallbackInstructions)
 }
 
 func codexClientThinkingSupport(model map[string]any) *registry.ThinkingSupport {

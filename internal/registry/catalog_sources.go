@@ -608,7 +608,7 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 		errDevin      error
 		wg            sync.WaitGroup
 	)
-	wg.Add(4)
+	wg.Add(5)
 	go func() {
 		defer wg.Done()
 		generalStatus, errGeneral = generalCatalogUpdater.refreshOnDemandWithProxy(ctx, effectiveFallback.Catalog, proxyURL, modelsURLs)
@@ -626,6 +626,12 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 	go func() {
 		defer wg.Done()
 		codexPromptStatus, errCodexPrompt = refreshCodexClientPromptOnDemand(ctx, effectiveFallback.CodexPrompt, proxyURL)
+	}()
+	var codexModelPromptStatus CatalogSourceStatus
+	go func() {
+		defer wg.Done()
+		// Prompt availability does not determine whether model data was refreshed.
+		codexModelPromptStatus, _ = codexModelPromptUpdater.refreshOnDemandWithProxy(ctx, codexModelPromptSource(effectiveFallback.CodexPrompt, local), proxyURL, []string{defaultCodexPromptSource})
 	}()
 	wg.Wait()
 
@@ -648,10 +654,11 @@ func RefreshModelCatalogsWithPolicyAndProxy(ctx context.Context, fallbackSources
 			DevinCatalog: devinStatus.Source,
 		},
 		Catalogs: map[string]CatalogSourceStatus{
-			"catalog":       generalStatus,
-			"codex-catalog": codexStatus,
-			"codex-prompt":  codexPromptStatus,
-			"devin-catalog": devinStatus,
+			"catalog":             generalStatus,
+			"codex-catalog":       codexStatus,
+			"codex-prompt":        codexPromptStatus,
+			"codex-model-prompts": codexModelPromptStatus,
+			"devin-catalog":       devinStatus,
 		},
 		ChangedProviders: changed,
 	}
@@ -667,6 +674,13 @@ func configureCatalogs(ctx context.Context, sources CatalogSources, local, home 
 	generalCatalogUpdater.configureWithProxy(ctx, sources.Catalog, proxyURL)
 	codexCatalogUpdater.configureWithProxy(ctx, sources.CodexCatalog, proxyURL)
 	codexPromptUpdater.configureWithProxy(ctx, sources.CodexPrompt, proxyURL)
+	modelPromptSource := codexModelPromptSource(sources.CodexPrompt, local)
+	codexModelPromptUpdater.configureWithProxy(ctx, modelPromptSource, proxyURL)
+	if modelPromptSource == "disabled" {
+		codexClientPromptStore.mu.Lock()
+		codexClientPromptStore.models = CodexModelPrompts{}
+		codexClientPromptStore.mu.Unlock()
+	}
 	devinCatalogUpdater.configureWithProxy(ctx, sources.DevinCatalog, proxyURL)
 }
 
