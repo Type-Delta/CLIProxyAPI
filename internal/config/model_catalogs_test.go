@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -28,7 +30,7 @@ func TestModelCatalogConfigRoundTrip(t *testing.T) {
 			if errLoad != nil {
 				t.Fatal(errLoad)
 			}
-			if cfg.Models != sources {
+			if !reflect.DeepEqual(cfg.Models, sources) {
 				t.Fatalf("loaded sources: %+v", cfg.Models)
 			}
 			if errSave := SaveConfigPreserveComments(path, cfg, migrate); errSave != nil {
@@ -45,7 +47,7 @@ func TestModelCatalogConfigRoundTrip(t *testing.T) {
 			if errReload != nil {
 				t.Fatal(errReload)
 			}
-			if reloaded.Models != sources {
+			if !reflect.DeepEqual(reloaded.Models, sources) {
 				t.Fatalf("saved sources: %+v", reloaded.Models)
 			}
 			cfg.Models = ModelCatalogs{}
@@ -56,11 +58,52 @@ func TestModelCatalogConfigRoundTrip(t *testing.T) {
 			if errClear != nil {
 				t.Fatal(errClear)
 			}
-			if cleared.Models != (ModelCatalogs{}) {
+			if !reflect.DeepEqual(cleared.Models, (ModelCatalogs{})) {
 				t.Fatalf("cleared sources retained: %+v", cleared.Models)
 			}
 
 		})
+	}
+}
+
+func TestModelCatalogOverridesRoundTrip(t *testing.T) {
+	data := []byte("config-version: 8\nmodels:\n  catalog: \"\"\n  overrides:\n    gpt-test:\n      display-name: Custom\n      max-context-length: 123\n      web-search: false\n")
+	cfg, err := ParseConfigBytes(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	override, ok := cfg.Models.Overrides["gpt-test"]
+	if !ok || override.DisplayName == nil || *override.DisplayName != "Custom" || override.MaxContextLength == nil || *override.MaxContextLength != 123 || override.WebSearch == nil || *override.WebSearch {
+		t.Fatalf("unexpected override: %+v", cfg.Models.Overrides)
+	}
+	saved, _, err := NormalizeConfigLayout(data, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), "overrides:") || !strings.Contains(string(saved), "display-name: Custom") {
+		t.Fatalf("override was not preserved: %s", saved)
+	}
+}
+
+func TestSystemPromptsRejectDuplicateIdentifiers(t *testing.T) {
+	data := []byte(`
+config-version: 8
+requests:
+  payload:
+    system-prompts:
+      - name: Policy
+        mode: prepend
+        content: one
+        models:
+          - name: gpt-*
+      - name: policy
+        mode: append
+        content: two
+        models:
+          - name: claude-*
+`)
+	if _, err := ParseConfigBytes(data); err == nil {
+		t.Fatal("expected duplicate system-prompts identifier error")
 	}
 }
 

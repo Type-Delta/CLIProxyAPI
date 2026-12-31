@@ -1059,6 +1059,40 @@ type PayloadConfig struct {
 	Replace []PayloadReplaceRule `yaml:"replace" json:"replace"`
 	// Filter defines rules that remove parameters from the payload by JSON path.
 	Filter []PayloadFilterRule `yaml:"filter" json:"filter"`
+	// SystemPrompts defines reusable protocol-aware system prompt modifiers.
+	SystemPrompts []PayloadSystemPromptRule `yaml:"system-prompts,omitempty" json:"system-prompts,omitempty"`
+}
+
+// PayloadSystemPromptRule modifies a request's system prompt after normal
+// payload translation and before the payload is committed for transport.
+type PayloadSystemPromptRule struct {
+	ID      string             `yaml:"id,omitempty" json:"id,omitempty"`
+	Name    string             `yaml:"name" json:"name"`
+	Enabled *bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Models  []PayloadModelRule `yaml:"models" json:"models"`
+	Mode    string             `yaml:"mode" json:"mode"`
+	Content string             `yaml:"content" json:"content"`
+}
+
+func (r PayloadSystemPromptRule) IsEnabled() bool { return r.Enabled == nil || *r.Enabled }
+
+func (r PayloadSystemPromptRule) Validate() error {
+	mode := strings.ToLower(strings.TrimSpace(r.Mode))
+	if mode == "" {
+		mode = "default"
+	}
+	switch mode {
+	case "prepend", "append", "replace", "default":
+	default:
+		return fmt.Errorf("system-prompts rule %q has invalid mode %q", r.Name, r.Mode)
+	}
+	if strings.TrimSpace(r.Name) == "" {
+		return fmt.Errorf("system-prompts rule name must not be empty")
+	}
+	if len(r.Models) == 0 {
+		return fmt.Errorf("system-prompts rule %q must define models", r.Name)
+	}
+	return nil
 }
 
 // PayloadFilterRule describes a rule to remove specific JSON paths from matching model payloads.

@@ -109,6 +109,10 @@ type ModelInfo struct {
 	// Thinking holds provider-specific reasoning/thinking budget capabilities.
 	// This is optional and currently used for Gemini thinking budget normalization.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
+	// CodexInstructions is the effective base prompt advertised to Codex clients.
+	// It is kept internal and projected into the client catalog response.
+	CodexInstructions       string `json:"-"`
+	CodexInstructionsSource string `json:"-"`
 
 	// Config holds model-specific runtime overrides loaded from models.json.
 	Config *ModelConfig `json:"config,omitempty"`
@@ -219,6 +223,14 @@ type ModelRegistryHook interface {
 type clientModelCandidateEntry struct {
 	provider string
 	models   []*ModelInfo
+}
+
+// ClientInventorySnapshot is a secret-free view of one registered credential.
+type ClientInventorySnapshot struct {
+	ID         string
+	Provider   string
+	Models     []*ModelInfo
+	Candidates []*ModelInfo
 }
 
 // ModelRegistry manages the global registry of available models
@@ -2670,4 +2682,60 @@ func (r *ModelRegistry) ClientRegistrationEpoch(clientID string) uint64 {
 func (r *ModelRegistry) GetModelsForClient(clientID string) []*ModelInfo {
 	models, _ := r.GetModelsAndEpochForClient(clientID)
 	return models
+}
+
+// GetModelCandidatesForClient returns the pre-exclusion catalog snapshot for a
+// credential. The returned model values are defensive clones.
+func (r *ModelRegistry) GetModelCandidatesForClient(clientID string) []*ModelInfo {
+	if r == nil {
+		return nil
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	entry, ok := r.clientModelCandidates[clientID]
+	if !ok {
+		return nil
+	}
+	return cloneModelInfos(entry.models)
+}
+
+// GetClientInventorySnapshots returns a consistent, secret-free registry view.
+func (r *ModelRegistry) GetClientInventorySnapshots() []ClientInventorySnapshot {
+	if r == nil {
+		return nil
+	}
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	idSet := make(map[string]struct{}, len(r.clientProviders)+len(r.clientModelCandidates))
+	for id := range r.clientProviders {
+		idSet[id] = struct{}{}
+	}
+	for id := range r.clientModelCandidates {
+		idSet[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	result := make([]ClientInventorySnapshot, 0, len(ids))
+	for _, id := range ids {
+		provider := r.clientProviders[id]
+		if provider == "" {
+			provider = r.clientModelCandidates[id].provider
+		}
+		entry := ClientInventorySnapshot{ID: id, Provider: provider}
+		if models := r.clientModels[id]; len(models) > 0 {
+			for _, modelID := range models {
+				if info := r.clientModelInfos[id][modelID]; info != nil {
+					entry.Models = append(entry.Models, cloneModelInfo(info))
+				}
+			}
+		}
+		if candidate := r.clientModelCandidates[id]; len(candidate.models) > 0 {
+			entry.Candidates = cloneModelInfos(candidate.models)
+		}
+		result = append(result, entry)
+	}
+	return result
 }

@@ -281,11 +281,15 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				}
 				if len(ms) > 0 {
 					ms = s.appendPluginModels(providerKey, ms, nil)
-					published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix))
+					candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
+					overridden := cfg.Models.ApplyModelOverrides(ms)
+					published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
 				} else {
 					ms = s.appendPluginModels(providerKey, nil, nil)
 					if len(ms) > 0 {
-						published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix))
+						candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
+						overridden := cfg.Models.ApplyModelOverrides(ms)
+						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
 					} else {
 						published = s.unregisterModelsForAuthFenced(a, fence)
 					}
@@ -310,11 +314,15 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 					ms := cached.models
 					if len(ms) > 0 {
 						ms = s.appendPluginModels(providerKey, ms, nil)
-						published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix))
+						candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
+						overridden := cfg.Models.ApplyModelOverrides(ms)
+						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
 					} else {
 						ms = s.appendPluginModels(providerKey, nil, nil)
 						if len(ms) > 0 {
-							published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix))
+							candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
+							overridden := cfg.Models.ApplyModelOverrides(ms)
+							published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
 						} else {
 							published = s.unregisterModelsForAuthFenced(a, fence)
 						}
@@ -352,6 +360,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		models = appendDistinctModels(models, s.copilotPublicPluginModels(a, staticModels))
 		staticModels = nil
 	}
+	candidates := appendDistinctModels(models, staticModels)
 	models = applyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, provider, authKind, a.Attributes, models)
 	if ctx.Err() != nil {
@@ -359,8 +368,20 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	}
 	models = appendDistinctModels(models, applyExcludedModels(staticModels, excluded))
 	if len(models) > 0 {
+		if cfg != nil {
+			// Apply sparse catalog overrides after aliasing so overrides keyed by either
+			// public ID or source/catalog ID take effect, then let explicit OAuth settings win.
+			models = cfg.Models.ApplyModelOverrides(models)
+		}
 		models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
-		published = s.registerResolvedModelsForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix))
+		published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
+		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
+			s.asyncProbeAntigravityCapabilities(ctx, a, key)
+		}
+		return published
+	}
+	if len(candidates) > 0 {
+		published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, key, nil, candidates)
 		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
 			s.asyncProbeAntigravityCapabilities(ctx, a, key)
 		}

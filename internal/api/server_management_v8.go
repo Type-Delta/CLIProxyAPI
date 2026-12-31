@@ -130,6 +130,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.DELETE("/routing/session-affinity", mgmtV8.DeleteSessionAffinity)
 	v8.GET("/routing/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 	v8.GET("/routing/credentials", s.mgmt.GetRoutingCredentials)
+	v8.GET("/models/inventory", s.mgmt.GetModelsInventory)
 	v8.POST("/routing/dry-run", s.mgmt.PostRoutingDryRun)
 	v8.POST("/claude-reference/capture", s.mgmt.CaptureClaudeReference)
 	v8.POST("/antigravity-reference/capture", s.mgmt.CaptureAntigravityReference)

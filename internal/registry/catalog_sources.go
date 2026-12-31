@@ -697,7 +697,7 @@ func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSo
 		general = "disabled"
 		devin = "disabled"
 	}
-	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), CodexPrompt: selectSource(sources.CodexPrompt), DevinCatalog: devin}
+	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), CodexPrompt: selectSource(sources.CodexPrompt), DevinCatalog: devin, Overrides: sources.Overrides}
 }
 
 func validateDevinCatalogBytes(data []byte) error {

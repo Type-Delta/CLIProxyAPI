@@ -632,6 +632,15 @@ func applyCodexClientModelPrompt(entry map[string]any, official, bundled registr
 	if strings.TrimSpace(base) == "" {
 		base = template
 	}
+	if len(sources) > 0 {
+		if id := stringModelValue(sources[0], "id"); id != "" {
+			if info := registry.LookupModelInfo(id); info != nil && strings.TrimSpace(info.CodexInstructions) != "" {
+				base = info.CodexInstructions
+				template = base
+				variables = nil
+			}
+		}
+	}
 	if strings.TrimSpace(base) == "" {
 		return false
 	}

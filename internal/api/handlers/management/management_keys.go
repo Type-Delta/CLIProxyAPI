@@ -37,6 +37,7 @@ func readOnlyManagementRoute(c *gin.Context) bool {
 		"/observability/logs/errors/:name", "/observability/logs/requests/:id", "/observability/usage/api-keys",
 		"/plugins/:id/quota", "/session", "/capabilities", "/api-keys", "/storage", "/credentials", "/credentials/models",
 		"/routing/model-definitions/:channel", "/routing/credentials", "/telemetry/health", "/telemetry/schema",
+		"/models/inventory",
 		"/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions",
 		"/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing",
 		"/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas",

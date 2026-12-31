@@ -276,6 +276,11 @@ func payloadRulesMatchStaticSummary(rules config.PayloadConfig, protocol, fromPr
 	}
 	// The effort cap runs inside the rule pass without a rule of its own.
 	hasMatchingAny = rules.CapReasoningEffortAtHigh
+	for i := range rules.SystemPrompts {
+		if rules.SystemPrompts[i].IsEnabled() && payloadModelRuleListMatchesStatic(rules.SystemPrompts[i].Models, protocol, fromProtocol, headers, candidates) {
+			hasMatchingAny = true
+		}
+	}
 	for i := range rules.Default {
 		if payloadModelRuleListMatchesStatic(rules.Default[i].Models, protocol, fromProtocol, headers, candidates) {
 			hasMatchingAny = true
@@ -339,7 +344,8 @@ func HasConfiguredPayloadRules(cfg *config.Config) bool {
 		len(rules.Override) != 0 ||
 		len(rules.OverrideRaw) != 0 ||
 		len(rules.Replace) != 0 ||
-		len(rules.Filter) != 0
+		len(rules.Filter) != 0 ||
+		len(rules.SystemPrompts) != 0
 }
 
 // NeedsOriginalPayloadSnapshot reports whether evaluating payload rules for the
@@ -380,9 +386,17 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 	modelPath := buildPayloadPath(root, "model")
 	if cfg != nil {
 		rules = cfg.Payload
-		if HasConfiguredPayloadRules(cfg) {
+		if HasConfiguredPayloadRules(cfg) || len(rules.SystemPrompts) > 0 {
 			candidates = payloadModelCandidates(model, requestedModel, sourceModelIDs...)
 			hasPayloadRules, _ = payloadRulesMatchStaticSummary(rules, protocol, fromProtocol, headers, candidates)
+			if len(rules.SystemPrompts) > 0 {
+				for i := range rules.SystemPrompts {
+					if rules.SystemPrompts[i].IsEnabled() && payloadModelRuleListMatchesStatic(rules.SystemPrompts[i].Models, protocol, fromProtocol, headers, candidates) {
+						hasPayloadRules = true
+						break
+					}
+				}
+			}
 		}
 	}
 	extraCodexUAs := codexExtraUserAgents(cfg)
@@ -782,6 +796,9 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDocWithHooksAndTools(cf
 				}
 			}
 			if rules.CapReasoningEffortAtHigh && capPayloadReasoningEffort(effects, protocol, root, noteRuleWrite) {
+				mutated = true
+			}
+			if applyPayloadSystemPromptsDoc(effects, root, protocol, fromProtocol, headers, candidates, rules.SystemPrompts, noteRuleWrite, markTouched) {
 				mutated = true
 			}
 			if plan != nil {

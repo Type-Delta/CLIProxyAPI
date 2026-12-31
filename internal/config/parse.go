@@ -106,6 +106,23 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := cfg.ValidateRoutingRules(); errValidate != nil {
 		return nil, errValidate
 	}
+	seenSystemPrompts := make(map[string]struct{}, len(cfg.Payload.SystemPrompts))
+	for i := range cfg.Payload.SystemPrompts {
+		if errValidate := cfg.Payload.SystemPrompts[i].Validate(); errValidate != nil {
+			return nil, errValidate
+		}
+		if strings.TrimSpace(cfg.Payload.SystemPrompts[i].Mode) == "" {
+			cfg.Payload.SystemPrompts[i].Mode = "default"
+		}
+		key := strings.ToLower(strings.TrimSpace(cfg.Payload.SystemPrompts[i].ID))
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(cfg.Payload.SystemPrompts[i].Name))
+		}
+		if _, dup := seenSystemPrompts[key]; dup {
+			return nil, fmt.Errorf("duplicate system-prompts rule identifier %q", key)
+		}
+		seenSystemPrompts[key] = struct{}{}
+	}
 	if errValidate := cfg.ClickHouse.Validate(); errValidate != nil {
 		return nil, errValidate
 	}

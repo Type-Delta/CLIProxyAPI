@@ -4403,3 +4403,15 @@ The journal is `timeline.json` beside the analytics state, so it works while Cli
 **Recorded validation:** On 2026-12-28, a running server with ClickHouse and 565,000 synthetic requests over 45 days found all six injected incidents with their times and nothing else. A hard kill, a clean restart, two configuration edits and a broken configuration file each produced the expected event, without values. The incident rules were then revised and replayed over 113 days of requests from a live deployment: two outages, 84 overloads and one CPA network issue, with identical events when scanned in 15-minute steps. Most overloads were errors inside HTTP 200 responses. A running server with scripted upstreams recorded 5xx answers, broken streams and one refused provider, and recorded nothing for plain 429 answers.
 
 **Last updated:** 2026-12-28
+### DL102 — Unified Models Management metadata
+
+CPA adds sparse `models.overrides` metadata edits, reusable protocol-aware
+`requests.payload.system-prompts`, and the read-only `GET /v8/management/models/inventory`
+snapshot. Overrides are applied to cloned catalog models before credential aliases
+and exclusions, and system prompts are committed at the payload rule barrier.
+
+**Implementation evidence:** `internal/registry/catalog_config.go`,
+`internal/runtime/executor/helps/payload_system_prompts.go`,
+`internal/api/handlers/management/models_inventory.go`, and related tests.
+
+**Last updated:** 2026-12-31
