@@ -138,7 +138,7 @@ func TestClaudeThreadFirstTurnKeepsRequiredBetas(t *testing.T) {
 	}
 }
 
-func TestClaudeThreadOrdinaryRefusalCanContinue(t *testing.T) {
+func TestClaudeThreadRefusalWithoutDetailsDoesNotCommitContinuation(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
 			calls := 0
@@ -154,6 +154,7 @@ func TestClaudeThreadOrdinaryRefusalCanContinue(t *testing.T) {
 			auth := &cliproxyauth.Auth{ID: t.Name(), Attributes: map[string]string{"api_key": "key-thread-refusal"}}
 			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Headers: http.Header{"Anthropic-Beta": []string{"message-threads-2026-08-12"}}}
 			request := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(`{"model":"claude-opus-5","thread":{"type":"create"},"messages":[{"role":"user","content":"first"}]}`)}
+			var refusal error
 			if stream {
 				result, errStream := executor.ExecuteStream(ctx, auth, request, opts)
 				if errStream != nil {
@@ -161,18 +162,21 @@ func TestClaudeThreadOrdinaryRefusalCanContinue(t *testing.T) {
 				}
 				for chunk := range result.Chunks {
 					if chunk.Err != nil {
-						t.Fatal(chunk.Err)
+						refusal = chunk.Err
 					}
 				}
-			} else if _, errExecute := executor.Execute(ctx, auth, request, opts); errExecute != nil {
-				t.Fatal(errExecute)
+			} else {
+				_, refusal = executor.Execute(ctx, auth, request, opts)
+			}
+			if refusal == nil || !strings.Contains(refusal.Error(), "claude refusal") {
+				t.Fatalf("expected refusal, got %v", refusal)
 			}
 			request.Payload = []byte(`{"model":"claude-opus-5","thread":{"type":"continue","previous_message_id":"msg_thread_1"},"messages":[{"role":"user","content":"second"}]}`)
-			if _, errExecute := executor.Execute(ctx, auth, request, opts); errExecute != nil {
-				t.Fatalf("continuation after successful ordinary refusal: %v", errExecute)
+			if _, errExecute := executor.Execute(ctx, auth, request, opts); errExecute == nil {
+				t.Fatal("refused response created reusable thread state")
 			}
-			if calls != 2 {
-				t.Fatalf("upstream requests = %d, want 2", calls)
+			if calls != 1 {
+				t.Fatalf("upstream requests = %d, want 1", calls)
 			}
 		})
 	}

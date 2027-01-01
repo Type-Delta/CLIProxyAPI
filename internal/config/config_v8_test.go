@@ -38,6 +38,9 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	if active.Port != 8317 || len(active.APIKeys) != 3 || active.RequestRetry != 3 || !active.QuotaExceeded.AntigravityCredits {
 		t.Fatal("v8 template lost its default configuration")
 	}
+	if active.Routing.SessionAffinitySubagents == nil || *active.Routing.SessionAffinitySubagents {
+		t.Fatal("v8 template must explicitly disable global subagent affinity")
+	}
 	if err = ValidateV8Config(example); err != nil {
 		t.Fatalf("active template must use the v8 layout: %v", err)
 	}
@@ -1159,5 +1162,53 @@ func TestV8RoutingSessionAffinityRebindOnModelsRoundTrip(t *testing.T) {
 	want := []string{"claude-fable-5-2", "claude-sonnet-5-5"}
 	if !reflect.DeepEqual(cfg.Routing.SessionAffinityRebindOnModels, want) {
 		t.Fatalf("SessionAffinityRebindOnModels = %#v, want %#v", cfg.Routing.SessionAffinityRebindOnModels, want)
+	}
+}
+
+func TestV8OAuthPolicyGuardAndProviderSubagentAffinityRoundTrip(t *testing.T) {
+	raw := []byte(`config-version: 8
+routing:
+  session-affinity: true
+  session-affinity-subagents: false
+  session-affinity-subagents-by-provider:
+    claude: true
+  oauth-safeguard:
+    policy-guard:
+      enabled: true
+      session-ttl: 30m
+      fallback-threshold: 4
+upstream:
+  claude:
+    header-defaults:
+      native-entrypoints: ["t3-code"]
+      signature-stabilization: true
+`)
+	if err := ValidateV8Config(raw); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseConfigBytes(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := yaml.Marshal(parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := ParseConfigBytes(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := reloaded.Routing.OAuthSafeguard.PolicyGuard
+	if !guard.Enabled || guard.SessionTTL != "30m" || guard.FallbackThreshold != 4 {
+		t.Fatalf("unexpected guard settings: %+v", guard)
+	}
+	routing := reloaded.Routing
+	if !routing.SessionAffinity || routing.SessionAffinitySubagents == nil || *routing.SessionAffinitySubagents ||
+		!reflect.DeepEqual(routing.SessionAffinitySubagentsByProvider, map[string]bool{"claude": true}) {
+		t.Fatalf("unexpected session affinity: %+v", routing)
+	}
+	headers := reloaded.ClaudeHeaderDefaults
+	if !reflect.DeepEqual(headers.NativeEntrypoints, []string{"t3-code"}) || headers.StabilizeDeviceProfile == nil || !*headers.StabilizeDeviceProfile {
+		t.Fatalf("unexpected Claude header defaults: %+v", headers)
 	}
 }

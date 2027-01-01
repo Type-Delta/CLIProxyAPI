@@ -338,26 +338,26 @@ func extractClaudeDeviceProfile(headers http.Header, cfg *config.Config) (Claude
 		return ClaudeDeviceProfile{}, false
 	}
 	baseline := defaultClaudeDeviceProfile(cfg)
+	os, arch := claudePlatformFromHeaders(headers, baseline)
 	profile := ClaudeDeviceProfile{
 		UserAgent:      parsed.profileUserAgent,
 		PackageVersion: packageVersion,
 		RuntimeVersion: runtimeVersion,
-		OS:             baseline.OS,
-		Arch:           baseline.Arch,
+		OS:             os,
+		Arch:           arch,
 		version:        parsed.version,
 		hasVersion:     true,
 	}
 	return profile, true
 }
 
-func firstNonEmptyHeader(headers http.Header, name, fallback string) string {
-	if headers == nil {
-		return fallback
+func claudePlatformFromHeaders(headers http.Header, fallback ClaudeDeviceProfile) (os, arch string) {
+	os = strings.TrimSpace(HeaderValueCaseInsensitive(headers, "X-Stainless-Os"))
+	arch = strings.TrimSpace(HeaderValueCaseInsensitive(headers, "X-Stainless-Arch"))
+	if os == "" || arch == "" {
+		return fallback.OS, fallback.Arch
 	}
-	if value := strings.TrimSpace(HeaderValueCaseInsensitive(headers, name)); value != "" {
-		return value
-	}
-	return fallback
+	return os, arch
 }
 
 func claudeDeviceProfileScopeKey(auth *cliproxyauth.Auth, apiKey string) string {
@@ -405,6 +405,8 @@ func ResolveClaudeDeviceProfile(auth *cliproxyauth.Auth, apiKey string, headers 
 // caller. Required persistent storage failures must stop request construction.
 func ResolveClaudeDeviceProfileRequired(ctx context.Context, auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, error) {
 	client, persistent, errClient := currentClaudeDeviceProfileKVClient()
+	var profile ClaudeDeviceProfile
+	var err error
 	if persistent {
 		if errClient != nil {
 			return ClaudeDeviceProfile{}, errClient
@@ -412,9 +414,16 @@ func ResolveClaudeDeviceProfileRequired(ctx context.Context, auth *cliproxyauth.
 		if client == nil {
 			return ClaudeDeviceProfile{}, fmt.Errorf("device profile KV unavailable")
 		}
-		return resolveClaudeDeviceProfileHome(ctx, client, auth, apiKey, headers, cfg)
+		profile, err = resolveClaudeDeviceProfileHome(ctx, client, auth, apiKey, headers, cfg)
+	} else {
+		profile, err = resolveClaudeDeviceProfileLocal(auth, apiKey, headers, cfg)
 	}
-	return resolveClaudeDeviceProfileLocal(auth, apiKey, headers, cfg)
+	// The stable software tuple and device ID can be shared across clients.
+	// Platform headers describe the current native client's environment.
+	if parsed, ok := parseClaudeCodeUserAgent(headerValue(headers, "User-Agent")); err == nil && ok && isNativeClaudeEntrypoint(parsed.entrypoint, cfg) {
+		profile.OS, profile.Arch = claudePlatformFromHeaders(headers, profile)
+	}
+	return profile, err
 }
 
 func resolveClaudeDeviceProfileLocal(auth *cliproxyauth.Auth, apiKey string, headers http.Header, cfg *config.Config) (ClaudeDeviceProfile, error) {

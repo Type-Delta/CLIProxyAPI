@@ -1120,11 +1120,63 @@ func (m *Manager) pickNextViaHome(ctx context.Context, model string, opts clipro
 }
 
 func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
-	if m == nil {
-		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
-	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	request, guarded := ctx.Value(policyGuardContextKey{}).(policyGuardRequest)
+	if m == nil || !guarded || isCountTokensOperationMetadata(opts.Metadata) {
+		return m.pickHomeDispatchSelectionOnce(ctx, model, opts, "")
+	}
+
+	pin := pinnedAuthIDFromMetadata(opts.Metadata)
+	policyPin, _, policyErr := m.policyGuard.check(request, request.providers)
+	// Home resolves caller pins, which may refer to API keys unknown here.
+	var blocked error
+	pickOpts := opts
+	excluded := make(map[string]struct{})
+	for _, id := range homeExcludedAuthIDsFromMetadata(opts.Metadata) {
+		excluded[id] = struct{}{}
+	}
+	for {
+		picked, err := m.pickHomeDispatchSelectionOnce(ctx, model, pickOpts, policyPin)
+		if err != nil {
+			if blocked != nil {
+				return nil, blocked
+			}
+			if pin == "" && policyErr != nil && ctx.Err() == nil {
+				return nil, policyErr
+			}
+			return nil, err
+		}
+		auth := picked.CloneAuth()
+		err = m.checkPolicyGuardDispatch(ctx, picked.Provider, auth)
+		if err == nil {
+			if blocked != nil && opts.Metadata != nil {
+				if id := pickOpts.Metadata[homeDispatchedCanonicalSessionIDMetadataKey]; id != nil {
+					opts.Metadata[homeDispatchedCanonicalSessionIDMetadataKey] = id
+				} else {
+					delete(opts.Metadata, homeDispatchedCanonicalSessionIDMetadataKey)
+				}
+			}
+			return picked, nil
+		}
+		_, alreadyExcluded := excluded[auth.ID]
+		if pin != "" || policyPin != "" || alreadyExcluded || ctx.Err() != nil {
+			picked.End("oauth_policy_guard")
+			return nil, err
+		}
+		if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, picked, "oauth_policy_guard"); errEnd != nil {
+			return nil, errEnd
+		}
+		blocked = err
+		excluded[auth.ID] = struct{}{}
+		pickOpts = withHomeExcludedAuthIDs(opts, excluded)
+	}
+}
+
+func (m *Manager) pickHomeDispatchSelectionOnce(ctx context.Context, model string, opts cliproxyexecutor.Options, policyPin string) (*HomeDispatchSelection, error) {
+	if m == nil {
+		return nil, &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 
 	requestedModel := strings.TrimSpace(model)
@@ -1132,6 +1184,9 @@ func (m *Manager) pickHomeDispatchSelection(ctx context.Context, model string, o
 		requestedModel = requestedModelFromMetadata(opts.Metadata, model)
 	}
 	pinnedAuthID := pinnedAuthIDFromMetadata(opts.Metadata)
+	if pinnedAuthID == "" {
+		pinnedAuthID = policyPin
+	}
 	if committedID := committedAntigravityCredentialID(ctx); committedID != "" {
 		if pinnedAuthID != "" && pinnedAuthID != committedID {
 			return nil, antigravityCredentialReplayError()

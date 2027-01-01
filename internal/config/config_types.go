@@ -885,6 +885,7 @@ func NormalizeRoutingStrategy(strategy string) (string, bool) {
 
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
+	OAuthSafeguard OAuthRoutingSafeguard `yaml:"oauth-safeguard,omitempty" json:"oauth-safeguard,omitempty"`
 	// Rules applies ordered request conditions to credential routing.
 	Rules []RoutingRule `yaml:"rules,omitempty" json:"rules,omitempty"`
 
@@ -915,6 +916,9 @@ type RoutingConfig struct {
 	// Default: true. Ignored when SessionAffinity is false.
 	SessionAffinitySubagents *bool `yaml:"session-affinity-subagents,omitempty" json:"session-affinity-subagents,omitempty"`
 
+	// SessionAffinitySubagentsByProvider overrides the global setting for named providers.
+	SessionAffinitySubagentsByProvider map[string]bool `yaml:"session-affinity-subagents-by-provider,omitempty" json:"session-affinity-subagents-by-provider,omitempty"`
+
 	// SessionAffinityRebindOn controls which credential failures rebind an established session
 	// to the failover credential.
 	// Supported values:
@@ -939,6 +943,18 @@ type RoutingConfig struct {
 	// AbsoluteSessionAffinityTargets lists credential types covered by ASA.
 	// Unset defaults to ["oauth-antigravity"].
 	AbsoluteSessionAffinityTargets []string `yaml:"absolute-session-affinity-targets,omitempty" json:"absolute-session-affinity-targets,omitempty"`
+}
+
+// OAuthRoutingSafeguard controls shared routing protections for OAuth credentials.
+type OAuthRoutingSafeguard struct {
+	PolicyGuard OAuthPolicyGuardConfig `yaml:"policy-guard,omitempty" json:"policy-guard,omitempty"`
+}
+
+// OAuthPolicyGuardConfig configures OAuth session quarantine.
+type OAuthPolicyGuardConfig struct {
+	Enabled           bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	SessionTTL        string `yaml:"session-ttl,omitempty" json:"session-ttl,omitempty"`
+	FallbackThreshold int    `yaml:"fallback-threshold,omitempty" json:"fallback-threshold,omitempty"`
 }
 
 // RoutingRule narrows a request to matching credential IDs.

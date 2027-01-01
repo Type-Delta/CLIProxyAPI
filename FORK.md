@@ -467,6 +467,16 @@ The watcher parser carries labels through its expanded return contract; structur
 
 ### DL014 — Shared management quota refresh protection
 
+Canonical v8 Claude OAuth usage probes share a ten-minute response and in-flight
+request across authorized foreground callers and the background collector.
+Credential identity, generation, and effective proxy isolate the cache.
+Custom authorization, endpoint overrides, and caller-selected proxies keep
+separate entries. The shared response is sanitized, redirects are disabled,
+and force refresh invalidates the shared response while retaining provider
+backoff. A confirmed Anthropic account or organization hold disables the
+credential and stops subsequent scheduled quota probes and token refreshes.
+
+
 CPA protects the known CPAMC quota and account-information requests forwarded
 through `POST /v0/management/api-call`. Concurrent identical requests for a
 credential share one upstream call, and completed results are reused for three
@@ -3946,6 +3956,31 @@ A search of all 179 stored transcripts of one run, made while only GitHub's host
 Real runner programs under a restart loop, against the real update decisions, took a normal update without changing their process, returned to the old version when CPA refused the new one, and succeeded on retry. They also returned to it by themselves when the new version could not reach CPA for five minutes and when it was killed on every start, and a damaged download was reported without touching the running version.
 
 **Last updated:** 2026-12-27
+
+### DL103 — OAuth session policy protection and Claude client attribution
+
+`routing.oauth-safeguard.policy-guard.enabled` enables the SDK's provider refusal
+guard for OAuth sessions. The Claude and Antigravity upstream safeguards also
+enable refusal handling for their own provider. CPA pins a flagged OAuth session
+to the original credential and replays identical refusals locally for 60 seconds.
+Native Claude refusal streams up to 256 KiB replay their original SSE frames
+through `message_stop`. Other error replays use HTTP 400. A hard policy block or
+three distinct eligible refusals by default quarantines the session and clears
+the replay payloads. The caller-scoped, provider-specific state uses a sliding
+in-memory TTL and holds up to 4096 sessions. API-key credentials remain eligible.
+
+Claude quota reads and reserve probes share a ten-minute usage cache for the
+same credential and effective bearer token. Reserve probes revalidate the live
+credential before sending a request, and organization-hold responses disable it
+through the same path as collector responses.
+
+`routing.session-affinity-subagents-by-provider` overrides the global boolean
+for named providers. Parent inheritance in mixed pools uses the credential's
+provider and prefers the exact model binding over the provider's latest binding.
+For stabilized native Claude requests, a complete pair of Stainless OS and
+architecture headers describes the active client. A partial pair retains the
+persisted platform. Billing normalization updates the origin alongside the
+entrypoint before payload rules and signing.
 
 ## Sync Checklist
 

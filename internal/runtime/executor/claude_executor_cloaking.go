@@ -432,16 +432,16 @@ func rewriteClaudeBillingHeaderIdentityDoc(doc *ojson.Doc, profile helps.ClaudeD
 	for end < len(billing) && billing[end] != ';' && billing[end] != ' ' && billing[end] != '\t' {
 		end++
 	}
-	if strings.TrimSpace(billing[start:end]) == entrypoint {
-		return nil
-	}
 	systemPath := "system.0.text"
 	if doc.Get(systemPath).Type != ojson.String {
 		systemPath = "system"
 	}
 	updatedBilling := billing[:start] + entrypoint + billing[end:]
-	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); existingOrigin != "" && claudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
-		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", claudeTurnOriginForEntrypoint(entrypoint))
+	if existingOrigin := extractClaudeBillingTagValue(updatedBilling, "cc_turn_origin"); (existingOrigin == "human" || existingOrigin == "sdk") && helps.ClaudeTurnOriginForEntrypoint(entrypoint) != existingOrigin {
+		updatedBilling = rewriteClaudeBillingTag(updatedBilling, "cc_turn_origin", helps.ClaudeTurnOriginForEntrypoint(entrypoint))
+	}
+	if updatedBilling == billing {
+		return nil
 	}
 	if errSet := doc.Set(systemPath, updatedBilling); errSet != nil {
 		return fmt.Errorf("rewrite Claude billing header entrypoint: %w", errSet)
@@ -500,15 +500,6 @@ func rewriteClaudeBillingHeaderVersionDoc(doc *ojson.Doc, targetVersion string, 
 		return fmt.Errorf("rewrite Claude billing header version: %w", errSet)
 	}
 	return nil
-}
-
-func claudeTurnOriginForEntrypoint(entrypoint string) string {
-	switch strings.ToLower(strings.TrimSpace(entrypoint)) {
-	case config.ClaudeCloakEntrypointSDKCLI, "sdk-ts", "sdk-py":
-		return "sdk"
-	default:
-		return "human"
-	}
 }
 
 // generateBillingHeader creates the x-anthropic-billing-header text block that
@@ -873,7 +864,7 @@ func claudeCCHFallbackBillingHeaderDoc(ctx context.Context, cfg *config.Config, 
 	promptIndex := 0
 	turnIndex := 1
 	if !isProbeOrHelper && !isSubagent {
-		turnOrigin = claudeTurnOriginForEntrypoint(entrypoint)
+		turnOrigin = helps.ClaudeTurnOriginForEntrypoint(entrypoint)
 		includeTurnCounters = isFirstPartyUpstream
 		if continuityCtx := helps.ClaudeContinuityContextFromContext(ctx); continuityCtx != nil && continuityCtx.Initialized {
 			promptIndex = continuityCtx.PromptIndex
@@ -1005,7 +996,7 @@ func completeClaudePassthroughBillingTurnFieldsDoc(
 		if billingEntrypoint == "" {
 			billingEntrypoint = strings.TrimSpace(defaultEntrypoint)
 		}
-		appendTag("cc_turn_origin", claudeTurnOriginForEntrypoint(billingEntrypoint))
+		appendTag("cc_turn_origin", helps.ClaudeTurnOriginForEntrypoint(billingEntrypoint))
 		if extractClaudeBillingTagValue(updated, "cc_prompt_id") != "" {
 			promptIdx := 0
 			turnIdx := 1
@@ -3760,7 +3751,7 @@ func applyCloakingInternalDoc(
 	turnOrigin := ""
 	includeTurnCounters := false
 	if !isProbeOrHelper && !isSubagent {
-		turnOrigin = claudeTurnOriginForEntrypoint(effectiveEntrypoint)
+		turnOrigin = helps.ClaudeTurnOriginForEntrypoint(effectiveEntrypoint)
 		includeTurnCounters = isFirstPartyUpstream
 	}
 	prefixBlocks, errPrefix := helps.ResolveClaudeCloakSystemPromptPrefix(settings.systemPromptPrefix, settings.systemPromptPrefixFile)

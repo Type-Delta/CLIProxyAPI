@@ -347,7 +347,7 @@ routing:
   session-affinity: false # default: false
   # How long session-to-auth bindings are retained. Default: 1h
   session-affinity-ttl: "1h"
-  # When true (default), subagents (child sessions with parent references) inherit and bind
+  # When true, subagents (child sessions with parent references) inherit and bind
   # to the parent's upstream credential across all providers (Claude, Codex, Antigravity, Gemini),
   # for the same model, maximizing Prompt/KV Cache reuse and minimizing TTFT.
   # Guardian reviews (X-Openai-Subagent: guardian) may inherit across models from the
@@ -357,7 +357,18 @@ routing:
   # When false, subagents are distributed across the credential pool via the fallback selector
   # for maximum parallel concurrency.
   # Ignored when routing.session-affinity is false.
-  session-affinity-subagents: true
+  session-affinity-subagents: false
+  # Provider overrides fall back to the global value when unlisted.
+  # For Claude-only inheritance, leave the global value false and add:
+  # session-affinity-subagents-by-provider:
+  #   claude: true
+  # OAuth session policy protection. Identical refusals are replayed for 60s.
+  # The Claude and Antigravity upstream safeguards also enable it for their own provider.
+  # oauth-safeguard:
+  #   policy-guard:
+  #     enabled: false
+  #     session-ttl: 1h         # Sliding retention for pins and quarantine
+  #     fallback-threshold: 3  # Distinct refusals before quarantine
   # Controls which credential failures rebind an established session to the failover credential:
   #   - "any" (default): any credential-attributed failure unbinds and rebinds on failover.
   #   - "quota": transient errors (408, 5xx, empty stream, buffer limit) fail over for that
@@ -815,17 +826,16 @@ upstream:
     #   oauth-safeguard-client-identities: ["partner-app", "another-app"]  # additional entrypoints in (external, <identity>); only with safeguard enabled; all other checks still apply
     #   user-agent: "claude-cli/2.1.321 (external, cli)"  # OAuth safeguard accepts any claude-cli/X.X.X version
     #   user-agent: "claude-cli/2.1.354 (external, cli)"  # default native Claude Code user agent
-    #   user-agent: "claude-cli/2.1.354 (external, cli)"
     #   package-version: "0.128.0"
     #   runtime-version: "v26.12.1"
     #   os: "MacOS"
     #   arch: "arm64"
     #   timeout: "600"
     #   timezone: "Asia/Singapore"  # fallback IANA timezone for cloaked currentDate; a credential JSON "timezone" takes priority
-    #   signature-stabilization: false  # optional, default false; credential-unique device/client, upgrade-only software
+    #   signature-stabilization: false  # stable device ID and upgrade-only software; observed client OS and architecture take precedence
     #   # Legacy input alias: stabilize-device-profile
     #   # Additional Claude Code entrypoint labels (beyond built-in cli, sdk-cli, sdk-ts, claude-vscode)
-    #   # treated as native Claude Code for passthrough when strong signals match (e.g. T3 Code's "t3-code").
+    #   # treated as native Claude Code for passthrough when the other native request signals match.
     #   native-entrypoints: ["t3-code"]
     #   # Advanced operator overrides for exact-parity or gateway lanes. They apply to every Claude
     #   # request, after the per-request derivation above, and can produce a beta set real Claude Code

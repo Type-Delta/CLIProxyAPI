@@ -131,8 +131,8 @@ func TestClaudePolicyRefusalMessage(t *testing.T) {
 	}
 
 	plainRefusalWithoutDetails := []byte(`{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":2}}`)
-	if gotMsg, gotBlocked := ClaudePolicyRefusalMessage(plainRefusalWithoutDetails); gotBlocked {
-		t.Fatalf("ClaudePolicyRefusalMessage(plainRefusalWithoutDetails) = (%q, true), want false when stop_details absent", gotMsg)
+	if gotMsg, gotBlocked := ClaudePolicyRefusalMessage(plainRefusalWithoutDetails); !gotBlocked {
+		t.Fatalf("ClaudePolicyRefusalMessage(plainRefusalWithoutDetails) = (%q, false), want a refusal", gotMsg)
 	}
 
 	sparseRefusal := []byte(`{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal"}},"usage":{"output_tokens":0}}`)
@@ -642,5 +642,48 @@ func TestIsCloudflareSignatureBlock(t *testing.T) {
 				t.Fatalf("IsCloudflareSignatureBlock(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClaudePolicyRefusalWithoutDetails(t *testing.T) {
+	for _, raw := range []string{
+		`{"stop_reason":"refusal"}`,
+		`{"delta":{"stop_reason":"refusal","stop_details":null}}`,
+		`{"delta":{"stop_details":{"category":"cryptanalysis"}}}`,
+	} {
+		if _, ok := ClaudePolicyRefusalMessage([]byte(raw)); !ok {
+			t.Errorf("missed refusal: %s", raw)
+		}
+	}
+}
+
+func TestClassifyPolicyBlock(t *testing.T) {
+	for _, test := range []struct {
+		status         int
+		body, category string
+		severity       PolicySeverity
+	}{
+		{400, `{"stop_reason":"refusal","stop_details":null}`, "unknown", FallbackEligible},
+		{400, `{"stop_reason":"refusal","stop_details":{"category":"cryptanalysis"}}`, "cryptanalysis", FallbackEligible},
+		{400, `{"stop_reason":"refusal","stop_details":{"category":"reasoning_extraction"}}`, "reasoning_extraction", Hard},
+		{502, "upstream blocked the prompt: SAFETY", "content_filter", FallbackEligible},
+		{502, "upstream blocked the prompt: PROHIBITED_CONTENT - provider details", "content_filter", FallbackEligible},
+		{502, "upstream blocked the prompt: BLOCK_REASON_UNSPECIFIED", "", FallbackEligible},
+		{400, "claude refusal (misalignment)", "misalignment", Hard},
+		{400, `{"delta":{"stop_reason":"refusal","stop_details":{"category":"misalignment_policy_violation"}}}`, "misalignment", Hard},
+		{400, "claude refusal (general_harms)", "general_harms", Hard},
+		{403, `{"error":{"code":"cyber_policy_violation"}}`, "cyber", FallbackEligible},
+		{400, `{"response":{"error":{"code":"bio_policy"}}}`, "bio", FallbackEligible},
+		{403, "This request was blocked due to a misalignment policy violation.", "misalignment", Hard},
+		{400, `{"error":{"code":"content_filter"}}`, "content_filter", Hard},
+		{400, GeminiFilterBlockMessagePrefix + " " + GeminiFilterBlockPolicyURL, "content_filter", Hard},
+		{403, "Devin upstream error (permission_denied): Blocked by our content policy", "content_filter", Hard},
+		{403, "Devin upstream error (permission_denied): unable to process request due to an MCP configuration issue", "", FallbackEligible},
+		{429, `{"error":{"code":"cyber_policy"}}`, "", FallbackEligible},
+	} {
+		got, match := ClassifyPolicyBlock(test.status, errors.New(test.body))
+		if match != (test.category != "") || got != (PolicyBlock{Category: test.category, Severity: test.severity}) {
+			t.Errorf("%s: got %+v, %v", test.body, got, match)
+		}
 	}
 }

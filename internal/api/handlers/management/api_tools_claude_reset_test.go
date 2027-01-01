@@ -279,11 +279,26 @@ func TestAPICallClaudeResetReconciliationUsesFreshEpochAndSharedCache(t *testing
 	f := newClaudeResetFixture(t, `["five_hour","seven_day_overage_included"]`)
 	f.usageCode = http.StatusOK
 	f.usage = fmt.Sprintf(`{"five_hour":{"utilization":100,"resets_at":%q},"seven_day":{"utilization":100,"resets_at":%q}}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339))
-	quotaCall(t, f.handler, nil, f.auth.Index, http.MethodGet, claudeUsageQuotaURL, "", "")
+	auth := f.auth.Clone()
+	auth.Metadata = map[string]any{"access_token": "fixture-token"}
+	if _, err := f.handler.authManager.Update(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	f.auth, _ = f.handler.authManager.GetByID(auth.ID)
+	if _, err := f.handler.quotaReserveFetch(t.Context(), f.auth, claudeResetGrantsQuotaURL, quotaReserveClaudeHeaders); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runUsageProbeResponse(t.Context(), f.handler, f.auth, "Claude", claudeUsageQuotaURL, true); err != nil {
+		t.Fatal(err)
+	}
 	f.hold("five-hour", "seven-day", "seven-day-fable")
 	stale := f.handler.authManager.CaptureQuotaObservation(context.Background(), f.auth.ID)
 	f.usage = fmt.Sprintf(`{"five_hour":{"utilization":0,"resets_at":%q},"seven_day":{"utilization":30,"resets_at":%q},"limits":[{"kind":"weekly_scoped","percent":0,"is_active":true,"scope":{"model":{"display_name":"Fable"}}}]}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339))
-	f.claim(t)
+	claim := f.handler.executeAPICall(t.Context(), http.MethodPost, claudeResetTestURL, f.auth.Index, f.auth, "", quotaReserveClaudeHeaders,
+		`{"program":"cedar_ember","grant_id":"selected","request_id":"request-1"}`)
+	if !claim.successfulResponse() || claim.response.Body != `{"result":"reset"}` {
+		t.Fatalf("reset claim = %+v", claim)
+	}
 	f.handler.authManager.ApplyQuotaReserveBarsWithContext(stale, f.auth, []coreauth.QuotaReserveBar{{ID: "seven-day", RemainingPercent: 0}})
 	if _, err := f.handler.authManager.ApplyProviderQuotaReport(stale, f.auth.ID, true, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)

@@ -4918,6 +4918,9 @@ func (m *Manager) recordExecutionResult(ctx context.Context, result Result, auth
 		}
 	}
 	if !ephemeral {
+		if result.Error != nil {
+			m.ObserveClaudeAccountHold(ctx, auth, result.Error.HTTPStatus, result.Error.Message)
+		}
 		m.MarkResult(ctx, result)
 		return
 	}
@@ -6427,11 +6430,16 @@ const (
 )
 
 // IsClaudeAccountOnHoldOAuthBody reports whether an Anthropic OAuth error payload
-// carries a structured JSON invalid_grant rejection due to an account hold or restriction.
+// explicitly reports an account or organization hold or restriction.
 func IsClaudeAccountOnHoldOAuthBody(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "organization_on_hold" || lower == "this organization has been disabled" ||
+		strings.HasPrefix(lower, "this organization has been disabled.") {
+		return true
 	}
 	jsonPart := trimmed
 	if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
@@ -6445,13 +6453,23 @@ func IsClaudeAccountOnHoldOAuthBody(raw string) bool {
 	if !ojson.Valid(jsonPart) || !strings.HasPrefix(jsonPart, "{") {
 		return false
 	}
+	for _, path := range []string{"error", "error_description", "error.code", "error.type", "code", "type", "error.message", "message"} {
+		value := strings.ToLower(strings.TrimSpace(ojson.Get(jsonPart, path).String()))
+		switch value {
+		case "organization_on_hold":
+			return true
+		case claudeAccountOnHoldCode:
+			if path != "error_description" || strings.EqualFold(ojson.Get(jsonPart, "error").String(), "invalid_grant") {
+				return true
+			}
+		}
+		if value == "this organization has been disabled" || strings.HasPrefix(value, "this organization has been disabled.") {
+			return true
+		}
+	}
 	errRes := ojson.Get(jsonPart, "error")
 	if !errRes.Exists() || errRes.Type != ojson.String || !strings.EqualFold(strings.TrimSpace(errRes.String()), "invalid_grant") {
 		return false
-	}
-	descRes := ojson.Get(jsonPart, "error_description")
-	if descRes.Exists() && descRes.Type == ojson.String && strings.EqualFold(strings.TrimSpace(descRes.String()), claudeAccountOnHoldCode) {
-		return true
 	}
 	uriRes := ojson.Get(jsonPart, "error_uri")
 	if uriRes.Exists() && uriRes.Type == ojson.String {
@@ -6487,7 +6505,7 @@ func isClaudeAccountOnHoldRefreshError(auth *Auth, err error) bool {
 		return false
 	}
 	status := statusCodeFromError(err)
-	if status != 0 && status != http.StatusBadRequest {
+	if status != 0 && status != http.StatusBadRequest && status != http.StatusForbidden {
 		return false
 	}
 	if strings.EqualFold(strings.TrimSpace(errorCodeFromError(err)), claudeAccountOnHoldCode) {

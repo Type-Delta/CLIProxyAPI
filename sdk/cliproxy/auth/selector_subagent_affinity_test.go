@@ -497,3 +497,117 @@ func TestReadonlyBindingLookupHonorsSubagentAffinity(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionAffinitySubagentsProviderOverride(t *testing.T) {
+	for _, test := range []struct {
+		provider string
+		want     string
+	}{
+		{"claude", "a"}, {"codex", "b"}, {"gemini", "b"}, {"antigravity", "b"},
+	} {
+		t.Run(test.provider, func(t *testing.T) {
+			disabled := false
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				SubagentAffinity:           &disabled,
+				SubagentAffinityByProvider: map[string]bool{"claude": true},
+			})
+			defer selector.Stop()
+			auths := []*Auth{{ID: "a", Provider: test.provider}, {ID: "b", Provider: test.provider}}
+			opts := cliproxyexecutor.Options{
+				Headers:  http.Header{"X-Claude-Code-Session-Id": {"parent-session"}},
+				Metadata: map[string]any{},
+			}
+			parent, err := selector.Pick(t.Context(), test.provider, "model", opts, auths)
+			if err != nil || parent.ID != "a" {
+				t.Fatalf("parent = %v, %v", parent, err)
+			}
+			opts.Metadata = map[string]any{}
+			opts.Headers.Set("X-Claude-Code-Agent-Id", "child-session")
+			child, err := selector.Pick(t.Context(), test.provider, "model", opts, auths)
+			if err != nil || child.ID != test.want {
+				t.Fatalf("child = %v, %v, want %q", child, err, test.want)
+			}
+		})
+	}
+}
+
+func TestSubagentProviderOverrideRetryPrefersExactModelBinding(t *testing.T) {
+	disabled := false
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		SubagentAffinity: &disabled, SubagentAffinityByProvider: map[string]bool{"claude": true},
+		RebindOnModels: []string{"model-a"},
+	})
+	defer selector.Stop()
+	opts := cliproxyexecutor.Options{Headers: http.Header{"X-Claude-Code-Session-Id": {"parent-session"}}}
+	for _, binding := range []struct{ model, id string }{{"model-a", "a"}, {"model-b", "b"}} {
+		auth := &Auth{ID: binding.id, Provider: "claude"}
+		picked, err := selector.Pick(t.Context(), "claude", binding.model, opts, []*Auth{auth})
+		if err != nil || picked.ID != binding.id {
+			t.Fatalf("%s pick = %v, %v", binding.model, picked, err)
+		}
+	}
+	opts.Headers.Set("X-Claude-Code-Agent-Id", "child-session")
+	if id, found := selector.peekRequestBinding([]string{"claude"}, "model-a", opts); !found || id != "a" {
+		t.Fatalf("child retry binding = %q, %v, want a", id, found)
+	}
+}
+
+func TestSubagentDispatchPrefersExactModelBinding(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		provider string
+		guardian bool
+	}{
+		{name: "guardian_single_provider", provider: "claude", guardian: true},
+		{name: "guardian_mixed_pool", provider: "mixed", guardian: true},
+		{name: "subagent_mixed_pool", provider: "mixed", guardian: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			disabled := false
+			selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+				Fallback:                   &RoundRobinSelector{},
+				TTL:                        time.Minute,
+				SubagentAffinity:           &disabled,
+				SubagentAffinityByProvider: map[string]bool{"claude": true},
+				RebindOnModels:             []string{"model-a"},
+			})
+			defer selector.Stop()
+
+			authA := &Auth{ID: "auth-a", Provider: "claude"}
+			authB := &Auth{ID: "auth-b", Provider: "claude"}
+			parentOpts := cliproxyexecutor.Options{
+				Headers:  http.Header{"X-Claude-Code-Session-Id": {"parent-exact-" + tc.name}},
+				Metadata: map[string]any{},
+			}
+			if picked, err := selector.Pick(t.Context(), "claude", "model-a", parentOpts, []*Auth{authA}); err != nil || picked.ID != "auth-a" {
+				t.Fatalf("parent model-a pick = %v, %v", picked, err)
+			}
+			parentOpts.Metadata = map[string]any{}
+			if picked, err := selector.Pick(t.Context(), "claude", "model-b", parentOpts, []*Auth{authB}); err != nil || picked.ID != "auth-b" {
+				t.Fatalf("parent model-b pick = %v, %v", picked, err)
+			}
+
+			childHeaders := http.Header{
+				"X-Claude-Code-Session-Id": {"parent-exact-" + tc.name},
+				"X-Claude-Code-Agent-Id":   {"child-exact-" + tc.name},
+			}
+			if tc.guardian {
+				childHeaders.Set("X-Openai-Subagent", "guardian")
+			}
+			childOpts := cliproxyexecutor.Options{
+				Headers:  childHeaders,
+				Metadata: map[string]any{},
+			}
+			picked, err := selector.Pick(t.Context(), tc.provider, "model-a", childOpts, []*Auth{authA, authB})
+			if err != nil {
+				t.Fatalf("child Pick() error = %v", err)
+			}
+			if picked.ID != "auth-a" {
+				t.Fatalf("child Pick() auth = %q, want auth-a", picked.ID)
+			}
+		})
+	}
+}

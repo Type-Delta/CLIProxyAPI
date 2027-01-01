@@ -101,12 +101,14 @@ func TestClaudeDeviceProfileFallbackAndIncompleteObservation(t *testing.T) {
 		t.Fatal("missing fallback marker")
 	}
 	older := claudeDeviceHeaders("claude-cli/2.1.279 (external, sdk-ts)")
-	if got := resolveProfile(t, older, nil); got != fallback {
+	observedFallback := fallback
+	observedFallback.OS, observedFallback.Arch = "Windows", "x64"
+	if got := resolveProfile(t, older, nil); got != observedFallback {
 		t.Fatalf("fallback downgraded: %+v", got)
 	}
 	first := claudeDeviceHeaders("claude-cli/2.1.355 (external, sdk-ts)")
 	first.Del("X-Stainless-Package-Version")
-	if got := resolveProfile(t, first, nil); got != fallback {
+	if got := resolveProfile(t, first, nil); got != observedFallback {
 		t.Fatal("partial tuple learned")
 	}
 	first.Set("X-Stainless-Package-Version", "0.128.0")
@@ -115,6 +117,7 @@ func TestClaudeDeviceProfileFallbackAndIncompleteObservation(t *testing.T) {
 		t.Fatal("first eligible client did not establish identity")
 	}
 	ResetClaudeDeviceProfileCache()
+	established.OS, established.Arch = fallback.OS, fallback.Arch
 	if got := resolveProfile(t, nil, nil); got != established {
 		t.Fatal("persistent profile lost on memory reset")
 	}
@@ -293,8 +296,11 @@ func TestClaudeDeviceProfileMigratesLegacySubclient(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := resolveProfile(t, claudeDeviceHeaders("claude-cli/2.1.318 (external, sdk-ts, agent-sdk/0.3.220)"), nil)
-	if got.UserAgent != legacy.UserAgent || got.OS != legacy.OS {
-		t.Fatalf("legacy subclient tuple downgraded: %+v", got)
+	if got.UserAgent != legacy.UserAgent || got.OS != "Windows" {
+		t.Fatalf("legacy software or incoming platform lost: %+v", got)
+	}
+	if persisted := resolveProfile(t, nil, nil); persisted.OS != legacy.OS {
+		t.Fatalf("legacy default platform lost: %+v", persisted)
 	}
 	key := claudeDeviceProfileKVKey(&cliproxyauth.Auth{ID: "credential"}, "key", ClaudeDeviceProfile{})
 	if _, found, err := store.KVGet(context.Background(), key); err != nil || !found {
@@ -430,5 +436,57 @@ func TestClaudeDeviceProfileStabilizationAcceptsCompatibilityFloor(t *testing.T)
 		if got.Version() != version {
 			t.Fatalf("version %s: learned profile = %+v, want caller version retained", version, got)
 		}
+	}
+}
+
+func TestClaudeStabilizationUsesIncomingPlatform(t *testing.T) {
+	for _, platform := range []struct{ os, arch string }{{"Linux", "x64"}, {"Windows", "x64"}, {"MacOS", "arm64"}} {
+		t.Run(platform.os, func(t *testing.T) {
+			profileStore(t, true)
+			initial := resolveProfile(t, nil, nil)
+			headers := claudeDeviceHeaders("claude-cli/2.1.322 (external, cli)")
+			headers.Set("X-Stainless-Os", platform.os)
+			headers.Set("X-Stainless-Arch", platform.arch)
+			got := resolveProfile(t, headers, nil)
+			if got.OS != platform.os || got.Arch != platform.arch || got.DeviceID != initial.DeviceID {
+				t.Fatalf("stabilized profile = %+v", got)
+			}
+		})
+	}
+}
+
+func TestClaudeBillingNormalizesEntrypointAndOriginTogether(t *testing.T) {
+	for _, test := range []struct{ entrypoint, original, want string }{
+		{"cli", "cc_turn_origin=sdk; cc_entrypoint=sdk-cli;", "cc_turn_origin=human; cc_entrypoint=cli;"},
+		{"sdk-cli", "cc_turn_origin=human; cc_entrypoint=cli;", "cc_turn_origin=sdk; cc_entrypoint=sdk-cli;"},
+		{"cli", "cc_entrypoint=cli; cc_turn_origin=sdk;", "cc_entrypoint=cli; cc_turn_origin=human;"},
+	} {
+		profile, ok := extractClaudeDeviceProfile(claudeDeviceHeaders("claude-cli/2.1.322 (external, "+test.entrypoint+")"), nil)
+		if !ok {
+			t.Fatalf("failed to parse %q", test.entrypoint)
+		}
+		doc := ojson.NewDocString(`{}`)
+		if err := doc.Set("system", "x-anthropic-billing-header: "+test.original); err != nil {
+			t.Fatal(err)
+		}
+		ApplyClaudeDeviceProfileBillingDoc(doc, profile, "")
+		if got := doc.Get("system").String(); got != "x-anthropic-billing-header: "+test.want {
+			t.Errorf("got %q, want %q", got, test.want)
+		}
+	}
+}
+
+func TestClaudeStabilizationKeepsPlatformPairWithPartialHeaders(t *testing.T) {
+	for _, partial := range []string{"X-Stainless-Os", "X-Stainless-Arch"} {
+		t.Run(partial, func(t *testing.T) {
+			profileStore(t, true)
+			initial := resolveProfile(t, nil, nil)
+			headers := claudeDeviceHeaders("claude-cli/2.1.322 (external, cli)")
+			headers.Del(partial)
+			got := resolveProfile(t, headers, nil)
+			if got.OS != initial.OS || got.Arch != initial.Arch {
+				t.Fatalf("partial platform changed %s/%s to %s/%s", initial.OS, initial.Arch, got.OS, got.Arch)
+			}
+		})
 	}
 }

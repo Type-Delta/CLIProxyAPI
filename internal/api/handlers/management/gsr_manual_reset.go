@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tidwall/gjson"
+	"github.com/MoeForge/moego/ojson"
 )
 
 const claudeResetGrantsQuotaURL = claudeUsageQuotaURL + "?cedar_ember=1&skip_spend=1"
@@ -15,11 +15,11 @@ const claudeResetGrantsQuotaURL = claudeUsageQuotaURL + "?cedar_ember=1&skip_spe
 // the shared weekly allowance. Healthy Claude accounts may require hitting a
 // limit before redeeming a grant, so that condition does not exclude a grant.
 func parseManualResetExpiry(provider string, body []byte, now time.Time) (time.Time, error) {
-	if !gjson.ValidBytes(body) {
+	if !ojson.ValidBytes(body) {
 		return time.Time{}, fmt.Errorf("decode %s manual reset response", provider)
 	}
-	root := gjson.ParseBytes(body)
-	var credits []gjson.Result
+	root := ojson.ParseBytes(body)
+	var credits []ojson.Result
 	switch provider {
 	case "codex":
 		if !root.Get("credits").IsArray() {
@@ -28,7 +28,7 @@ func parseManualResetExpiry(provider string, body []byte, now time.Time) (time.T
 		credits = root.Get("credits").Array()
 	case "claude":
 		root = root.Get("cedar_ember")
-		if root.Get("eligible").Type != gjson.True && root.Get("eligible").Type != gjson.False {
+		if root.Get("eligible").Type != ojson.True && root.Get("eligible").Type != ojson.False {
 			return time.Time{}, fmt.Errorf("Claude usage response has no reset grant eligibility")
 		}
 		if !root.Get("eligible").Bool() {
@@ -72,7 +72,7 @@ func parseManualResetExpiry(provider string, body []byte, now time.Time) (time.T
 			if !clearsWeekly {
 				continue
 			}
-			if start := credit.Get("starts_at"); start.Exists() && start.Type != gjson.Null {
+			if start := credit.Get("starts_at"); start.Exists() && start.Type != ojson.Null {
 				startsAt, errParse := time.Parse(time.RFC3339, start.String())
 				if errParse != nil || startsAt.After(now) {
 					continue

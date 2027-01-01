@@ -5,18 +5,19 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -91,9 +92,10 @@ type quotaFlight struct {
 }
 
 type quotaBackoff struct {
-	authHash  string
-	expiresAt time.Time
-	outcome   quotaCallOutcome
+	requestHash string
+	authHash    string
+	expiresAt   time.Time
+	outcome     quotaCallOutcome
 }
 
 // apiCallQuotaCache deduplicates the provider-facing requests made by the
@@ -168,6 +170,10 @@ func (q *apiCallQuotaCache) doWithMode(ctx context.Context, key quotaCacheKey, f
 
 	if backoff, ok := q.backoffs[key.backoffHash]; ok && now.Before(backoff.expiresAt) {
 		outcome := backoff.outcome.clone()
+		if strings.HasPrefix(key.requestHash, sharedClaudeUsageKeyPrefix) && key.requestHash != backoff.requestHash {
+			outcome.response.Header = claudeUsageCacheHeaders(outcome.response.Header)
+			outcome.response.Body = "{}"
+		}
 		q.mu.Unlock()
 		return q.replayOutcome(outcome, backoff.expiresAt, now)
 	}
@@ -198,7 +204,16 @@ func (q *apiCallQuotaCache) doWithMode(ctx context.Context, key quotaCacheKey, f
 			}
 		}
 	}
-	if entry, ok := q.entries[key.requestHash]; ok && now.Before(entry.expiresAt) {
+	entry, found := q.entries[key.requestHash]
+	if isSharedClaudeUsageRequest(key.requestHash) {
+		// A reset reconciliation leads its own observation. Its successful
+		// response may satisfy subsequent reads for the same credential.
+		if reset, ok := q.entries[key.requestHash+claudeResetReconcileSuffix]; ok && reset.outcome.successfulResponse() &&
+			(!found || reset.outcome.cachedAt.After(entry.outcome.cachedAt)) {
+			entry, found = reset, true
+		}
+	}
+	if found && now.Before(entry.expiresAt) {
 		outcome := entry.outcome.clone()
 		q.mu.Unlock()
 		return q.replayOutcome(outcome, entry.expiresAt, now)
@@ -277,9 +292,10 @@ func (q *apiCallQuotaCache) doWithMode(ctx context.Context, key quotaCacheKey, f
 	if rateLimited && !outcome.uncacheable && !outcome.callerCanceled {
 		backoffTTL := retryTTL
 		backoff := quotaBackoff{
-			authHash:  key.authHash,
-			expiresAt: now.Add(backoffTTL),
-			outcome:   outcome.clone(),
+			requestHash: key.requestHash,
+			authHash:    key.authHash,
+			expiresAt:   now.Add(backoffTTL),
+			outcome:     outcome.clone(),
 		}
 		if existing, ok := q.backoffs[key.backoffHash]; ok && existing.expiresAt.After(backoff.expiresAt) {
 			backoff = existing
@@ -402,10 +418,16 @@ func (q *apiCallQuotaCache) invalidateRequest(requestHash string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.ensureMapsLocked()
-	delete(q.entries, requestHash)
-	if flight, ok := q.flights[requestHash]; ok {
-		flight.invalidated = true
-		delete(q.flights, requestHash)
+	hashes := []string{requestHash}
+	if isSharedClaudeUsageRequest(requestHash) {
+		hashes = append(hashes, requestHash+claudeResetReconcileSuffix)
+	}
+	for _, hash := range hashes {
+		delete(q.entries, hash)
+		if flight, ok := q.flights[hash]; ok {
+			flight.invalidated = true
+			delete(q.flights, hash)
+		}
 	}
 }
 
@@ -548,14 +570,37 @@ func buildQuotaCacheKey(h *Handler, auth *coreauth.Auth, method string, rawURL *
 			epoch = h.authManager.QuotaObservationEpoch(auth.ID)
 		}
 	}
+	var authorization strings.Builder
+	if provider == "claude" {
+		// The Claude resolver uses the token on this snapshot. Include the
+		// effective authorization in both response and provider backoff keys.
+		authHeaders := make(map[string]string)
+		for name, value := range headers {
+			if strings.EqualFold(name, "Authorization") {
+				authHeaders[name] = strings.ReplaceAll(value, "$TOKEN$", tokenValueForAuth(auth))
+			}
+		}
+		// Shared requests accept different capitalization of Authorization.
+		for _, value := range authHeaders {
+			if len(authHeaders) == 1 {
+				writeQuotaPart(&authorization, value)
+			} else {
+				writeQuotaStringMap(&authorization, authHeaders)
+				break
+			}
+		}
+	}
 	var base strings.Builder
 	writeQuotaPart(&base, "quota-base-v1")
 	writeQuotaPart(&base, authHash)
+	writeQuotaPart(&base, authorization.String())
 	writeQuotaPart(&base, strconv.FormatUint(epoch, 10))
 	writeQuotaPart(&base, credentialVersion)
 	writeQuotaPart(&base, strings.ToUpper(strings.TrimSpace(method)))
 	if rawURL != nil {
 		canonical := *rawURL
+		canonical.Scheme = strings.ToLower(canonical.Scheme)
+		canonical.Host = strings.ToLower(canonical.Host)
 		if query, err := url.ParseQuery(canonical.RawQuery); err == nil {
 			canonical.RawQuery = query.Encode()
 		}
@@ -565,6 +610,7 @@ func buildQuotaCacheKey(h *Handler, auth *coreauth.Auth, method string, rawURL *
 	writeQuotaPart(&base, quotaProxyFingerprint(h, auth, requestProxyURL))
 	var builder strings.Builder
 	writeQuotaPart(&builder, "quota-request-v1")
+	writeQuotaPart(&builder, authorization.String())
 	writeQuotaPart(&builder, authHash)
 	writeQuotaPart(&builder, strconv.FormatUint(epoch, 10))
 	writeQuotaPart(&builder, credentialVersion)
@@ -576,14 +622,90 @@ func buildQuotaCacheKey(h *Handler, auth *coreauth.Auth, method string, rawURL *
 	writeQuotaPart(&builder, strings.TrimSpace(requestProxyURL))
 	writeQuotaStringMap(&builder, headers)
 	writeQuotaPart(&builder, quotaProxyFingerprint(h, auth, requestProxyURL))
+	backoffHash := quotaBackoffHash(backoffAuthHash, provider, credentialVersion)
+	if authorization.Len() != 0 {
+		backoffHash = digestQuotaKey(backoffHash + authorization.String())
+	}
 	return quotaCacheKey{
 		requestHash: digestQuotaKey(builder.String()),
 		baseHash:    digestQuotaKey(base.String()),
 		authHash:    authHash,
-		backoffHash: quotaBackoffHash(backoffAuthHash, provider, credentialVersion),
+		backoffHash: backoffHash,
 		resultTTL:   quotaResultTTLForProvider(provider),
 	}
 }
+
+const (
+	sharedClaudeUsageKeyPrefix = "claude-usage:"
+	claudeResetReconcileSuffix = ":claude-reset-reconcile"
+)
+
+func isSharedClaudeUsageRequest(hash string) bool {
+	return strings.HasPrefix(hash, sharedClaudeUsageKeyPrefix) && !strings.HasSuffix(hash, claudeResetReconcileSuffix)
+}
+
+func claudeUsageCacheHeaders(headers http.Header) http.Header {
+	safe := make(http.Header)
+	for _, name := range []string{"Date", "Retry-After"} {
+		if values := headers.Values(name); len(values) > 0 {
+			safe[name] = slices.Clone(values)
+		}
+	}
+	return safe
+}
+
+// shareClaudeUsageKey accepts only credential-bound probes to the fixed upstream
+// endpoint. Custom auth, headers, and proxies retain their own cache namespace.
+func shareClaudeUsageKey(key *quotaCacheKey, auth *coreauth.Auth, method string, target *url.URL, proxy string, headers map[string]string, body string) bool {
+	if auth == nil || !strings.EqualFold(auth.Provider, "claude") || method != http.MethodGet ||
+		!exactQuotaURL(target, claudeUsageQuotaURL) || target.User != nil || proxy != "" || body != "" {
+		return false
+	}
+	hasAuth := false
+	seen := make(map[string]bool, len(headers))
+	for name, value := range headers {
+		name = strings.ToLower(name)
+		if seen[name] || strings.ContainsAny(value, "\r\n") {
+			return false
+		}
+		seen[name] = true
+		switch name {
+		case "authorization":
+			if token := tokenValueForAuth(auth); token == "" || (value != "Bearer $TOKEN$" && value != "Bearer "+token) {
+				return false
+			}
+			hasAuth = true
+		case "anthropic-beta":
+			if value != "oauth-2025-04-20" {
+				return false
+			}
+		case "accept":
+			if value != "application/json" && value != "*/*" {
+				return false
+			}
+		case "content-type":
+			if value != "application/json" {
+				return false
+			}
+		case "user-agent":
+			if strings.Contains(value, "$TOKEN$") {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	if !hasAuth {
+		return false
+	}
+	key.requestHash = sharedClaudeUsageKeyPrefix + key.baseHash
+	// The shared request hash already coalesces approved header variants. Do
+	// not join arbitrary requests that can change the upstream response.
+	key.baseHash = ""
+	return true
+}
+
+type sharedClaudeUsageContextKey struct{}
 
 func quotaResultTTLForProvider(provider string) time.Duration {
 	if provider == "claude" {

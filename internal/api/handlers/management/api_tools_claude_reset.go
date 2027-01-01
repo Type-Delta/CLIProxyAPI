@@ -200,9 +200,12 @@ func (h *Handler) reconcileClaudeReset(ctx context.Context, auth *coreauth.Auth,
 	readCtx := context.WithValue(context.Background(), claudeResetReconcileKey{}, scope)
 	target, _ := url.Parse(claudeUsageQuotaURL)
 	key := buildQuotaCacheKey(h, auth, http.MethodGet, target, proxy, headers, "")
+	if shareClaudeUsageKey(&key, auth, http.MethodGet, target, proxy, headers, "") {
+		readCtx = context.WithValue(readCtx, sharedClaudeUsageContextKey{}, true)
+	}
 	// Reconciliation must lead its own observation rather than join a normal
 	// refresh whose broader model recovery could clear an unrelated refusal.
-	key.requestHash += ":claude-reset-reconcile"
+	key.requestHash += claudeResetReconcileSuffix
 	cache.do(readCtx, key, func(leaderCtx context.Context) quotaCallOutcome {
 		return h.executeAPICall(leaderCtx, http.MethodGet, claudeUsageQuotaURL, auth.Index, auth, proxy, headers, "")
 	})

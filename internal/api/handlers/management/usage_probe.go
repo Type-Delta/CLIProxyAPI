@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,12 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	kiroauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kiro"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
 const zaiUsageQuotaURL = "https://api.z.ai/api/monitor/usage/quota/limit"
@@ -573,6 +572,14 @@ func runUsageProbeResponse(ctx context.Context, h *Handler, auth *coreauth.Auth,
 	if errParseURL != nil {
 		return quotaCallOutcome{}, fmt.Errorf("parse %s quota URL: %w", name, errParseURL)
 	}
+	if exactQuotaURL(parsedURL, claudeUsageQuotaURL) && h.authManager != nil && auth != nil {
+		current, found := h.authManager.GetByID(auth.ID)
+		if !found || current.Disabled || current.Status == coreauth.StatusDisabled || current.RegistrationEpoch != auth.RegistrationEpoch {
+			return quotaCallOutcome{}, fmt.Errorf("%s quota credential is unavailable", name)
+		}
+		auth = current
+	}
+
 	headers := map[string]string{
 		"Accept":        "application/json",
 		"Authorization": "Bearer $TOKEN$",
@@ -593,7 +600,14 @@ func runUsageProbeResponse(ctx context.Context, h *Handler, auth *coreauth.Auth,
 		}
 	}
 	key := buildQuotaCacheKey(h, auth, http.MethodGet, parsedURL, "", headers, "")
+	sharedClaudeUsage := shareClaudeUsageKey(&key, auth, http.MethodGet, parsedURL, "", headers, "")
+	if exactQuotaURL(parsedURL, claudeUsageQuotaURL) {
+		key.baseHash = ""
+	}
 	execute := func(requestContext context.Context) quotaCallOutcome {
+		if sharedClaudeUsage {
+			requestContext = context.WithValue(requestContext, sharedClaudeUsageContextKey{}, true)
+		}
 		return h.executeAPICall(requestContext, http.MethodGet, targetURL, "", auth, "", headers, "")
 	}
 	var outcome quotaCallOutcome
@@ -770,35 +784,35 @@ func kiroUsageLimitsURL(auth *coreauth.Auth) string {
 	return parsedURL.String()
 }
 
-// firstGJSON returns the first present field, mirroring the CPAMC Kiro
+// firstQuotaField returns the first present field, mirroring the CPAMC Kiro
 // adapter's camelCase/PascalCase and precision-field fallbacks.
-func firstGJSON(value gjson.Result, paths ...string) gjson.Result {
+func firstQuotaField(value ojson.Result, paths ...string) ojson.Result {
 	for _, path := range paths {
-		if field := value.Get(path); field.Exists() && field.Type != gjson.Null {
+		if field := value.Get(path); field.Exists() && field.Type != ojson.Null {
 			return field
 		}
 	}
-	return gjson.Result{}
+	return ojson.Result{}
 }
 
 // parseKiroGSRQuota returns the included monthly request window and the
 // subscription title used by the GSR routing probe. Free-trial windows do not
 // describe the recurring allowance, so only the breakdown reset is used.
 func parseKiroGSRQuota(body []byte) ([]model.ProviderQuotaWindow, string, error) {
-	if !gjson.ValidBytes(body) {
+	if !ojson.ValidBytes(body) {
 		return nil, "", fmt.Errorf("decode Kiro usage response: invalid JSON")
 	}
-	root := gjson.ParseBytes(body)
-	plan := strings.TrimSpace(firstGJSON(firstGJSON(root, "subscriptionInfo", "SubscriptionInfo"), "subscriptionTitle", "subscription_title", "title").String())
-	for _, breakdown := range firstGJSON(root, "usageBreakdownList", "UsageBreakdownList").Array() {
-		resetSeconds := firstGJSON(breakdown, "nextDateReset", "nextDateResetUnix").Float()
+	root := ojson.ParseBytes(body)
+	plan := strings.TrimSpace(firstQuotaField(firstQuotaField(root, "subscriptionInfo", "SubscriptionInfo"), "subscriptionTitle", "subscription_title", "title").String())
+	for _, breakdown := range firstQuotaField(root, "usageBreakdownList", "UsageBreakdownList").Array() {
+		resetSeconds := firstQuotaField(breakdown, "nextDateReset", "nextDateResetUnix").Float()
 		if resetSeconds <= 0 {
 			continue
 		}
 		resetAt := time.Unix(0, int64(resetSeconds*float64(time.Second))).UTC()
 		window := model.ProviderQuotaWindow{Label: "monthly", ResetsAt: &resetAt}
-		limitField := firstGJSON(breakdown, "usageLimitWithPrecision", "usageLimit")
-		usedField := firstGJSON(breakdown, "currentUsageWithPrecision", "currentUsage")
+		limitField := firstQuotaField(breakdown, "usageLimitWithPrecision", "usageLimit")
+		usedField := firstQuotaField(breakdown, "currentUsageWithPrecision", "currentUsage")
 		total, usage := limitField.Float(), usedField.Float()
 		if limitField.Exists() && usedField.Exists() && total > 0 && !math.IsInf(total, 1) && usage >= 0 && !math.IsInf(usage, 1) {
 			limit, used := int64(math.Round(total)), int64(math.Round(usage))

@@ -417,6 +417,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			continue
 		}
 		var refusedErr error
+		var policyFallbackErr error
 		restoreModel := restoreExecutionModel && selection.ExecutorPlugin == ""
 		for _, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
@@ -514,6 +515,22 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			startHomeExec := time.Now()
 			errExecute = errIntercept
 			if errExecute == nil {
+				if !countTokens {
+					if errPolicy := m.checkPolicyGuardDispatch(execCtx, selection.Provider, preparedAuth); errPolicy != nil {
+						if _, _, ok := m.policyGuardAPIKeyFallback(ctx, routeModel, opts, errPolicy); ok {
+							delete(attempted, attemptedAuthID)
+							tried[auth.ID] = struct{}{}
+							if preparedAuth != nil && preparedAuth.ID != "" {
+								tried[preparedAuth.ID] = struct{}{}
+							}
+							policyFallbackErr = errPolicy
+							break
+						}
+						releaseAttempt()
+						selection.End("oauth_policy_guard")
+						return cliproxyexecutor.Response{}, errPolicy
+					}
+				}
 				response, errExecute = execute()
 			}
 			if currentAuth := activeAuth.Load(); currentAuth != nil && currentAuth != preparedAuth {
@@ -554,6 +571,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				}
 				return response, nil
 			}
+			policyBlocked := !countTokens && m.observePolicyGuard(execCtx, preparedAuth, selection.Provider, errExecute)
 			result.Error = resultErrorFromError(errExecute)
 			result.RetryAfter = retryAfterFromError(errExecute)
 			if isCredentialScopedError(errExecute) {
@@ -573,6 +591,11 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				return cliproxyexecutor.Response{}, errCtx
 			}
 			m.reportHomeResult(execCtx, result, preparedAuth)
+			if policyBlocked {
+				releaseAttempt()
+				selection.End("oauth_policy_refusal")
+				return cliproxyexecutor.Response{}, wrapRequestStopError(errExecute)
+			}
 			roundTiming.Observe(errExecute)
 			if shouldWrapRequestScopedContinueError(selection.Provider, errExecute, action, okAction) {
 				errExecute = wrapRequestScopedContinueError(errExecute)
@@ -619,6 +642,14 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if result.CredentialScope || isAntigravityRetryDelayCeilingExceeded(selection.Provider, result.RetryAfter) {
 				break
 			}
+		}
+		if policyFallbackErr != nil {
+			lastErr = policyFallbackErr
+			releaseAttempt()
+			if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "oauth_policy_guard"); errEnd != nil {
+				return cliproxyexecutor.Response{}, errEnd
+			}
+			continue
 		}
 		if refusedErr != nil {
 			recordRequestRefusedAuth(ctx, auth.ID)

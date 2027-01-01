@@ -9,6 +9,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // ClaudeBillingFingerprint derives the three-character cc_version suffix from
@@ -74,6 +75,10 @@ func ApplyClaudeDeviceProfileBillingDoc(doc *ojson.Doc, profile ClaudeDeviceProf
 				}
 			case "cc_entrypoint":
 				replacement = parsed.entrypoint
+			case "cc_turn_origin":
+				if value == "sdk" || value == "human" {
+					replacement = ClaudeTurnOriginForEntrypoint(parsed.entrypoint)
+				}
 			default:
 				continue
 			}
@@ -135,4 +140,14 @@ func ValidateClaudeDeviceProfileBilling(body []byte, userAgent string) error {
 		}
 	}
 	return nil
+}
+
+// ClaudeTurnOriginForEntrypoint maps a billing entrypoint to its default origin.
+func ClaudeTurnOriginForEntrypoint(entrypoint string) string {
+	switch strings.ToLower(strings.TrimSpace(entrypoint)) {
+	case config.ClaudeCloakEntrypointSDKCLI, "sdk-ts", "sdk-py":
+		return "sdk"
+	default:
+		return "human"
+	}
 }

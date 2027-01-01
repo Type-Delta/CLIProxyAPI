@@ -339,6 +339,7 @@ type Manager struct {
 	// runtimeConfig stores the latest application config for request-time decisions.
 	// It is initialized in NewManager; never Load() before first Store().
 	runtimeConfig atomic.Value
+	policyGuard   PolicyGuard
 
 	// clientKeyRules rejects credentials for one client key.
 	clientKeyRules atomic.Pointer[clientKeyRuleSource]

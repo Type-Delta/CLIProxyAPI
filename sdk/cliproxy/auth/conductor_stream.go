@@ -15,6 +15,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -451,6 +452,13 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		}
 		deliveredClaudeError := false
 		claudeResponse := cliproxyexecutor.ResponseFormatOrSource(opts).String() == "claude"
+		guardRequest, guarded := ctx.Value(policyGuardContextKey{}).(policyGuardRequest)
+		captureClaudeRefusal := guarded && claudeResponse && provider == "claude" && guardRequest.enabled(provider) &&
+			auth.AuthKind() == AuthKindOAuth
+		var refusalFrames [][]byte
+		var refusalBytes int
+		var observedRefusal bool
+		var refusalMessage string
 		forward := true
 		var rewriter *StreamRewriter
 		if aliasResult.ForceMapping && strings.TrimSpace(aliasResult.OriginalAlias) != "" {
@@ -458,6 +466,9 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 		}
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			if chunk.Err != nil && !failed {
+				if !observedRefusal {
+					m.observePolicyGuard(ctx, currentAuth(), provider, chunk.Err)
+				}
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					if shouldRecordCanceledUpstreamError(provider, chunk.Err) {
 						if outcomeState.CompareAndSwap(streamOutcomeNone, streamOutcomeFailure) {
@@ -553,6 +564,38 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 				return true
 			}
 			chunk.Payload = payload
+			if captureClaudeRefusal {
+				refusalBytes += len(payload)
+				if refusalBytes <= policyStreamMaxBytes {
+					refusalFrames = append(refusalFrames, bytes.Clone(payload))
+				} else {
+					refusalFrames = nil
+					refusalBytes = policyStreamMaxBytes + 1
+				}
+				// Native Claude chunks contain complete SSE events. Record a
+				// refusal before forwarding message_stop, since the client can
+				// close the stream as soon as it receives that event.
+				for _, line := range bytes.Split(payload, []byte("\n")) {
+					data, ok := bytes.CutPrefix(line, []byte("data:"))
+					if !ok {
+						continue
+					}
+					data = bytes.TrimSpace(data)
+					switch ojson.GetBytesNoCopy(data, "type").String() {
+					case "message_delta":
+						if message, refused := clienterror.ClaudePolicyRefusalMessage(data); refused {
+							refusalMessage = message
+						}
+					case "message_stop":
+						if refusalMessage != "" {
+							refusal := &Error{HTTPStatus: http.StatusBadRequest, Message: refusalMessage}
+							observedRefusal = m.observePolicyGuard(ctx, currentAuth(), provider, refusal, refusalFrames...)
+						}
+						captureClaudeRefusal = false
+						refusalFrames = nil
+					}
+				}
+			}
 			if ctx == nil {
 				out <- chunk
 				return true
@@ -1064,6 +1107,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 	var upstreamErr error
 	didRefreshOnUnauthorized := false
 	for idx, execModel := range execModels {
+		if errPolicy := m.checkPolicyGuardDispatch(ctx, provider, auth); errPolicy != nil {
+			return nil, errPolicy
+		}
 		execCtx := withUpstreamAttemptProvider(m.newUpstreamAttemptContext(baseCtx), provider)
 		resultModel := m.stateModelForExecution(auth, routeModel, execModel, pooled)
 		execReq := req
@@ -1193,6 +1239,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		var streamResult *cliproxyexecutor.StreamResult
 		errStream := errIntercept
 		if errStream == nil {
+			if errPolicy := m.checkPolicyGuardDispatch(attemptCtx, provider, auth); errPolicy != nil {
+				abandonAttempt(nil)
+				return nil, errPolicy
+			}
 			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 		}
 		syncActiveAuth()
@@ -1230,6 +1280,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					attemptStart = startRetry
+					if errPolicy := m.checkPolicyGuardDispatch(attemptCtx, provider, auth); errPolicy != nil {
+						abandonAttempt(nil)
+						return nil, errPolicy
+					}
 					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -1261,6 +1315,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 		streamResult, errStream = validateStreamResult(streamResult, errStream)
 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
 		if errStream != nil {
+			policyBlocked := m.observePolicyGuard(execCtx, auth, provider, errStream)
 			abandonAttempt(streamResult)
 			recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errStream)
 			rerr := resultErrorFromError(errStream)
@@ -1273,6 +1328,9 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			applyRequestScopedActionToResult(errStream, action, okAction, &result)
 			m.recordExecutionResult(execCtx, result, auth, ephemeralResult)
 			errStream = annotateTrustedRetryAfterByHint(errStream)
+			if policyBlocked {
+				return nil, wrapRequestStopError(errStream)
+			}
 			if shouldWrapRequestScopedContinueError(provider, errStream, action, okAction) {
 				errStream = wrapRequestScopedContinueError(errStream)
 			}
@@ -1341,6 +1399,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 					attemptCtx = startAttempt(execCtx)
 					startRetry := time.Now()
 					attemptStart = startRetry
+					if errPolicy := m.checkPolicyGuardDispatch(attemptCtx, provider, auth); errPolicy != nil {
+						abandonAttempt(nil)
+						return nil, errPolicy
+					}
 					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
@@ -1383,6 +1445,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 			}
 		}
 		if bootstrapErr != nil {
+			policyBlocked := m.observePolicyGuard(execCtx, auth, provider, bootstrapErr)
 			abandonAttempt(streamResult)
 			recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, bootstrapErr)
 			if !hasUpstreamExecutionAttempt(bootstrapErr) {
@@ -1393,7 +1456,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, bootstrapErr, m.requestScopedErrorConfig(execCtx))
-			if okAction {
+			if okAction && !policyBlocked {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -1434,7 +1497,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				}
 				continue
 			}
-			if isTerminalRequestStopErrorForProvider(provider, bootstrapErr) || isTOSViolationErrorForProvider(provider, bootstrapErr) || (!isCredentialScopedError(bootstrapErr) && isRequestInvalidError(bootstrapErr)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
+			if policyBlocked || isTerminalRequestStopErrorForProvider(provider, bootstrapErr) || isTOSViolationErrorForProvider(provider, bootstrapErr) || (!isCredentialScopedError(bootstrapErr) && isRequestInvalidError(bootstrapErr)) || cliproxyexecutor.IsUpstreamWebsocketTurnError(bootstrapErr) {
 				rerr := resultErrorFromError(bootstrapErr)
 				result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: false, Error: rerr, Options: execOpts, AccessToken: accessToken, CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 				result.RetryAfter = retryAfterFromError(bootstrapErr)
@@ -1446,7 +1509,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				bootstrapErr = annotateTrustedRetryAfterByHint(bootstrapErr)
 				syncPreferredUpstreamError(&upstreamErr, bootstrapErr)
 				headerErr := newStreamHeaderError(bootstrapErr, streamResult.Headers)
-				if isAntigravityTerminalPolicyStopError(provider, bootstrapErr) && !isRequestStopError(bootstrapErr) {
+				if policyBlocked || (isAntigravityTerminalPolicyStopError(provider, bootstrapErr) && !isRequestStopError(bootstrapErr)) {
 					return nil, wrapRequestStopError(headerErr)
 				}
 				return nil, headerErr

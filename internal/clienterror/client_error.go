@@ -19,6 +19,8 @@ var requestFaultCodes = map[string]struct{}{
 	"cyber_policy":                   {},
 	"cyber_policy_violation":         {},
 	"bio_policy":                     {},
+	"bio_policy_violation":           {},
+	"content_filter":                 {},
 	"misalignment_policy_violation":  {},
 	"content_policy_violation":       {},
 	"image_content_policy_violation": {},
@@ -130,7 +132,10 @@ func IsRequestFault(status int, err error) bool {
 	if hasRequestFaultBody(err) {
 		return true
 	}
-	if err != nil && (IsItemNotPersisted(err.Error()) || IsOpenAIPolicyBlockError(err) || IsGeminiFilterBlockError(err) || IsClaudePolicyRefusalError(err)) {
+	if _, blocked := ClassifyPolicyBlock(status, err); blocked {
+		return true
+	}
+	if err != nil && IsItemNotPersisted(err.Error()) {
 		return true
 	}
 	switch status {
@@ -143,6 +148,145 @@ func IsRequestFault(status int, err error) bool {
 	default:
 		return false
 	}
+}
+
+// PolicySeverity describes whether an upstream refusal requires immediate quarantine.
+type PolicySeverity uint8
+
+const (
+	FallbackEligible PolicySeverity = iota
+	Hard
+)
+
+// PolicyBlock is a normalized upstream content-policy refusal.
+type PolicyBlock struct {
+	Category string
+	Severity PolicySeverity
+}
+
+// ClassifyPolicyBlock recognizes provider policy refusals without changing routing state.
+func ClassifyPolicyBlock(status int, err error) (PolicyBlock, bool) {
+	if err == nil {
+		return PolicyBlock{}, false
+	}
+	if status <= 0 {
+		status = HTTPStatusFromError(err)
+	}
+	if status == http.StatusTooManyRequests || status == http.StatusPaymentRequired {
+		return PolicyBlock{}, false
+	}
+
+	type bodySource interface {
+		error
+		ResponseBody() []byte
+	}
+	raw := []string{err.Error()}
+	if body, ok := errors.AsType[bodySource](err); ok {
+		raw = append(raw, string(body.ResponseBody()))
+	}
+	for _, candidate := range raw {
+		message, found := ClaudePolicyRefusalMessage([]byte(candidate))
+		if !found && isClaudePolicyRefusalText(candidate) {
+			message, found = candidate, true
+		}
+		if found {
+			category := "unknown"
+			if details, okPrefix := strings.CutPrefix(strings.ToLower(strings.TrimSpace(message)), "claude refusal ("); okPrefix {
+				if value, _, okCategory := strings.Cut(details, ")"); okCategory && isClaudeRefusalCategory(value) {
+					category = value
+				}
+			} else if strings.Contains(strings.ToLower(message), "violative cyber content") {
+				category = "cyber"
+			}
+			block := PolicyBlock{Category: category}
+			switch category {
+			case "misalignment_policy_violation", "misalignment":
+				block.Category = "misalignment"
+				block.Severity = Hard
+			case "reasoning_extraction", "general_harms":
+				block.Severity = Hard
+			}
+			return block, true
+		}
+	}
+	if IsDevinContentPolicyError(status, err) {
+		return PolicyBlock{Category: "content_filter", Severity: Hard}, true
+	}
+	if IsGeminiFilterBlockError(err) {
+		block := PolicyBlock{Category: "content_filter"}
+		if status == http.StatusBadRequest {
+			block.Severity = Hard
+		}
+		return block, true
+	}
+
+	policyCode := func(code string) (PolicyBlock, bool) {
+		switch strings.ToLower(strings.TrimSpace(code)) {
+		case "cyber_policy", "cyber_policy_violation":
+			return PolicyBlock{Category: "cyber"}, true
+		case "bio_policy", "bio_policy_violation":
+			return PolicyBlock{Category: "bio"}, true
+		case "misalignment_policy_violation":
+			return PolicyBlock{Category: "misalignment", Severity: Hard}, true
+		case "content_filter", "content_policy_violation", "image_content_policy_violation":
+			block := PolicyBlock{Category: "content_filter"}
+			if status == http.StatusBadRequest {
+				block.Severity = Hard
+			}
+			return block, true
+		default:
+			return PolicyBlock{}, false
+		}
+	}
+	type codeSource interface {
+		error
+		ErrorCode() string
+	}
+	if coded, ok := errors.AsType[codeSource](err); ok {
+		if block, classified := policyCode(coded.ErrorCode()); classified {
+			return block, true
+		}
+	}
+	var block PolicyBlock
+	matched := forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.code", "response.error.code", "body.error.code", "code"} {
+			if matchedBlock, ok := policyCode(ojson.Get(body, path).String()); ok {
+				block = matchedBlock
+				return true
+			}
+		}
+		return false
+	})
+	if matched {
+		return block, true
+	}
+	if IsOpenAIPolicyBlockError(err) {
+		forEachErrorJSONBody(err, func(body string) bool {
+			for _, path := range []string{"error.message", "response.error.message", "body.error.message", "message"} {
+				if message := ojson.Get(body, path).String(); hasOpenAIPolicyBlockPrefix(message) {
+					raw = append(raw, message)
+					return true
+				}
+			}
+			return false
+		})
+		for _, candidate := range raw {
+			lower := strings.ToLower(unwrapKnownErrorWrapper(candidate))
+			switch {
+			case strings.HasPrefix(lower, "this request was blocked due to a misalignment policy violation."):
+				return PolicyBlock{Category: "misalignment", Severity: Hard}, true
+			case hasOpenAIPolicyBlockPrefix(lower) && strings.Contains(lower, "biological risk."):
+				return PolicyBlock{Category: "bio"}, true
+			case hasOpenAIPolicyBlockPrefix(lower) && strings.Contains(lower, "cybersecurity risk."):
+				return PolicyBlock{Category: "cyber"}, true
+			}
+		}
+		if status == http.StatusBadRequest {
+			return PolicyBlock{Category: "content_filter", Severity: Hard}, true
+		}
+		return PolicyBlock{Category: "unknown"}, true
+	}
+	return PolicyBlock{}, false
 }
 
 // IsItemNotPersisted matches the upstream 404 raised when a request references a
@@ -214,12 +358,26 @@ func GeminiFilterBlockMessage(payload []byte) (string, bool) {
 	return "", false
 }
 
-// IsGeminiFilterBlockError reports whether err carries a Gemini mid-stream content filter block message.
+func isGeminiPromptBlockText(message string) bool {
+	reason, ok := strings.CutPrefix(unwrapKnownErrorWrapper(message), "upstream blocked the prompt: ")
+	if !ok {
+		return false
+	}
+	reason, _, _ = strings.Cut(reason, " - ")
+	switch strings.ToUpper(strings.TrimSpace(reason)) {
+	case "SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "IMAGE_SAFETY", "MODEL_ARMOR":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsGeminiFilterBlockError reports whether err carries a Gemini content policy block.
 func IsGeminiFilterBlockError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isGeminiFilterBlockText(err.Error()) {
+	if isGeminiFilterBlockText(err.Error()) || isGeminiPromptBlockText(err.Error()) {
 		return true
 	}
 	type responseBodyProvider interface {
@@ -230,7 +388,7 @@ func IsGeminiFilterBlockError(err error) bool {
 		if _, ok := GeminiFilterBlockMessage(responseBody.ResponseBody()); ok {
 			return true
 		}
-		if isGeminiFilterBlockText(string(responseBody.ResponseBody())) {
+		if body := string(responseBody.ResponseBody()); isGeminiFilterBlockText(body) || isGeminiPromptBlockText(body) {
 			return true
 		}
 	}
@@ -247,7 +405,7 @@ func isGeminiFilterBlockText(text string) bool {
 // message object or a streaming message_delta event) and returns the refusal explanation
 // when stop_details indicates a policy/cyber refusal block.
 func ClaudePolicyRefusalMessage(payload []byte) (string, bool) {
-	if len(payload) == 0 || !bytes.Contains(payload, []byte("stop_details")) || !ojson.ValidBytes(payload) {
+	if len(payload) == 0 || (!bytes.Contains(payload, []byte("stop_details")) && !bytes.Contains(payload, []byte("stop_reason"))) || !ojson.ValidBytes(payload) {
 		return "", false
 	}
 	for _, prefix := range []string{"delta", ""} {
@@ -260,6 +418,9 @@ func ClaudePolicyRefusalMessage(payload []byte) (string, bool) {
 		stopReason := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(payload, stopReasonPath).String()))
 		details := ojson.GetBytesNoCopy(payload, stopDetailsPath)
 		if !details.Exists() || details.Type != ojson.JSON {
+			if stopReason == "refusal" {
+				return "claude refusal", true
+			}
 			continue
 		}
 		detailsType := strings.ToLower(strings.TrimSpace(details.Get("type").String()))
@@ -312,7 +473,7 @@ func IsClaudePolicyRefusalError(err error) bool {
 
 func isClaudeRefusalCategory(category string) bool {
 	switch category {
-	case "cyber", "bio", "frontier_llm", "reasoning_extraction", "general_harms":
+	case "cyber", "cryptanalysis", "bio", "frontier_llm", "reasoning_extraction", "general_harms", "misalignment", "misalignment_policy_violation":
 		return true
 	default:
 		return false

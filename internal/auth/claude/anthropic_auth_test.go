@@ -961,6 +961,20 @@ func TestRefreshTokens_AccountOnHoldExposesStatusAndCode(t *testing.T) {
 			wantCode:   "account_on_hold",
 		},
 		{
+			name:       "organization_on_hold",
+			statusCode: http.StatusBadRequest,
+			body:       `{"error":"invalid_grant","error_description":"organization_on_hold"}`,
+			wantStatus: http.StatusBadRequest,
+			wantCode:   "account_on_hold",
+		},
+		{
+			name:       "organization_disabled",
+			statusCode: http.StatusForbidden,
+			body:       `{"error":{"message":"This organization has been disabled."}}`,
+			wantStatus: http.StatusForbidden,
+			wantCode:   "account_on_hold",
+		},
+		{
 			name:       "generic_invalid_grant_not_account_on_hold",
 			statusCode: http.StatusBadRequest,
 			body:       `{"error": "invalid_grant", "error_description": "Bad Request"}`,

@@ -8,10 +8,15 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/claude"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -158,7 +163,7 @@ func TestClaudeExecutorChatContextWindowExceededMapsToLength(t *testing.T) {
 	}
 }
 
-func TestClaudeExecutorChatRefusalStaysSuccessful(t *testing.T) {
+func TestClaudeExecutorChatRefusalWithoutDetailsReturnsBadRequest(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = w.Write([]byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n" +
@@ -172,14 +177,12 @@ func TestClaudeExecutorChatRefusalStaysSuccessful(t *testing.T) {
 
 	auth := &cliproxyauth.Auth{ID: "refusal", Attributes: map[string]string{"api_key": "sk-ant-test", "base_url": server.URL}}
 	payload := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}]}`)
-	resp, errExecute := NewClaudeExecutor(&config.Config{}).Execute(context.Background(), auth, cliproxyexecutor.Request{
+	_, errExecute := NewClaudeExecutor(&config.Config{}).Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model: "claude-opus-5-5", Payload: payload,
 	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: payload})
-	if errExecute != nil {
-		t.Fatal(errExecute)
-	}
-	if got := ojson.GetBytes(resp.Payload, "choices.0.finish_reason").String(); got != "content_filter" {
-		t.Fatalf("finish_reason = %q: %s", got, resp.Payload)
+	var refusal interface{ StatusCode() int }
+	if !errors.As(errExecute, &refusal) || refusal.StatusCode() != http.StatusBadRequest || !strings.Contains(errExecute.Error(), "claude refusal") {
+		t.Fatalf("expected a policy refusal with HTTP 400, got %v", errExecute)
 	}
 }
 
@@ -284,5 +287,65 @@ func TestClaudeExecutorStreamSparseStopDetailsPreservesMessageStop(t *testing.T)
 				t.Fatalf("expected HTTP 400 refusal error, got %v", streamErr)
 			}
 		})
+	}
+}
+
+func TestClaudeOAuthPolicyGuardReplaysRefusalOverHTTP(t *testing.T) {
+	const model = "claude-opus-5-5"
+	const frames = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_refused\",\"type\":\"message\",\"model\":\"claude-opus-5-5\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":0}}\n\n" +
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, frames)
+	}))
+	defer upstream.Close()
+	cfg := &config.Config{}
+	cfg.Routing.OAuthSafeguard.PolicyGuard = config.OAuthPolicyGuardConfig{Enabled: true, FallbackThreshold: 2}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewClaudeExecutor(cfg))
+	auth := &cliproxyauth.Auth{
+		ID: "claude-http-policy-guard", Provider: "claude", Status: cliproxyauth.StatusActive,
+		Attributes: map[string]string{"base_url": upstream.URL},
+		Metadata:   map[string]any{"access_token": "fixture"},
+	}
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, auth.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	router := gin.New()
+	handler := claude.NewClaudeCodeAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
+	router.POST("/v1/messages", handler.ClaudeMessages)
+
+	call := func(message string) *httptest.ResponseRecorder {
+		t.Helper()
+		body := `{"model":"` + model + `","max_tokens":16,"messages":[{"role":"user","content":"` + message + `"}],"stream":true}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", "policy-guard-http")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+	first := call("first request")
+	replay := call("first request")
+	for _, response := range []*httptest.ResponseRecorder{first, replay} {
+		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/event-stream") ||
+			!strings.Contains(response.Body.String(), `"stop_reason":"refusal"`) || !strings.Contains(response.Body.String(), "event: message_stop") {
+			t.Fatalf("refusal stream = %d, %s, %s", response.Code, response.Header(), response.Body)
+		}
+	}
+	if replay.Body.String() != first.Body.String() || calls.Load() != 1 {
+		t.Fatalf("replay differs from first response or reached upstream, calls = %d, body = %s", calls.Load(), replay.Body)
+	}
+	call("second request")
+	quarantine := call("first request")
+	if quarantine.Code != http.StatusBadRequest || !strings.HasPrefix(quarantine.Header().Get("Content-Type"), "application/json") ||
+		!strings.Contains(quarantine.Body.String(), "OAuth safeguard") || calls.Load() != 2 {
+		t.Fatalf("quarantine = %d, %s, %s, upstream calls = %d", quarantine.Code, quarantine.Header(), quarantine.Body, calls.Load())
 	}
 }

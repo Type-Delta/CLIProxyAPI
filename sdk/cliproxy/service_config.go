@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -59,16 +60,17 @@ type configCommit struct {
 }
 
 type routingRuntimeState struct {
-	strategy                      string
-	sessionAffinity               bool
-	sessionAffinityTTL            time.Duration
-	sessionAffinitySubagents      bool
-	sessionAffinityRebindOn       string
-	sessionAffinityRebindOnModels []string
-	sessionAffinityPersistent     bool
-	sessionAffinityKVPath         string
-	absoluteSessionAffinity       bool
-	absoluteSessionConfigured     bool
+	strategy                           string
+	sessionAffinity                    bool
+	sessionAffinityTTL                 time.Duration
+	sessionAffinitySubagents           bool
+	sessionAffinitySubagentsByProvider map[string]bool
+	sessionAffinityRebindOn            string
+	sessionAffinityRebindOnModels      []string
+	sessionAffinityPersistent          bool
+	sessionAffinityKVPath              string
+	absoluteSessionAffinity            bool
+	absoluteSessionConfigured          bool
 	// absoluteAffinityTargets is a comma-joined list so the state stays comparable.
 	absoluteAffinityTargets string
 }
@@ -78,6 +80,7 @@ func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routin
 		s.sessionAffinity == other.sessionAffinity &&
 		s.sessionAffinityTTL == other.sessionAffinityTTL &&
 		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
+		maps.Equal(s.sessionAffinitySubagentsByProvider, other.sessionAffinitySubagentsByProvider) &&
 		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn &&
 		s.sessionAffinityPersistent == other.sessionAffinityPersistent &&
 		s.sessionAffinityKVPath == other.sessionAffinityKVPath &&
@@ -126,6 +129,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		state.sessionAffinitySubagents = *cfg.Routing.SessionAffinitySubagents
 	}
 	if state.sessionAffinity {
+		state.sessionAffinitySubagentsByProvider = cfg.Routing.SessionAffinitySubagentsByProvider
 		switch strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn)) {
 		case coreauth.SessionAffinityRebindOnQuota:
 			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnQuota
@@ -164,15 +168,16 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 			absoluteTargets = strings.Split(state.absoluteAffinityTargets, ",")
 		}
 		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
-			Fallback:         selector,
-			TTL:              state.sessionAffinityTTL,
-			SubagentAffinity: &subagents,
-			RebindOn:         state.sessionAffinityRebindOn,
-			Persistent:       state.sessionAffinityPersistent,
-			Absolute:         state.absoluteSessionAffinity,
-			AbsoluteTargets:  absoluteTargets,
-			AbsoluteOnly:     !state.sessionAffinity,
-			RebindOnModels:   state.sessionAffinityRebindOnModels,
+			Fallback:                   selector,
+			TTL:                        state.sessionAffinityTTL,
+			SubagentAffinity:           &subagents,
+			SubagentAffinityByProvider: state.sessionAffinitySubagentsByProvider,
+			RebindOn:                   state.sessionAffinityRebindOn,
+			Persistent:                 state.sessionAffinityPersistent,
+			Absolute:                   state.absoluteSessionAffinity,
+			AbsoluteTargets:            absoluteTargets,
+			AbsoluteOnly:               !state.sessionAffinity,
+			RebindOnModels:             state.sessionAffinityRebindOnModels,
 		})
 	}
 	return selector

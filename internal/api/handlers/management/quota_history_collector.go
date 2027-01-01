@@ -8,12 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -411,15 +411,15 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 		return nil, errQuotaHistoryUnsupportedProvider
 	}
 	_, err = runUsageProbeWindowsWithMode(ctx, h, auth, name, endpoint, func(body []byte) ([]model.ProviderQuotaWindow, error) {
-		root := gjson.ParseBytes(body)
-		if !gjson.ValidBytes(body) {
+		root := ojson.ParseBytes(body)
+		if !ojson.ValidBytes(body) {
 			return nil, fmt.Errorf("invalid quota response")
 		}
 		switch provider {
 		case "claude":
 			period := 168.0
-			add := func(id string, row gjson.Result) {
-				used := firstGJSON(row, "utilization", "percent")
+			add := func(id string, row ojson.Result) {
+				used := firstQuotaField(row, "utilization", "percent")
 				if !used.Exists() {
 					return
 				}
@@ -443,29 +443,29 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 				add("seven-day-fable", root.Get("iguana_necktie"))
 			}
 		case "codex":
-			if raw := firstGJSON(root, "plan_type", "planType").String(); raw != "" {
+			if raw := firstQuotaField(root, "plan_type", "planType").String(); raw != "" {
 				plan = raw
 			}
-			rate := firstGJSON(root, "rate_limit", "rateLimit")
-			var best gjson.Result
+			rate := firstQuotaField(root, "rate_limit", "rateLimit")
+			var best ojson.Result
 			var bestSeconds float64
 			for _, key := range []string{"primary_window", "secondary_window", "primaryWindow", "secondaryWindow"} {
 				row := rate.Get(key)
 				if !row.Exists() {
 					continue
 				}
-				secs := firstGJSON(row, "limit_window_seconds", "limitWindowSeconds").Float()
+				secs := firstQuotaField(row, "limit_window_seconds", "limitWindowSeconds").Float()
 				if !best.Exists() || secs > bestSeconds {
 					best = row
 					bestSeconds = secs
 				}
 			}
-			used := firstGJSON(best, "used_percent", "usedPercent")
+			used := firstQuotaField(best, "used_percent", "usedPercent")
 			if used.Exists() {
 				var reset *time.Time
-				seconds := firstGJSON(best, "reset_at", "resetAt").Int()
+				seconds := firstQuotaField(best, "reset_at", "resetAt").Int()
 				if seconds == 0 {
-					after := firstGJSON(best, "reset_after_seconds", "resetAfterSeconds").Int()
+					after := firstQuotaField(best, "reset_after_seconds", "resetAfterSeconds").Int()
 					if after > 0 {
 						seconds = time.Now().Unix() + after
 					}
@@ -484,23 +484,23 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 				appendWindow(windowID, 100-used.Float(), reset, &hours, nil)
 			}
 		case "kiro":
-			subscription := firstGJSON(root, "subscriptionInfo", "SubscriptionInfo")
-			plan = firstGJSON(subscription, "type", "subscriptionType", "subscription_type").String()
-			for index, row := range firstGJSON(root, "usageBreakdownList", "UsageBreakdownList").Array() {
-				resource := firstGJSON(row, "resourceType", "displayName").String()
+			subscription := firstQuotaField(root, "subscriptionInfo", "SubscriptionInfo")
+			plan = firstQuotaField(subscription, "type", "subscriptionType", "subscription_type").String()
+			for index, row := range firstQuotaField(root, "usageBreakdownList", "UsageBreakdownList").Array() {
+				resource := firstQuotaField(row, "resourceType", "displayName").String()
 				if resource == "" {
 					resource = "AGENTIC_REQUEST"
 				}
-				add := func(kind string, value gjson.Result) {
-					usage := firstGJSON(value, "currentUsageWithPrecision", "currentUsage", "used")
-					limit := firstGJSON(value, "usageLimitWithPrecision", "usageLimit", "limit")
+				add := func(kind string, value ojson.Result) {
+					usage := firstQuotaField(value, "currentUsageWithPrecision", "currentUsage", "used")
+					limit := firstQuotaField(value, "usageLimitWithPrecision", "usageLimit", "limit")
 					if !limit.Exists() || limit.Float() <= 0 {
 						return
 					}
 					cap := limit.Float()
 					remaining := math.Max(0, math.Min(100, (cap-usage.Float())/cap*100))
 					var reset *time.Time
-					seconds := firstGJSON(value, "nextDateReset", "nextDateResetUnix").Float()
+					seconds := firstQuotaField(value, "nextDateReset", "nextDateResetUnix").Float()
 					if seconds > 0 {
 						if seconds > 1e11 {
 							seconds /= 1000
@@ -511,7 +511,7 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 					appendWindow(fmt.Sprintf("kiro-%s-%s-%d", kind, strings.ToLower(resource), index), remaining, reset, nil, &cap)
 				}
 				add("included", row)
-				trial := firstGJSON(row, "freeTrialInfo", "FreeTrialInfo")
+				trial := firstQuotaField(row, "freeTrialInfo", "FreeTrialInfo")
 				if trial.Exists() {
 					add("trial", trial)
 				}

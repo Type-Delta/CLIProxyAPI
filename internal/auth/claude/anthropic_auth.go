@@ -76,7 +76,7 @@ func (e *refreshHTTPError) ErrorCode() string {
 	if e == nil {
 		return ""
 	}
-	if e.status == http.StatusBadRequest && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(e.message) {
+	if (e.status == http.StatusBadRequest || e.status == http.StatusForbidden) && cliproxyauth.IsClaudeAccountOnHoldOAuthBody(e.message) {
 		return cliproxyauth.ClaudeAccountOnHoldErrorCode
 	}
 	return ""

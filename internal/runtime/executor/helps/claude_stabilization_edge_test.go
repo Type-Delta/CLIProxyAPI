@@ -45,6 +45,7 @@ func TestClaudeStableCustomFallbackPreservesKnownSoftwareVersions(t *testing.T) 
 	profileStore(t, true)
 	cfg := &config.Config{ClaudeHeaderDefaults: config.ClaudeHeaderDefaults{UserAgent: "my-gateway/1.0", PackageVersion: "0.130.0", RuntimeVersion: "v27.0.0"}}
 	first := resolveProfile(t, nil, cfg)
+	first.OS, first.Arch = "Windows", "x64"
 	native := claudeDeviceHeaders("claude-cli/2.1.322 (external, sdk-ts)")
 	if got := resolveProfile(t, native, cfg); got != first {
 		t.Fatalf("known SDK/runtime downgraded from custom fallback: %+v", got)

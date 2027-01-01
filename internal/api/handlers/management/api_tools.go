@@ -151,11 +151,15 @@ func (h *Handler) APICall(c *gin.Context) {
 	requestKind := classifyQuotaRequest(auth, method, parsedURL, body.Data)
 	cacheKey := buildQuotaCacheKey(h, auth, method, parsedURL, requestProxyURL, reqHeaders, body.Data)
 	readOnly := isReadOnlyManagement(c)
-	if readOnly {
+	sharedClaudeUsage := isV8 && shareClaudeUsageKey(&cacheKey, auth, method, parsedURL, requestProxyURL, reqHeaders, body.Data)
+	if readOnly && !sharedClaudeUsage {
 		cacheKey.requestHash += ":read-only"
 	}
 	execute := func(ctx context.Context) quotaCallOutcome {
 		ctx = context.WithValue(ctx, apiCallV8ContextKey{}, isV8)
+		if sharedClaudeUsage {
+			ctx = context.WithValue(ctx, sharedClaudeUsageContextKey{}, true)
+		}
 		if readOnly {
 			ctx = context.WithValue(ctx, readOnlyQuotaContextKey{}, true)
 		}
@@ -195,6 +199,8 @@ func (h *Handler) executeAPICallWithOptions(ctx context.Context, method, urlStr,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	sharedClaudeUsage := ctx.Value(sharedClaudeUsageContextKey{}) == true
+
 	var quotaEpoch uint64
 	if h.authManager != nil && auth != nil {
 		quotaEpoch = h.authManager.QuotaObservationEpoch(auth.ID)
@@ -296,7 +302,7 @@ func (h *Handler) executeAPICallWithOptions(ctx context.Context, method, urlStr,
 	httpClient := &http.Client{
 		Timeout: defaultAPICallTimeout,
 	}
-	if ctx.Value(readOnlyQuotaContextKey{}) == true {
+	if sharedClaudeUsage || ctx.Value(readOnlyQuotaContextKey{}) == true {
 		httpClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
 	} else if autoInjectedAccountTrack {
 		httpClient.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
@@ -310,6 +316,20 @@ func (h *Handler) executeAPICallWithOptions(ctx context.Context, method, urlStr,
 		}
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
+
+	if sharedClaudeUsage {
+		if auth == nil || auth.Disabled || auth.Status == coreauth.StatusDisabled {
+			return quotaCallOutcome{outerStatus: http.StatusBadRequest, outerError: "Claude quota credential is disabled", uncacheable: true}
+		}
+		if h.authManager != nil {
+			current, found := h.authManager.GetByID(auth.ID)
+			if !found || current.Disabled || current.Status == coreauth.StatusDisabled ||
+				current.RegistrationEpoch != auth.RegistrationEpoch || current.CredentialVersion != auth.CredentialVersion ||
+				tokenValueForAuth(current) != tokenValueForAuth(auth) {
+				return quotaCallOutcome{outerStatus: http.StatusBadRequest, outerError: "Claude quota credential is unavailable", uncacheable: true}
+			}
+		}
+	}
 
 	resp, errDo := httpClient.Do(req)
 	if errDo != nil {
@@ -346,6 +366,9 @@ func (h *Handler) executeAPICallWithOptions(ctx context.Context, method, urlStr,
 			Body:       string(respBody),
 		},
 	}
+	if sharedClaudeUsage && h.authManager != nil {
+		h.authManager.ObserveClaudeAccountHold(ctx, auth, resp.StatusCode, string(respBody))
+	}
 	if outcome.successfulResponse() && auth != nil {
 		parsedURL := req.URL
 		updateCtx := context.WithoutCancel(ctx)
@@ -373,7 +396,11 @@ func (h *Handler) executeAPICallWithOptions(ctx context.Context, method, urlStr,
 			h.syncQuotaRead(updateCtx, auth, parsedURL, respBody)
 		}
 	}
-	if ctx.Value(readOnlyQuotaContextKey{}) == true {
+	if sharedClaudeUsage {
+		headers := claudeUsageCacheHeaders(outcome.response.Header)
+		sanitizeReadOnlyQuota(&outcome, auth, token)
+		outcome.response.Header = headers
+	} else if ctx.Value(readOnlyQuotaContextKey{}) == true {
 		sanitizeReadOnlyQuota(&outcome, auth, token)
 	}
 	return outcome

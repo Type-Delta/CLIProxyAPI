@@ -1900,16 +1900,17 @@ func availabilityBlock(unavailable, quotaExceeded bool, nextRetryAfter, nextReco
 // It extracts session ID from multiple sources and maintains session-to-auth
 // mappings with automatic failover when the bound auth becomes unavailable.
 type SessionAffinitySelector struct {
-	fallback            Selector
-	cache               *SessionCache
-	absoluteCache       *SessionCache
-	matcher             *cliproxysession.MerklePrefixMatcher
-	subagentAffinity    bool
-	rebindOnQuotaOnly   bool
-	rebindOnNever       bool
-	rebindOnNeverModels atomic.Pointer[SessionRebindModels]
-	absoluteEnabled     bool
-	absoluteTargets     map[string]struct{}
+	fallback                   Selector
+	cache                      *SessionCache
+	absoluteCache              *SessionCache
+	matcher                    *cliproxysession.MerklePrefixMatcher
+	subagentAffinity           bool
+	subagentAffinityByProvider map[string]bool
+	rebindOnQuotaOnly          bool
+	rebindOnNever              bool
+	rebindOnNeverModels        atomic.Pointer[SessionRebindModels]
+	absoluteEnabled            bool
+	absoluteTargets            map[string]struct{}
 	// absoluteOnly leaves requests outside ASA to the fallback strategy.
 	absoluteOnly        bool
 	startedAtMu         sync.RWMutex
@@ -2439,10 +2440,11 @@ func (s *SessionAffinitySelector) unavailableBoundAuthError(ctx context.Context,
 
 // SessionAffinityConfig configures the session affinity selector.
 type SessionAffinityConfig struct {
-	Fallback         Selector
-	TTL              time.Duration
-	SubagentAffinity *bool
-	RebindOn         string
+	Fallback                   Selector
+	TTL                        time.Duration
+	SubagentAffinity           *bool
+	SubagentAffinityByProvider map[string]bool
+	RebindOn                   string
 	// Persistent uses the existing local KV store for restart continuity.
 	Persistent      bool
 	RebindOnModels  []string
@@ -2450,6 +2452,13 @@ type SessionAffinityConfig struct {
 	AbsoluteTargets []string
 	// AbsoluteOnly disables regular session affinity while keeping ASA.
 	AbsoluteOnly bool
+}
+
+func (s *SessionAffinitySelector) subagentAffinityFor(provider string) bool {
+	if enabled, configured := s.subagentAffinityByProvider[canonicalSchedulingProvider(provider)]; configured {
+		return enabled
+	}
+	return s.subagentAffinity
 }
 
 // NewSessionAffinitySelector creates a new session-aware selector.
@@ -2472,19 +2481,26 @@ func NewSessionAffinitySelectorWithConfig(cfg SessionAffinityConfig) *SessionAff
 	if cfg.SubagentAffinity != nil {
 		subagentAffinity = *cfg.SubagentAffinity
 	}
+	byProvider := make(map[string]bool, len(cfg.SubagentAffinityByProvider))
+	for provider, enabled := range cfg.SubagentAffinityByProvider {
+		if key := canonicalSchedulingProvider(provider); key != "" && key != "mixed" {
+			byProvider[key] = enabled
+		}
+	}
 	rebindMode := normalizeSessionAffinityRebindOn(cfg.RebindOn)
 	selector := &SessionAffinitySelector{
-		fallback:          cfg.Fallback,
-		cache:             newSessionCache(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent),
-		absoluteCache:     newSessionCacheWithPrefix(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent, true, "routing:absolute-session-affinity:v1:"),
-		matcher:           cliproxysession.NewMerklePrefixMatcherWithConfig(cliproxysession.MerklePrefixMatcherConfig{TTL: cfg.TTL, Persistent: cfg.Persistent}),
-		subagentAffinity:  subagentAffinity,
-		rebindOnQuotaOnly: rebindMode == SessionAffinityRebindOnQuota,
-		rebindOnNever:     rebindMode == SessionAffinityRebindOnNever,
-		absoluteEnabled:   cfg.Absolute,
-		absoluteTargets:   normalizeAbsoluteAffinityTargets(cfg.AbsoluteTargets),
-		absoluteOnly:      cfg.Absolute && cfg.AbsoluteOnly,
-		startedAt:         time.Now(),
+		fallback:                   cfg.Fallback,
+		cache:                      newSessionCache(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent),
+		absoluteCache:              newSessionCacheWithPrefix(cfg.TTL, defaultMaxSessionEntries, cfg.Persistent, true, "routing:absolute-session-affinity:v1:"),
+		matcher:                    cliproxysession.NewMerklePrefixMatcherWithConfig(cliproxysession.MerklePrefixMatcherConfig{TTL: cfg.TTL, Persistent: cfg.Persistent}),
+		subagentAffinity:           subagentAffinity,
+		subagentAffinityByProvider: byProvider,
+		rebindOnQuotaOnly:          rebindMode == SessionAffinityRebindOnQuota,
+		rebindOnNever:              rebindMode == SessionAffinityRebindOnNever,
+		absoluteEnabled:            cfg.Absolute,
+		absoluteTargets:            normalizeAbsoluteAffinityTargets(cfg.AbsoluteTargets),
+		absoluteOnly:               cfg.Absolute && cfg.AbsoluteOnly,
+		startedAt:                  time.Now(),
 	}
 	selector.cache.protectModel = selector.isPerModelRebindNever
 	selector.SetRebindOnModels(cfg.RebindOnModels)
@@ -3165,19 +3181,51 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 
 	var failedOverFromAuthID string
 	var inheritedCrossAccount bool
-	if isSubagent && s.subagentAffinity && isGuardianRequest(opts.Headers) {
+	subagentParentProviders := func() ([]string, map[string]struct{}) {
 		providers := make(map[string]struct{})
+		order := make([]string, 0, len(available))
 		schedulingProvider := canonicalSchedulingProvider(provider)
 		for _, candidate := range available {
 			candidateProvider := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
 			if candidateProvider == "" {
 				candidateProvider = schedulingProvider
 			}
-			if schedulingProvider == "mixed" || candidateProvider == schedulingProvider {
-				providers[candidateProvider] = struct{}{}
+			if s.subagentAffinityFor(candidateProvider) && (schedulingProvider == "mixed" || candidateProvider == schedulingProvider) {
+				if _, seen := providers[candidateProvider]; !seen {
+					providers[candidateProvider] = struct{}{}
+					order = append(order, candidateProvider)
+				}
 			}
 		}
-		if parentAuthID, parentXA := s.cache.latestSessionAuthWithState(fallbackID, providers, callerScope); parentAuthID != "" {
+		return order, providers
+	}
+	lookupExactParentBinding := func(providerOrder []string) (string, string, bool, bool, bool) {
+		for _, candidateProvider := range providerOrder {
+			key := sessionAffinityCacheKey(candidateProvider, fallbackID, modelKey, callerScope)
+			if id, bp, xa, ao, hit := s.cache.getWithAffinityOnly(key, fallbackID); hit && id != "" {
+				if bp == "" {
+					bp = candidateProvider
+				}
+				return id, bp, xa, ao, true
+			}
+		}
+		return "", "", false, false, false
+	}
+	if isSubagent && isGuardianRequest(opts.Headers) {
+		providerOrder, providers := subagentParentProviders()
+		var parentAuthID string
+		var parentXA bool
+		if len(providers) > 0 {
+			if preferExactModel || len(s.subagentAffinityByProvider) > 0 {
+				if exactID, _, exactXA, _, exactHit := lookupExactParentBinding(providerOrder); exactHit {
+					parentAuthID, parentXA = exactID, exactXA
+				}
+			}
+			if parentAuthID == "" {
+				parentAuthID, parentXA = s.cache.latestSessionAuthWithState(fallbackID, providers, callerScope)
+			}
+		}
+		if len(providers) > 0 && parentAuthID != "" {
 			for _, auth := range available {
 				if auth.ID == parentAuthID {
 					crossAccount := mergeReleasedCrossAccount(auth, parentXA)
@@ -3204,19 +3252,41 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			fallbackAffinityOnly bool
 			fallbackHit          bool
 		)
-		if preferExactModel {
-			cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
+		var providerOrder []string
+		var subagentProviders map[string]struct{}
+		if isSubagent {
+			providerOrder, subagentProviders = subagentParentProviders()
+		}
+		preferExactParent := preferExactModel || (isSubagent && len(s.subagentAffinityByProvider) > 0)
+		if preferExactParent {
+			if isSubagent {
+				cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = lookupExactParentBinding(providerOrder)
+			}
+			if !fallbackHit {
+				cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
+			}
 		}
 		if !fallbackHit {
-			_, _, cachedAuthID, fallbackProvider, fallbackXA, fallbackHit = s.cache.latestSessionBindingWithProvider(fallbackID, agProviders, callerScope)
+			latestProviders := agProviders
+			if len(latestProviders) == 0 && isSubagent && len(s.subagentAffinityByProvider) > 0 {
+				latestProviders = subagentProviders
+			}
+			if !isSubagent || len(s.subagentAffinityByProvider) == 0 || len(latestProviders) > 0 {
+				_, _, cachedAuthID, fallbackProvider, fallbackXA, fallbackHit = s.cache.latestSessionBindingWithProvider(fallbackID, latestProviders, callerScope)
+			}
 		}
-		if !fallbackHit && !preferExactModel {
-			cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
+		if !fallbackHit && !preferExactParent {
+			if isSubagent {
+				cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = lookupExactParentBinding(providerOrder)
+			}
+			if !fallbackHit {
+				cachedAuthID, fallbackProvider, fallbackXA, fallbackAffinityOnly, fallbackHit = s.cache.getWithAffinityOnly(fallbackKey, fallbackID)
+			}
 		}
-		if fallbackHit && isSubagent && s.subagentAffinity && fallbackAffinityOnly {
+		if fallbackHit && isSubagent && s.subagentAffinityFor(fallbackProvider) && fallbackAffinityOnly {
 			fallbackXA = s.ownSessionCrossAccountHistory(fallbackID, nil, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
 		}
-		if !fallbackHit && isAG && isSubagent && s.subagentAffinity {
+		if !fallbackHit && isAG && isSubagent && s.subagentAffinityFor("antigravity") {
 			cachedAuthID = s.cache.latestParentAffinityAuth(fallbackID, agProviders, callerScope)
 			fallbackHit = cachedAuthID != ""
 		}
@@ -3224,7 +3294,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 			captureAffinityBinding(ctx, s.cache, fallbackKey)
 			for _, auth := range available {
 				if auth.ID == cachedAuthID {
-					if !isSubagent || s.subagentAffinity {
+					if !isSubagent || s.subagentAffinityFor(executorKeyFromAuth(auth)) {
 						captureAffinity(ctx, routing.AffinityKept, cachedAuthID)
 						captureAffinityRules(ctx, available)
 						crossAccount := mergeReleasedCrossAccount(auth, fallbackXA)
@@ -3266,7 +3336,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 				entry.Infof("session-affinity: fallback cache hit but auth transiently unavailable, failover without rebinding | session=%s fallback=%s bound_auth=%s failover_auth=%s provider=%s model=%s", truncateSessionID(primaryID), truncateSessionID(fallbackID), cachedAuthID, auth.ID, provider, model)
 				return auth, nil
 			}
-			if (!isSubagent || s.subagentAffinity) && cachedAuthID != "" {
+			if (!isSubagent || s.subagentAffinityFor(fallbackProvider)) && cachedAuthID != "" {
 				failedOverFromAuthID = cachedAuthID
 				if fallbackXA {
 					inheritedCrossAccount = true
@@ -4027,11 +4097,11 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 			}
 		}
 	}
-	if !cacheHit && fallbackKey != "" && (!isSubagent || s.subagentAffinity) {
+	if !cacheHit && fallbackKey != "" && (!isSubagent || s.subagentAffinityFor("antigravity")) {
 		var fallbackAffinityOnly bool
 		if preferExactModel {
 			cachedAuthID, cachedCrossAccount, fallbackAffinityOnly, cacheHit = s.cache.peekWithAffinityOnly(fallbackKey, fallbackID)
-			if cacheHit && isSubagent && s.subagentAffinity && fallbackAffinityOnly {
+			if cacheHit && isSubagent && s.subagentAffinityFor("antigravity") && fallbackAffinityOnly {
 				cachedCrossAccount = s.ownSessionCrossAccountHistory(fallbackID, nil, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
 			}
 		}
@@ -4041,11 +4111,11 @@ func (s *SessionAffinitySelector) pickAntigravityKeepaliveReadOnly(
 		}
 		if !cacheHit && !preferExactModel {
 			cachedAuthID, cachedCrossAccount, fallbackAffinityOnly, cacheHit = s.cache.peekWithAffinityOnly(fallbackKey, fallbackID)
-			if cacheHit && isSubagent && s.subagentAffinity && fallbackAffinityOnly {
+			if cacheHit && isSubagent && s.subagentAffinityFor("antigravity") && fallbackAffinityOnly {
 				cachedCrossAccount = s.ownSessionCrossAccountHistory(fallbackID, nil, cachedAuthID, provider, availabilityCandidates, agProviders, callerScope)
 			}
 		}
-		if !cacheHit && isAG && isSubagent && s.subagentAffinity {
+		if !cacheHit && isAG && isSubagent && s.subagentAffinityFor("antigravity") {
 			cachedAuthID = s.cache.latestParentAffinityAuth(fallbackID, agProviders, callerScope)
 			cacheHit = cachedAuthID != ""
 		}
@@ -5612,7 +5682,23 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		agProviders = map[string]struct{}{"antigravity": {}}
 	}
 	preferExactModel := s.hasPerModelRebindNever()
-	checkID := func(id string) (string, bool) {
+	checkID := func(id string, parent bool) (string, bool) {
+		if parent && len(s.subagentAffinityByProvider) > 0 {
+			eligible := make(map[string]struct{})
+			for _, provider := range candidateProviders {
+				if provider != "mixed" && s.subagentAffinityFor(provider) {
+					if _, _, authID, _, ok := s.cache.PeekWithBinding(sessionAffinityCacheKey(provider, id, modelKey, callerScope)); ok && authID != "" {
+						return credential(authID), true
+					}
+					eligible[provider] = struct{}{}
+				}
+			}
+			if len(eligible) == 0 {
+				return "", false
+			}
+			_, _, authID, _, _, found := s.cache.latestSessionBindingWithProvider(id, eligible, callerScope)
+			return credential(authID), found
+		}
 		if id == "" {
 			return "", false
 		}
@@ -5635,7 +5721,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		}
 		return "", false
 	}
-	if authID, present := checkID(primaryID); present {
+	if authID, present := checkID(primaryID, false); present {
 		return authID, true
 	}
 	for _, alias := range aliases {
@@ -5643,13 +5729,13 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 		if alias == primaryID || alias == fallbackID {
 			continue
 		}
-		if authID, present := checkID(alias); present {
+		if authID, present := checkID(alias, false); present {
 			return authID, true
 		}
 	}
 	isFork, _ := opts.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
-	if !isFork && !info.IsFork && fallbackID != primaryID && (!isSubagentSession(primaryID, fallbackID) || s.subagentAffinity) {
-		return checkID(fallbackID)
+	if parent := isSubagentSession(primaryID, fallbackID); !isFork && !info.IsFork && fallbackID != primaryID && (!parent || s.subagentAffinity || len(s.subagentAffinityByProvider) > 0) {
+		return checkID(fallbackID, parent)
 	}
 	return "", false
 }

@@ -23,7 +23,7 @@ func TestClaudeStabilizationCoherentAcrossPaths(t *testing.T) {
 				{"execute", "2.1.318", "0.128.0", "v26.12.1", "sdk-ts"},
 				{"stream", "2.1.322", "0.129.0", "v27.0.0", "sdk-ts"},
 				{"count", "2.1.318", "0.128.0", "v26.12.1", "sdk-ts"},
-				{"execute", "2.1.323", "0.130.0", "v28.0.0", "cli"},
+				{"execute", "2.1.323", "0.130.0", "v28.0.0", "sdk-cli"},
 			} {
 				h := nativeFidelityHeaders()
 				h.Del("X-Claude-Code-Agent-Id")
@@ -34,11 +34,10 @@ func TestClaudeStabilizationCoherentAcrossPaths(t *testing.T) {
 				h.Set("X-Stainless-Os", "Linux")
 				h.Set("X-Stainless-Arch", "x64")
 				doc := ojson.NewDocString(`{"model":"claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"{\"device_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"account_uuid\":\"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\",\"session_id\":\"11111111-2222-4333-8444-555555555555\"}"}}`)
-				_ = doc.Set("system", []map[string]string{{"type": "text", "text": "x-anthropic-billing-header: cc_version=" + step.version + ".abc; cc_entrypoint=" + step.entry + "; cch=00000;"}})
+				_ = doc.Set("system", []map[string]string{{"type": "text", "text": "x-anthropic-billing-header: cc_version=" + step.version + ".abc; cc_entrypoint=" + step.entry + "; cc_turn_origin=sdk; cch=00000;"}})
 				body, out := captureNativeFidelity(t, step.mode, cfg, doc.Bytes(), h)
 				wantVersion, wantSDK, wantNode, wantEntry, wantOS, wantArch := step.version, step.sdk, step.node, step.entry, "Linux", "x64"
 				if stable {
-					wantOS, wantArch = "MacOS", "arm64"
 					if i >= 2 {
 						wantVersion, wantSDK, wantNode, wantEntry = "2.1.322", "0.129.0", "v27.0.0", "sdk-ts"
 					}

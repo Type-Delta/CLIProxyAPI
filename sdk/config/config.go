@@ -15,6 +15,9 @@ type CloakConfig = internalconfig.CloakConfig
 type SDKConfig = internalconfig.SDKConfig
 
 type Config = internalconfig.Config
+type RoutingConfig = internalconfig.RoutingConfig
+type OAuthRoutingSafeguard = internalconfig.OAuthRoutingSafeguard
+type OAuthPolicyGuardConfig = internalconfig.OAuthPolicyGuardConfig
 type AntigravityConfig = internalconfig.AntigravityConfig
 
 const (

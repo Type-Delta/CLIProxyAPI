@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1175,5 +1175,203 @@ func TestAPICallClaudeQuotaCacheLastsTenMinutes(t *testing.T) {
 	quotaCall(t, h, proxy, auth.Index, http.MethodGet, claudeUsageQuotaURL, "same", "")
 	if got := proxy.count.Load(); got != 2 {
 		t.Fatalf("provider calls after ten minutes = %d, want 2", got)
+	}
+}
+
+func TestAPICallV8SharesClaudeUsageCache(t *testing.T) {
+	proxy := newQuotaProxy(t)
+	h := quotaHandler(proxy)
+	now := time.Unix(1000, 0)
+	h.quotaCache = newAPICallQuotaCache(func() time.Time { return now })
+	proxy.setResponse(http.StatusOK, http.Header{"Set-Cookie": {"session=secret"}}, `{"five_hour":{"utilization":10},"nested":{"token":"test-token"}}`)
+	call := func(authID, agent string, readOnly, force bool, extra map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		headers := map[string]string{
+			"Authorization": "Bearer $TOKEN$", "User-Agent": agent,
+			"anthropic-beta": "oauth-2025-04-20", "Accept": "application/json",
+		}
+		for name, value := range extra {
+			headers[name] = value
+		}
+		payload, err := json.Marshal(map[string]any{
+			"auth_index": authID, "method": http.MethodGet, "url": claudeUsageQuotaURL, "header": headers, "force_refresh": force,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/requests/api-call", bytes.NewReader(payload))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(ConfigV8ContextKey, true)
+		if readOnly {
+			c.Set(managementScopeContextKey, config.ManagementScopeReadOnly)
+		}
+		h.APICall(c)
+		return recorder
+	}
+	const authID = "credential-a-claude"
+	requireCalls := func(want int64) {
+		t.Helper()
+		if got := proxy.count.Load(); got != want {
+			t.Fatalf("upstream calls = %d, want %d", got, want)
+		}
+	}
+	admin := call(authID, "claude-cli/2.1.280 (external, cli)", false, false, map[string]string{"Content-Type": "application/json"})
+	readOnly := call(authID, "claude-code/2.1.273", true, false, nil)
+	for _, response := range []*httptest.ResponseRecorder{admin, readOnly} {
+		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), "test-token") || strings.Contains(response.Body.String(), "Set-Cookie") {
+			t.Fatalf("shared response = %d %s", response.Code, response.Body.String())
+		}
+	}
+	auth := h.authByIndex(authID)
+	if _, err := runUsageProbeResponse(t.Context(), h, auth, "Claude", claudeUsageQuotaURL, true); err != nil {
+		t.Fatal(err)
+	}
+	requireCalls(1)
+	// Use a fresh cache so the foreground read is the only possible cache leader.
+	h.quotaCache = newAPICallQuotaCache(func() time.Time { return now })
+	call(authID, "cpamc", false, false, nil)
+	bars, err := h.QuotaReserveBars(t.Context(), auth)
+	if err != nil || len(bars) != 1 || bars[0].RemainingPercent != 90 {
+		t.Fatalf("reserve bars = %v, %v", bars, err)
+	}
+	requireCalls(2)
+
+	if denied := call(authID, "readonly", true, false, map[string]string{"Host": "different.example"}); denied.Code != http.StatusForbidden {
+		t.Fatalf("unauthorized override returned %d", denied.Code)
+	}
+	call(authID, "custom", false, false, map[string]string{"Authorization": "Bearer different"})
+	requireCalls(3)
+	call("credential-b-claude", "t3-code", false, false, nil)
+	requireCalls(4)
+	call(authID, "t3-code", true, true, nil)
+	requireCalls(5)
+	now = now.Add(9 * time.Minute)
+	call(authID, "cpamc", false, false, nil)
+	requireCalls(5)
+	now = now.Add(time.Minute)
+	if _, err := runUsageProbeResponse(t.Context(), h, auth, "Claude", claudeUsageQuotaURL, true); err != nil {
+		t.Fatal(err)
+	}
+	call(authID, "t3-code", false, false, nil)
+	requireCalls(6)
+}
+
+func TestBackgroundClaudeQuotaStopsOnOrganizationHold(t *testing.T) {
+	for _, fixture := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadRequest, `{"error":"invalid_grant","error_description":"organization_on_hold"}`},
+		{http.StatusForbidden, `{"error":{"message":"This organization has been disabled."}}`},
+	} {
+		t.Run(strconv.Itoa(fixture.status), func(t *testing.T) {
+			proxy := newQuotaProxy(t)
+			h := quotaHandler(proxy)
+			proxy.setResponse(fixture.status, nil, fixture.body)
+			auth := h.authByIndex("credential-a-claude")
+			for range 2 {
+				if _, err := runUsageProbeResponse(t.Context(), h, auth, "Claude", claudeUsageQuotaURL, true); err == nil {
+					t.Fatal("held quota request succeeded")
+				}
+			}
+			current, _ := h.authManager.GetByID(auth.ID)
+			if !current.Disabled || current.Status != coreauth.StatusDisabled || proxy.count.Load() != 1 {
+				t.Fatalf("credential disabled=%v status=%s after %d calls", current.Disabled, current.Status, proxy.count.Load())
+			}
+		})
+	}
+}
+
+func TestClaudeUsageBackgroundIsolatesAlternateBearer(t *testing.T) {
+	for _, inFlight := range []bool{false, true} {
+		t.Run(fmt.Sprintf("in-flight=%t", inFlight), func(t *testing.T) {
+			proxy := newQuotaProxy(t)
+			h := quotaHandler(proxy)
+			const authID = "credential-a-claude"
+			call := func(bearer string) *httptest.ResponseRecorder {
+				payload := []byte(fmt.Sprintf(`{"auth_index":%q,"method":"GET","url":%q,"header":{"Authorization":%q}}`, authID, claudeUsageQuotaURL, bearer))
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/requests/api-call", bytes.NewReader(payload))
+				c.Request.Header.Set("Content-Type", "application/json")
+				c.Set(ConfigV8ContextKey, true)
+				h.APICall(c)
+				return recorder
+			}
+			const alternateBody = `{"five_hour":{"utilization":99}}`
+			proxy.setResponse(http.StatusOK, nil, alternateBody)
+			var alternate *httptest.ResponseRecorder
+			if inFlight {
+				started, release := make(chan struct{}, 1), make(chan struct{})
+				proxy.mu.Lock()
+				proxy.started, proxy.gate = started, release
+				proxy.mu.Unlock()
+				completed := make(chan *httptest.ResponseRecorder, 1)
+				go func() { completed <- call("Bearer alternate") }()
+				t.Cleanup(func() {
+					close(release)
+					<-completed
+				})
+				select {
+				case <-started:
+				case result := <-completed:
+					// Leave the response available for cleanup.
+					completed <- result
+					t.Fatalf("alternate request did not reach upstream: %d %s", result.Code, result.Body)
+				}
+				proxy.setGate(nil)
+			} else {
+				alternate = call("Bearer alternate")
+				if alternate.Code != http.StatusOK || !strings.Contains(alternate.Body.String(), "99") {
+					t.Fatalf("alternate usage = %d %s", alternate.Code, alternate.Body)
+				}
+			}
+			const configuredBody = `{"five_hour":{"utilization":10}}`
+			proxy.setResponse(http.StatusOK, nil, configuredBody)
+			auth := h.authByIndex(authID)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			got, err := runUsageProbeResponse(ctx, h, auth, "Claude", claudeUsageQuotaURL, true)
+			if err != nil || got.response.Body != configuredBody || proxy.count.Load() != 2 {
+				t.Fatalf("configured probe = %s, %v, upstream calls = %d", got.response.Body, err, proxy.count.Load())
+			}
+			for _, bearer := range []string{"Bearer $TOKEN$", "Bearer test-token"} {
+				response := call(bearer)
+				if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "10") || proxy.count.Load() != 2 {
+					t.Fatalf("configured foreground read = %d %s, upstream calls = %d", response.Code, response.Body, proxy.count.Load())
+				}
+			}
+			if !inFlight {
+				alternate = call("Bearer alternate")
+				if alternate.Code != http.StatusOK || !strings.Contains(alternate.Body.String(), "99") || proxy.count.Load() != 2 {
+					t.Fatalf("alternate usage = %d %s, upstream calls = %d", alternate.Code, alternate.Body, proxy.count.Load())
+				}
+			}
+		})
+	}
+}
+
+func TestClaudeReserveStopsOnOrganizationHold(t *testing.T) {
+	for _, collectorFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("collector-first=%t", collectorFirst), func(t *testing.T) {
+			proxy := newQuotaProxy(t)
+			h := quotaHandler(proxy)
+			queued := h.authByIndex("credential-a-claude")
+			proxy.setResponse(http.StatusForbidden, nil, `{"error":{"message":"This organization has been disabled."}}`)
+			if collectorFirst {
+				if _, err := runUsageProbeResponse(t.Context(), h, queued, "Claude", claudeUsageQuotaURL, true); err == nil {
+					t.Fatal("held collector probe succeeded")
+				}
+			}
+			if _, err := h.QuotaReserveBars(t.Context(), queued); err == nil {
+				t.Fatal("held reserve probe succeeded")
+			}
+			current, _ := h.authManager.GetByID(queued.ID)
+			if !current.Disabled || current.Status != coreauth.StatusDisabled || proxy.count.Load() != 1 {
+				t.Fatalf("credential disabled=%v status=%s after %d calls", current.Disabled, current.Status, proxy.count.Load())
+			}
+		})
 	}
 }

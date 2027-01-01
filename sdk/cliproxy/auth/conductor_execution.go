@@ -489,6 +489,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	if len(normalized) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	ctx = m.withPolicyGuard(ctx, normalized, req, opts, false)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -506,6 +507,10 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
 	if errCont != nil {
 		return cliproxyexecutor.Response{}, errCont
+	}
+	ctx, normalized, opts, errCont = m.applyPolicyGuardPin(ctx, normalized, opts)
+	if errCont != nil {
+		return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errCont)
 	}
 	if m.HomeEnabled() {
 		resp, errHome := m.executeHome(ctx, normalized, req, opts, false)
@@ -779,6 +784,9 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
 	scope := m.beginInFlight("")
 	defer func() {
+		if replay := replayPolicyStream(err); replay != nil {
+			result, err = replay, nil
+		}
 		if scope != nil {
 			result = wrapInFlightStreamResult(result, scope, ctx)
 			scope = nil
@@ -797,6 +805,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	if len(normalized) == 0 {
 		return nil, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}
+	ctx = m.withPolicyGuard(ctx, normalized, req, opts, true)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = m.withRequestCredentialTrackingForProviders(ctx, normalized, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -822,6 +831,10 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx, opts, errCont := m.withAntigravityContinuationAuth(ctx, normalized, req, opts)
 	if errCont != nil {
 		return nil, errCont
+	}
+	ctx, normalized, opts, errCont = m.applyPolicyGuardPin(ctx, normalized, opts)
+	if errCont != nil {
+		return nil, unwrapExecutionBoundaryError(errCont)
 	}
 
 	defaultRequestRetry, maxRetryCredentials, maxWait := m.retrySettings()
@@ -1977,6 +1990,10 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+	ctx, providers, opts, policyErr := m.applyPolicyGuardPin(ctx, providers, opts)
+	if policyErr != nil {
+		return cliproxyexecutor.Response{}, policyErr
+	}
 	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
 	ctx = m.withLoadLimitDeadline(ctx)
 	if len(providers) == 0 {
@@ -2149,7 +2166,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			action, okAction := matchRequestScopedErrorAction(auth, errPrepare, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(errPrepare, action, okAction, &result)
-			m.MarkResult(execCtx, result)
+			m.recordExecutionResult(execCtx, result, auth, false)
 			errPrepare = annotateTrustedRetryAfterByHint(errPrepare)
 			if shouldWrapRequestScopedContinueError(provider, errPrepare, action, okAction) {
 				errPrepare = wrapRequestScopedContinueError(errPrepare)
@@ -2241,6 +2258,20 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			var resp cliproxyexecutor.Response
 			errExec := errIntercept
 			if errExec == nil {
+				if errPolicy := m.checkPolicyGuardDispatch(execCtx, provider, auth); errPolicy != nil {
+					if fallbackCtx, fallbackProviders, ok := m.policyGuardAPIKeyFallback(ctx, routeModel, opts, errPolicy); ok {
+						ctx = fallbackCtx
+						providers = fallbackProviders
+						baseMetadata = withoutPinnedAuthMetadata(baseMetadata)
+						opts.Metadata = baseMetadata
+						tried[auth.ID] = struct{}{}
+						delete(attempted, auth.ID)
+						lastErr = errPolicy
+						authErr = nil
+						break
+					}
+					return cliproxyexecutor.Response{}, errPolicy
+				}
 				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
 			}
 			syncActiveAuth()
@@ -2269,6 +2300,20 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
+					if errPolicy := m.checkPolicyGuardDispatch(execCtx, provider, auth); errPolicy != nil {
+						if fallbackCtx, fallbackProviders, ok := m.policyGuardAPIKeyFallback(ctx, routeModel, opts, errPolicy); ok {
+							ctx = fallbackCtx
+							providers = fallbackProviders
+							baseMetadata = withoutPinnedAuthMetadata(baseMetadata)
+							opts.Metadata = baseMetadata
+							tried[auth.ID] = struct{}{}
+							delete(attempted, auth.ID)
+							lastErr = errPolicy
+							authErr = nil
+							break
+						}
+						return cliproxyexecutor.Response{}, errPolicy
+					}
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2293,6 +2338,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			}
 			result := Result{AuthID: auth.ID, AccountID: auth.ConfiguredAccountID(), accountIDCaptured: true, Provider: provider, Model: resultModel, RouteModel: routeModel, Success: errExec == nil, CompletedResponse: errExec == nil && !resp.Incomplete && isCompletedExecutionPayload(resp.Payload), Options: execOpts, startedAt: attemptStart, AccessToken: authAccessTokenForRequest(execCtx, auth, execOpts.Headers), RefreshToken: authRefreshToken(auth), CredentialVersion: auth.CredentialVersion, RegistrationEpoch: auth.RegistrationEpoch, ExecutionSeq: executionSeq}
 			if errExec != nil {
+				policyBlocked := m.observePolicyGuard(execCtx, auth, provider, errExec)
 				recordAntigravityAttemptedModelFromAttempt(ctx, execCtx, provider, auth.ID, resultModel, errExec)
 				result.Error = resultErrorFromError(errExec)
 				if ra := retryAfterFromError(errExec); ra != nil {
@@ -2318,8 +2364,11 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 					m.recordAvailabilityNeutralResult(execCtx, result)
 				} else {
-					m.MarkResult(execCtx, result)
+					m.recordExecutionResult(execCtx, result, auth, false)
 					errExec = annotateTrustedRetryAfterByHint(errExec)
+				}
+				if policyBlocked {
+					return cliproxyexecutor.Response{}, wrapRequestStopError(errExec)
 				}
 				if hasUpstreamExecutionAttempt(errExec) {
 					syncPreferredUpstreamError(&upstreamErr, errExec)
@@ -2771,6 +2820,10 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 }
 
 func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, homeRetryLimit *int, retryRound int, defaultRequestRetry int) (*cliproxyexecutor.StreamResult, error) {
+	ctx, providers, opts, policyErr := m.applyPolicyGuardPin(ctx, providers, opts)
+	if policyErr != nil {
+		return nil, policyErr
+	}
 	// One load-limit wait budget per retry round; see withLoadLimitDeadline.
 	ctx = m.withLoadLimitDeadline(ctx)
 	if len(providers) == 0 {
@@ -3276,6 +3329,40 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			var policyDispatchErr *policyGuardDispatchError
+			if errors.As(errStream, &policyDispatchErr) {
+				if fallbackCtx, fallbackProviders, ok := m.policyGuardAPIKeyFallback(ctx, routeModel, opts, errStream); ok {
+					ctx = fallbackCtx
+					providers = fallbackProviders
+					baseMetadata = withoutPinnedAuthMetadata(baseMetadata)
+					opts.Metadata = baseMetadata
+					if auth != nil {
+						tried[auth.ID] = struct{}{}
+						delete(attempted, auth.ID)
+						if selection != nil {
+							homeExcludedAuthIDs[auth.ID] = struct{}{}
+							lastHomeAuthID = auth.ID
+							homeSameAuthRetryPending = false
+						}
+					}
+					if selection != nil {
+						releaseAttempt()
+						if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "oauth_policy_guard"); errEnd != nil {
+							return nil, errEnd
+						}
+					}
+					lastErr = policyDispatchErr.err
+					if homeMode {
+						homeAuthCount++
+					}
+					continue
+				}
+				if selection != nil {
+					releaseAttempt()
+					selection.End("oauth_policy_guard")
+				}
+				return nil, policyDispatchErr.err
+			}
 			errStream = markAttemptProvider(errStream, provider)
 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
 				recordRequestRefusedAuth(ctx, auth.ID)

@@ -62,11 +62,13 @@ func TestApplyClaudeHeaders_StabilizedHeadersUseObservedTuple(t *testing.T) {
 					t.Fatal(err)
 				}
 				wantUA, wantSDK, wantNode := tt.wantUA, "0.128.0", "v26.12.1"
+				wantOS, wantArch := "MacOS", "arm64"
 				if tt.confirmed {
+					wantOS, wantArch = "Linux", "x64"
 					wantUA = strings.Replace(wantUA, "claude-cli", prefix, 1)
 					wantSDK, wantNode = "0.128.0", "v26.12.1"
 				}
-				assertClaudeFingerprint(t, req.Header, wantUA, wantSDK, wantNode, "MacOS", "arm64")
+				assertClaudeFingerprint(t, req.Header, wantUA, wantSDK, wantNode, wantOS, wantArch)
 				if !bytes.Equal(body, original) {
 					t.Fatal("header construction changed the final payload")
 				}
@@ -186,7 +188,7 @@ func TestClaudeExecutor_StabilizedBillingPrecedesPayloadRules(t *testing.T) {
 				} else if billing := ojson.GetBytes(seenBody, "system.0.text").String(); !strings.Contains(billing, "cc_version="+wantVersion+".") {
 					t.Fatalf("upstream billing = %q, want version %s", billing, wantVersion)
 				}
-				assertClaudeFingerprint(t, seenHeaders, wantUA, "0.128.0", "v26.12.1", "MacOS", "arm64")
+				assertClaudeFingerprint(t, seenHeaders, wantUA, "0.128.0", "v26.12.1", "Linux", "x64")
 				if path != "count_tokens" {
 					profile, errProfile := helps.ResolveClaudeDeviceProfileRequired(t.Context(), auth, "sk-ant-oat-final-billing", incoming, cfg)
 					if errProfile != nil {

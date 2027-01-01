@@ -466,7 +466,7 @@ func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) 
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return nil, false
 	}
-	if m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
+	if hasClaudeAccountOnHoldDisabled(auth) || m.shouldSkipAntigravityTOSRefresh(auth) || m.skipLazyBackgroundRefresh(auth) {
 		return nil, false
 	}
 	job.running = true
@@ -2630,6 +2630,20 @@ func isPureRefreshRequestStopError(provider string, err error) bool {
 		return true
 	}
 	return classifyAntigravityPolicyStopForProvider(provider, err) == antigravityPolicyStopRequestOnly
+}
+
+// ObserveClaudeAccountHold applies a terminal Claude OAuth rejection from a
+// credential-bound provider response to the same credential generation.
+func (m *Manager) ObserveClaudeAccountHold(ctx context.Context, auth *Auth, status int, body string) {
+	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(auth.Provider, "claude") ||
+		(status != http.StatusBadRequest && status != http.StatusForbidden) {
+		return
+	}
+	if !IsClaudeAccountOnHoldOAuthBody(body) {
+		return
+	}
+	err := &Error{Code: claudeAccountOnHoldCode, HTTPStatus: http.StatusBadRequest, Message: claudeAccountOnHoldCode}
+	_ = m.recordRefreshFailure(ctx, auth.ID, auth, "", auth.CredentialVersion, false, time.Now(), err)
 }
 
 func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Auth, failedAccessToken string, credentialVersion uint64, forceRefresh bool, now time.Time, err error) error {
