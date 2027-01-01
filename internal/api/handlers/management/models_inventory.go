@@ -3,6 +3,7 @@ package management
 import (
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -51,20 +52,32 @@ type inventoryCredential struct {
 }
 
 type inventoryCatalogModel struct {
-	ID                    string                  `json:"id"`
-	MetadataModelID       string                  `json:"metadata_model_id,omitempty"`
-	Status                string                  `json:"status"`
-	BackingCount          int                     `json:"backing_count"`
-	TotalCount            int                     `json:"total_count"`
-	ExcludedCount         int                     `json:"excluded_count"`
-	Providers             []string                `json:"providers"`
-	Defaults              *inventoryMetadata      `json:"defaults,omitempty"`
-	Override              *registry.ModelOverride `json:"override"`
-	Effective             *inventoryMetadata      `json:"effective,omitempty"`
-	EditedFields          []string                `json:"edited_fields"`
-	MatchingSystemPrompts []string                `json:"matching_system_prompts"`
-	MatchingPayloadRules  []string                `json:"matching_payload_rules"`
-	MatchingRoutingRules  []string                `json:"matching_routing_rules"`
+	ID              string             `json:"id"`
+	MetadataModelID string             `json:"metadata_model_id,omitempty"`
+	Status          string             `json:"status"`
+	BackingCount    int                `json:"backing_count"`
+	TotalCount      int                `json:"total_count"`
+	ExcludedCount   int                `json:"excluded_count"`
+	Providers       []string           `json:"providers"`
+	Defaults        *inventoryMetadata `json:"defaults,omitempty"`
+	// MetadataSources lists what each channel reports for this model before overrides.
+	// Channels can disagree; Defaults then holds only one of the answers.
+	MetadataSources       []inventoryMetadataSource `json:"metadata_sources"`
+	Override              *registry.ModelOverride   `json:"override"`
+	Effective             *inventoryMetadata        `json:"effective,omitempty"`
+	EditedFields          []string                  `json:"edited_fields"`
+	MatchingSystemPrompts []string                  `json:"matching_system_prompts"`
+	MatchingPayloadRules  []string                  `json:"matching_payload_rules"`
+	MatchingRoutingRules  []string                  `json:"matching_routing_rules"`
+}
+
+// inventoryMetadataSource is one distinct answer of a channel, shared by the
+// credentials that report it.
+type inventoryMetadataSource struct {
+	Channel       string             `json:"channel"`
+	UpstreamID    string             `json:"upstream_id"`
+	CredentialIDs []string           `json:"credential_ids"`
+	Metadata      *inventoryMetadata `json:"metadata"`
 }
 
 type inventoryMetadata struct {
@@ -89,6 +102,33 @@ type catalogModelAccumulator struct {
 	hasAlias      bool
 	candidateInfo *registry.ModelInfo
 	activeInfo    *registry.ModelInfo
+	activeSources metadataSourceSet
+	idleSources   metadataSourceSet
+}
+
+type metadataSourceSet []inventoryMetadataSource
+
+// add records a credential's answer, merging it with an identical one of its channel.
+// Codex instructions stay out: they belong to the model and would repeat long prompts.
+func (s *metadataSourceSet) add(cred inventoryCredential, upstreamID string, info *registry.ModelInfo) {
+	metadata := inventoryMetadataForModel(info)
+	if metadata == nil {
+		return
+	}
+	metadata.CodexInstructions, metadata.CodexInstructionsSource = "", ""
+	for i := range *s {
+		known := &(*s)[i]
+		if known.Channel == cred.Channel && known.UpstreamID == upstreamID && reflect.DeepEqual(known.Metadata, metadata) {
+			known.CredentialIDs = append(known.CredentialIDs, cred.ID)
+			return
+		}
+	}
+	*s = append(*s, inventoryMetadataSource{
+		Channel:       cred.Channel,
+		UpstreamID:    upstreamID,
+		CredentialIDs: []string{cred.ID},
+		Metadata:      metadata,
+	})
 }
 
 func inventoryMetadataForModel(model *registry.ModelInfo) *inventoryMetadata {
@@ -315,6 +355,14 @@ func (h *Handler) GetModelsInventory(c *gin.Context) {
 		entry.BackingCount = len(acc.backingCreds)
 		entry.ExcludedCount = len(acc.excludedCreds)
 		sort.Strings(entry.Providers)
+		// Credentials that do not serve the model only matter when none does.
+		entry.MetadataSources = acc.activeSources
+		if len(entry.MetadataSources) == 0 {
+			entry.MetadataSources = acc.idleSources
+		}
+		if entry.MetadataSources == nil {
+			entry.MetadataSources = []inventoryMetadataSource{}
+		}
 
 		switch {
 		case entry.BackingCount == 0:
@@ -512,6 +560,14 @@ func buildCredentialInventoryModels(
 		}
 	}
 
+	// Candidates predate overrides and aliases, so they hold what the channel itself reports.
+	candidateByID := make(map[string]*registry.ModelInfo, len(snap.Candidates))
+	for _, cand := range snap.Candidates {
+		if cand != nil {
+			candidateByID[strings.ToLower(strings.TrimSpace(cand.ID))] = cand
+		}
+	}
+
 	out := make([]inventoryModel, 0, len(snap.Models)+len(snap.Candidates))
 	prefix := strings.TrimSpace(cred.Prefix)
 
@@ -546,6 +602,14 @@ func buildCredentialInventoryModels(
 		acc := ensureAccumulator(m.ID, m.MetadataModelID)
 		acc.totalCreds[cred.ID] = struct{}{}
 		acc.backingCreds[cred.ID] = struct{}{}
+		reported := candidateByID[strings.ToLower(upstreamID)]
+		if reported == nil {
+			reported = candidateByID[strings.ToLower(m.ID)]
+		}
+		if reported == nil {
+			reported = m
+		}
+		acc.activeSources.add(cred, upstreamID, reported)
 		if kind == "alias" || kind == "fork" {
 			acc.hasAlias = true
 		} else {
@@ -611,6 +675,7 @@ func buildCredentialInventoryModels(
 			acc.candidateInfo = cand
 		}
 		acc.totalCreds[cred.ID] = struct{}{}
+		acc.idleSources.add(cred, cand.ID, cand)
 		if reason != "replaced_by_alias" {
 			acc.excludedCreds[cred.ID] = struct{}{}
 		}

@@ -225,3 +225,76 @@ func TestGetModelsInventoryFullProjection(t *testing.T) {
 		t.Fatalf("inv-blocked wrong: %+v", blocked)
 	}
 }
+
+func TestGetModelsInventoryReportsMetadataPerChannel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	for _, a := range []*coreauth.Auth{
+		{ID: "src-a", Provider: "claude", Attributes: map[string]string{"auth_kind": "oauth"}},
+		{ID: "src-b1", Provider: "codex", Attributes: map[string]string{"auth_kind": "oauth"}},
+		{ID: "src-b2", Provider: "codex", Attributes: map[string]string{"auth_kind": "oauth"}},
+		{ID: "src-b3", Provider: "codex", Attributes: map[string]string{"auth_kind": "oauth"}},
+	} {
+		if _, err := manager.Register(context.Background(), a); err != nil {
+			t.Fatalf("register auth %s: %v", a.ID, err)
+		}
+	}
+
+	reg := registry.GetGlobalRegistry()
+	register := func(id, provider string, active, candidates []*registry.ModelInfo) {
+		t.Helper()
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+		if _, ok := reg.ReplaceClientModelsWithCandidates(id, provider, reg.ClientRegistrationEpoch(id), active, candidates); !ok {
+			t.Fatalf("register models for %s", id)
+		}
+	}
+	// One channel reports no modalities; the other serves the model through an alias and does.
+	// The override on the active entry must not be mistaken for the channel's own answer.
+	register("src-a", "claude",
+		[]*registry.ModelInfo{{ID: "src-model", ContextLength: 1000, SupportedInputModalities: []string{"overridden"}}},
+		[]*registry.ModelInfo{{ID: "src-model", ContextLength: 1000}})
+	aliased := func(modalities ...string) ([]*registry.ModelInfo, []*registry.ModelInfo) {
+		return []*registry.ModelInfo{{ID: "src-model", OAuthAlias: "src-model", OAuthAliasSource: "src-model-upstream", MetadataModelID: "src-model-upstream"}},
+			[]*registry.ModelInfo{{ID: "src-model-upstream", ContextLength: 2000, SupportedInputModalities: modalities, CodexInstructions: "long prompt"}}
+	}
+	for _, id := range []string{"src-b1", "src-b2"} {
+		active, candidates := aliased("text", "image")
+		register(id, "codex", active, candidates)
+	}
+	// This credential lists the model without serving it, so its answer stays out.
+	register("src-b3", "codex", nil, []*registry.ModelInfo{
+		{ID: "src-model", ContextLength: 3000},
+		{ID: "src-idle", ContextLength: 4000},
+	})
+
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, manager)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/models/inventory", nil)
+	h.GetModelsInventory(c)
+	var resp inventoryResponsePayload
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	sources := make(map[string][]inventoryMetadataSource)
+	for _, model := range resp.CatalogModels {
+		sources[model.ID] = model.MetadataSources
+	}
+
+	got := sources["src-model"]
+	if len(got) != 2 {
+		t.Fatalf("sources = %+v, want one per channel", got)
+	}
+	if got[0].Channel != "claude" || got[0].Metadata.MaxContextLength != 1000 || got[0].Metadata.InputModalities != nil {
+		t.Fatalf("claude source = %+v %+v", got[0], got[0].Metadata)
+	}
+	if got[1].Channel != "codex" || got[1].UpstreamID != "src-model-upstream" || len(got[1].CredentialIDs) != 2 ||
+		len(got[1].Metadata.InputModalities) != 2 || got[1].Metadata.CodexInstructions != "" {
+		t.Fatalf("codex source = %+v %+v", got[1], got[1].Metadata)
+	}
+	// Nobody serves this one, so the credential that lists it is the only source there is.
+	if idle := sources["src-idle"]; len(idle) != 1 || idle[0].Metadata.MaxContextLength != 4000 {
+		t.Fatalf("idle sources = %+v", idle)
+	}
+}

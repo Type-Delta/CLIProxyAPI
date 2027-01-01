@@ -4445,8 +4445,18 @@ CPA adds sparse `models.overrides` metadata edits, reusable protocol-aware
 snapshot. Overrides are applied to cloned catalog models before credential aliases
 and exclusions, and system prompts are committed at the payload rule barrier.
 
+Channels can report different metadata for the same public model. `defaults` holds one
+answer, so each catalog model also has `metadata_sources`: the distinct answers by
+channel and upstream model, with the credentials that share them, taken before overrides.
+Credentials that do not serve the model count only when none does. Codex instructions are
+left out because they belong to the model.
+
 **Implementation evidence:** `internal/registry/catalog_config.go`,
 `internal/runtime/executor/helps/payload_system_prompts.go`,
 `internal/api/handlers/management/models_inventory.go`, and related tests.
 
-**Last updated:** 2026-12-31
+**Recorded validation:** On 2027-01-01, the inventory handler tests passed, and a local
+server with two OpenAI-compatible providers behind one public model reported both answers
+before and after an override.
+
+**Last updated:** 2027-01-01
