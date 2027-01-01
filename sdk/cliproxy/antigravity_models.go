@@ -3507,11 +3507,8 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	models = synthesizeAntigravityBareGeminiFamilyModels(models, hints, excluded, reservedAliases)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels("antigravity", models, excluded)
-	if cfg != nil {
-		models = cfg.Models.ApplyModelOverrides(models)
-	}
-	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix), candidates
+	models = applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return applyModelMetadataSettings(cfg, "antigravity", auth.AuthKind(), models), candidates
 }
 
 func (s *Service) asyncProbeAntigravityCapabilities(ctx context.Context, auth *coreauth.Auth, providerKey string) {

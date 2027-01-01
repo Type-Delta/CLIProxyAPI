@@ -1,6 +1,7 @@
 package management
 
 import (
+	"cmp"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -78,6 +79,8 @@ type inventoryMetadataSource struct {
 	UpstreamID    string             `json:"upstream_id"`
 	CredentialIDs []string           `json:"credential_ids"`
 	Metadata      *inventoryMetadata `json:"metadata"`
+	// Inherited is what the channel uses unless it has an override of its own.
+	Inherited *inventoryMetadata `json:"inherited"`
 }
 
 type inventoryMetadata struct {
@@ -110,15 +113,26 @@ type metadataSourceSet []inventoryMetadataSource
 
 // add records a credential's answer, merging it with an identical one of its channel.
 // Codex instructions stay out: they belong to the model and would repeat long prompts.
-func (s *metadataSourceSet) add(cred inventoryCredential, upstreamID string, info *registry.ModelInfo) {
-	metadata := inventoryMetadataForModel(info)
+func (s *metadataSourceSet) add(cfg *config.Config, cred inventoryCredential, upstreamID string, route, reported *registry.ModelInfo) {
+	metadata := inventoryMetadataForModel(reported)
 	if metadata == nil {
 		return
 	}
-	metadata.CodexInstructions, metadata.CodexInstructionsSource = "", ""
+	// The registered route already has overrides, so they are applied anew to what was reported,
+	// under the IDs of the route.
+	info := *reported
+	info.ID, info.UnprefixedID, info.MetadataModelID, info.SourceModelID = route.ID, route.UnprefixedID, route.MetadataModelID, route.SourceModelID
+	inheritedInfo := *cfg.Models.ApplyModelOverrides([]*registry.ModelInfo{&info})[0]
+	if setting := config.ResolveOAuthModelSetting(cfg.OAuthSettings[cred.Channel], cmp.Or(route.UnprefixedID, route.ID), route.MetadataModelID, route.Name, route.SourceModelID); setting != nil && setting.MaxContextLength > 0 && cred.AuthKind != "apikey" {
+		inheritedInfo.ContextLength, inheritedInfo.MaxContextLength = setting.MaxContextLength, setting.MaxContextLength
+	}
+	inherited := inventoryMetadataForModel(&inheritedInfo)
+	for _, item := range []*inventoryMetadata{metadata, inherited} {
+		item.CodexInstructions, item.CodexInstructionsSource = "", ""
+	}
 	for i := range *s {
 		known := &(*s)[i]
-		if known.Channel == cred.Channel && known.UpstreamID == upstreamID && reflect.DeepEqual(known.Metadata, metadata) {
+		if known.Channel == cred.Channel && known.UpstreamID == upstreamID && reflect.DeepEqual(known.Metadata, metadata) && reflect.DeepEqual(known.Inherited, inherited) {
 			known.CredentialIDs = append(known.CredentialIDs, cred.ID)
 			return
 		}
@@ -128,6 +142,7 @@ func (s *metadataSourceSet) add(cred inventoryCredential, upstreamID string, inf
 		UpstreamID:    upstreamID,
 		CredentialIDs: []string{cred.ID},
 		Metadata:      metadata,
+		Inherited:     inherited,
 	})
 }
 
@@ -265,10 +280,7 @@ func (h *Handler) GetModelsInventory(c *gin.Context) {
 			}
 		}
 
-		channel := coreauth.OAuthModelAliasChannel(provider, authKind)
-		if channel == "" {
-			channel = provider
-		}
+		channel := coreauth.CredentialChannel(provider, authKind)
 		if authKind != "apikey" && channel != "" {
 			channels[channel] = true
 		}
@@ -322,7 +334,7 @@ func (h *Handler) GetModelsInventory(c *gin.Context) {
 		}
 
 		if hasSnap {
-			cred.Models = buildCredentialInventoryModels(cred, snap, auth, effectiveAliases, cfgSnapshot.ForceModelPrefix, nowUTC, accumulators, ensureAccumulator)
+			cred.Models = buildCredentialInventoryModels(cred, snap, auth, effectiveAliases, cfgSnapshot, nowUTC, accumulators, ensureAccumulator)
 		}
 
 		credentials = append(credentials, cred)
@@ -388,7 +400,13 @@ func (h *Handler) GetModelsInventory(c *gin.Context) {
 			entry.Defaults.CodexInstructionsSource = defaultCodexSource
 		}
 
-		override, _, hasOverride := cfgSnapshot.Models.LookupModelOverride(id, entry.MetadataModelID)
+		route := registry.ModelInfo{ID: id, MetadataModelID: entry.MetadataModelID}
+		if acc.activeInfo != nil {
+			route.UnprefixedID = acc.activeInfo.UnprefixedID
+		} else if acc.candidateInfo != nil {
+			route.UnprefixedID = acc.candidateInfo.UnprefixedID
+		}
+		override, _, hasOverride := cfgSnapshot.Models.LookupModelOverride(id, route.UnprefixedID, entry.MetadataModelID)
 		if hasOverride {
 			copyOverride := override
 			entry.Override = &copyOverride
@@ -398,10 +416,19 @@ func (h *Handler) GetModelsInventory(c *gin.Context) {
 		// Compute effective metadata by applying configured overrides onto defaultInfo
 		// (or synthesizing a base info if only overrides exist).
 		var effectiveBase *registry.ModelInfo
-		if defaultInfo != nil {
-			effectiveBase = cfgSnapshot.Models.ApplyModelOverrides([]*registry.ModelInfo{defaultInfo})[0]
-		} else if hasOverride {
-			effectiveBase = cfgSnapshot.Models.ApplyModelOverrides([]*registry.ModelInfo{{ID: id, MetadataModelID: entry.MetadataModelID}})[0]
+		if defaultInfo != nil || hasOverride {
+			base := route
+			if defaultInfo != nil {
+				// The defaults can come from the upstream model, but the override is for this name.
+				base = *defaultInfo
+				base.ID, base.UnprefixedID, base.MetadataModelID = route.ID, route.UnprefixedID, route.MetadataModelID
+			}
+			effectiveBase = cfgSnapshot.Models.ApplyModelOverrides([]*registry.ModelInfo{&base})[0]
+		}
+		if len(override.Channels) > 0 {
+			if public := reg.GetModelInfo(id, ""); public != nil {
+				effectiveBase = public
+			}
 		}
 		if effectiveBase != nil {
 			entry.Effective = inventoryMetadataForModel(effectiveBase)
@@ -536,7 +563,7 @@ func buildCredentialInventoryModels(
 	snap registry.ClientInventorySnapshot,
 	auth *coreauth.Auth,
 	aliases []config.OAuthModelAlias,
-	forceModelPrefix bool,
+	cfg *config.Config,
 	nowUTC time.Time,
 	accumulators map[string]*catalogModelAccumulator,
 	ensureAccumulator func(id, metadataID string) *catalogModelAccumulator,
@@ -609,7 +636,7 @@ func buildCredentialInventoryModels(
 		if reported == nil {
 			reported = m
 		}
-		acc.activeSources.add(cred, upstreamID, reported)
+		acc.activeSources.add(cfg, cred, upstreamID, m, reported)
 		if kind == "alias" || kind == "fork" {
 			acc.hasAlias = true
 		} else {
@@ -633,7 +660,7 @@ func buildCredentialInventoryModels(
 		if _, isActiveDirect := activePublicIDs[cand.ID]; isActiveDirect {
 			continue
 		}
-		if forceModelPrefix && prefix != "" {
+		if cfg.ForceModelPrefix && prefix != "" {
 			if _, hasPrefixed := activePublicIDs[prefix+"/"+cand.ID]; hasPrefixed {
 				continue
 			}
@@ -675,7 +702,7 @@ func buildCredentialInventoryModels(
 			acc.candidateInfo = cand
 		}
 		acc.totalCreds[cred.ID] = struct{}{}
-		acc.idleSources.add(cred, cand.ID, cand)
+		acc.idleSources.add(cfg, cred, cand.ID, cand, cand)
 		if reason != "replaced_by_alias" {
 			acc.excludedCreds[cred.ID] = struct{}{}
 		}
@@ -1069,5 +1096,13 @@ func overrideFields(value registry.ModelOverride) []string {
 	if value.CodexInstructions != nil {
 		fields = append(fields, "codex-instructions")
 	}
+	for _, edits := range value.Channels {
+		for _, field := range overrideFields(registry.ModelOverride{CapabilityOverride: edits}) {
+			if !containsString(fields, field) {
+				fields = append(fields, field)
+			}
+		}
+	}
+	sort.Strings(fields)
 	return fields
 }

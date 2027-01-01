@@ -628,6 +628,15 @@ func OAuthModelAliasChannel(provider, authKind string) string {
 	}
 }
 
+// CredentialChannel names the channel of any credential. API keys, which have no OAuth channel,
+// use their provider.
+func CredentialChannel(provider, authKind string) string {
+	if channel := OAuthModelAliasChannel(provider, authKind); channel != "" {
+		return channel
+	}
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
 func normalizeOAuthModelAliasAuthKind(authKind string) string {
 	authKind = strings.ToLower(strings.TrimSpace(authKind))
 	switch authKind {

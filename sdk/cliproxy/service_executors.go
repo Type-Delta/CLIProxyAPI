@@ -809,8 +809,8 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 		return true, s.unregisterModelsForAuthFenced(activeAuth, publicationFence)
 	}
 	if len(models) > 0 {
-		models = applyOAuthSettingsForAuth(cfg, providerKey, activeAuthKind, models)
-		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, applyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
+		models = applyModelPrefixes(models, activeAuth.Prefix, cfg != nil && cfg.ForceModelPrefix)
+		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, applyModelMetadataSettings(cfg, providerKey, activeAuthKind, models), candidates)
 	}
 	if len(candidates) > 0 {
 		return true, s.registerResolvedModelsWithCandidatesForAuthFenced(activeAuth, publicationFence, providerKey, nil, candidates)

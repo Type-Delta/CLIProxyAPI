@@ -29,6 +29,12 @@ models:
   #     max-context-length: 256000
   #     web-search: true
   #     codex-instructions: "You are a customized Codex assistant."
+  #     # Limits, thinking, modalities and web search can also differ by channel. These win over
+  #     # the values above and over oauth settings, for requests that the channel serves.
+  #     # Listings then show the smallest limits and the modalities that all channels share.
+  #     channels:
+  #       copilot:
+  #         max-context-length: 128000
 
 # Listener, TLS, network discovery, and server operation.
 server:

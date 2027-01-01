@@ -5,6 +5,7 @@ import (
 
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
 func TestApplyOAuthSettings_MaxContextLength(t *testing.T) {
@@ -162,5 +163,61 @@ func TestApplyOAuthSettings_SkipsAPIKey(t *testing.T) {
 	}
 	if out[0].MaxContextLength != 1048576 || out[0].ContextLength != 1048576 {
 		t.Errorf("API-key model was modified by OAuthSettings: MaxContextLength = %d, ContextLength = %d; want 1048576", out[0].MaxContextLength, out[0].ContextLength)
+	}
+}
+
+func TestApplyModelMetadataSettingsPrefersTheMostSpecificValue(t *testing.T) {
+	all, own := 100, 300
+	cfg := &config.Config{OAuthSettings: map[string][]config.OAuthModelSetting{
+		"codex": {{Name: "m", MaxContextLength: 200}},
+		"xai":   {{Name: "m", MaxContextLength: 200}},
+	}}
+	cfg.Models.Overrides = map[string]registry.ModelOverride{"m": {
+		CapabilityOverride: registry.CapabilityOverride{MaxContextLength: &all},
+		Channels: map[string]registry.CapabilityOverride{
+			"codex": {MaxContextLength: &own}, "openai-compatible-lab": {MaxContextLength: &own},
+		},
+	}}
+	for _, tc := range []struct {
+		provider, authKind string
+		want               int
+	}{
+		{"codex", "oauth", 300},
+		{"xai", "oauth", 200},
+		{"claude", "oauth", 100},
+		{"openai-compatible-lab", "apikey", 300},
+	} {
+		got := applyModelMetadataSettings(cfg, tc.provider, tc.authKind, []*ModelInfo{{ID: "m", ContextLength: 1}})
+		if got[0].MaxContextLength != tc.want {
+			t.Errorf("%s: context = %d, want %d", tc.provider, got[0].MaxContextLength, tc.want)
+		}
+	}
+}
+
+func TestApplyModelMetadataSettingsMatchesPrefixedNames(t *testing.T) {
+	limit := func(value int) registry.ModelOverride {
+		return registry.ModelOverride{CapabilityOverride: registry.CapabilityOverride{MaxContextLength: &value}}
+	}
+	cfg := &config.Config{OAuthSettings: map[string][]config.OAuthModelSetting{
+		"codex": {{Name: "other", Alias: "limited", MaxContextLength: 90}},
+	}}
+	cfg.Models.Overrides = map[string]registry.ModelOverride{"m": limit(10), "team/m": limit(20), "fast": limit(30)}
+	models := []*ModelInfo{{ID: "m"}, {ID: "fast", MetadataModelID: "m"}, {ID: "slow", MetadataModelID: "m"}, {ID: "limited", MetadataModelID: "other"}}
+	want := map[string]int{
+		"m": 10, "team/m": 20,
+		"fast": 30, "team/fast": 30,
+		"slow": 10, "team/slow": 10,
+		"limited": 90, "team/limited": 90,
+	}
+	for _, force := range []bool{false, true} {
+		got := applyModelMetadataSettings(cfg, "codex", "oauth", applyModelPrefixes(models, "team", force))
+		if force && len(got) != 4 || !force && len(got) != 8 {
+			t.Fatalf("force=%v published %d models", force, len(got))
+		}
+		for _, model := range got {
+			if model.MaxContextLength != want[model.ID] {
+				t.Errorf("force=%v %s: context = %d, want %d", force, model.ID, model.MaxContextLength, want[model.ID])
+			}
+		}
 	}
 }

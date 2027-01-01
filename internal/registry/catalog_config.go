@@ -20,19 +20,41 @@ type ThinkingSupportOverride struct {
 	Levels         *[]string `yaml:"levels,omitempty" json:"levels,omitempty"`
 }
 
-// ModelOverride is a sparse per-model catalog override. Nil fields inherit the
-// live catalog value, allowing individual keys to be removed without replacing
-// the rest of a model definition.
-type ModelOverride struct {
-	DisplayName         *string                  `yaml:"display-name,omitempty" json:"display-name,omitempty"`
-	Description         *string                  `yaml:"description,omitempty" json:"description,omitempty"`
+// CapabilityOverride holds the sparse metadata edits that channels can disagree on.
+// Nil fields inherit the next level below.
+type CapabilityOverride struct {
 	MaxContextLength    *int                     `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
 	MaxCompletionTokens *int                     `yaml:"max-completion-tokens,omitempty" json:"max-completion-tokens,omitempty"`
 	Thinking            *ThinkingSupportOverride `yaml:"thinking,omitempty" json:"thinking,omitempty"`
 	InputModalities     *[]string                `yaml:"input-modalities,omitempty" json:"input-modalities,omitempty"`
 	OutputModalities    *[]string                `yaml:"output-modalities,omitempty" json:"output-modalities,omitempty"`
 	WebSearch           *bool                    `yaml:"web-search,omitempty" json:"web-search,omitempty"`
-	CodexInstructions   *string                  `yaml:"codex-instructions,omitempty" json:"codex-instructions,omitempty"`
+}
+
+// ModelOverride is a sparse per-model catalog override. Nil fields inherit the
+// live catalog value, allowing individual keys to be removed without replacing
+// the rest of a model definition.
+type ModelOverride struct {
+	DisplayName        *string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
+	Description        *string `yaml:"description,omitempty" json:"description,omitempty"`
+	CapabilityOverride `yaml:",inline"`
+	CodexInstructions  *string `yaml:"codex-instructions,omitempty" json:"codex-instructions,omitempty"`
+	// Channels holds edits for one channel each. They win over the fields above.
+	Channels map[string]CapabilityOverride `yaml:"channels,omitempty" json:"channels,omitempty"`
+}
+
+// ForChannel returns the edits for one channel, matching its name without regard to case.
+func (o ModelOverride) ForChannel(channel string) (CapabilityOverride, bool) {
+	channel = strings.TrimSpace(channel)
+	if override, ok := o.Channels[channel]; ok {
+		return override, true
+	}
+	for name, override := range o.Channels {
+		if strings.EqualFold(strings.TrimSpace(name), channel) {
+			return override, true
+		}
+	}
+	return CapabilityOverride{}, false
 }
 
 // CatalogSources overrides the source of each model catalog independently.
@@ -69,7 +91,8 @@ func (m CatalogSources) LookupModelOverride(candidates ...string) (ModelOverride
 }
 
 // ApplyModelOverrides clones model metadata and applies the matching sparse
-// override. Matching checks the public ID first, then catalog and source IDs.
+// override. Matching checks the public ID first, then the same ID without its auth
+// prefix, then catalog and source IDs.
 func (m CatalogSources) ApplyModelOverrides(models []*ModelInfo) []*ModelInfo {
 	if len(models) == 0 || len(m.Overrides) == 0 {
 		return models
@@ -79,7 +102,7 @@ func (m CatalogSources) ApplyModelOverrides(models []*ModelInfo) []*ModelInfo {
 		if model == nil {
 			continue
 		}
-		override, _, found := m.LookupModelOverride(model.ID, model.MetadataModelID, model.SourceModelID)
+		override, _, found := m.LookupModelOverride(model.ID, model.UnprefixedID, model.MetadataModelID, model.SourceModelID)
 		if !found {
 			out = append(out, model)
 			continue
@@ -91,37 +114,65 @@ func (m CatalogSources) ApplyModelOverrides(models []*ModelInfo) []*ModelInfo {
 		if override.Description != nil {
 			clone.Description = *override.Description
 		}
-		if override.MaxContextLength != nil {
-			clone.ContextLength, clone.MaxContextLength = *override.MaxContextLength, *override.MaxContextLength
-		}
-		if override.MaxCompletionTokens != nil {
-			clone.MaxCompletionTokens, clone.OutputTokenLimit = *override.MaxCompletionTokens, *override.MaxCompletionTokens
-		}
-		if override.Thinking != nil {
-			clone.Thinking = mergeThinkingSupport(clone.Thinking, override.Thinking)
-			clone.ExplicitThinking = true
-		}
-		if override.InputModalities != nil {
-			clone.SupportedInputModalities = append([]string(nil), (*override.InputModalities)...)
-			clone.ExplicitInputModalities = true
-		}
-		if override.OutputModalities != nil {
-			clone.SupportedOutputModalities = append([]string(nil), (*override.OutputModalities)...)
-		}
-		if override.WebSearch != nil {
-			clone.SupportsWebSearch = *override.WebSearch
-			if clone.NativeCapabilities == nil {
-				clone.NativeCapabilities = &NativeCapabilities{}
-			}
-			value := *override.WebSearch
-			clone.NativeCapabilities.WebSearch = &value
-		}
+		override.applyTo(clone)
 		if override.CodexInstructions != nil {
 			clone.CodexInstructions, clone.CodexInstructionsSource = *override.CodexInstructions, "override"
 		}
 		out = append(out, clone)
 	}
 	return out
+}
+
+// ApplyChannelOverrides applies the edits for one channel to models that it serves. Call it after
+// every wider setting, so that the most specific value wins.
+func (m CatalogSources) ApplyChannelOverrides(channel string, models []*ModelInfo) []*ModelInfo {
+	if len(models) == 0 || len(m.Overrides) == 0 {
+		return models
+	}
+	out := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model == nil {
+			continue
+		}
+		override, _, found := m.LookupModelOverride(model.ID, model.UnprefixedID, model.MetadataModelID, model.SourceModelID)
+		if found && len(override.Channels) > 0 {
+			model = cloneModelInfo(model)
+			model.ChannelOverridden = true
+			if edits, ok := override.ForChannel(channel); ok {
+				edits.applyTo(model)
+			}
+		}
+		out = append(out, model)
+	}
+	return out
+}
+
+func (o CapabilityOverride) applyTo(model *ModelInfo) {
+	if o.MaxContextLength != nil {
+		model.ContextLength, model.MaxContextLength = *o.MaxContextLength, *o.MaxContextLength
+	}
+	if o.MaxCompletionTokens != nil {
+		model.MaxCompletionTokens, model.OutputTokenLimit = *o.MaxCompletionTokens, *o.MaxCompletionTokens
+	}
+	if o.Thinking != nil {
+		model.Thinking = mergeThinkingSupport(model.Thinking, o.Thinking)
+		model.ExplicitThinking = true
+	}
+	if o.InputModalities != nil {
+		model.SupportedInputModalities = append([]string(nil), (*o.InputModalities)...)
+		model.ExplicitInputModalities = true
+	}
+	if o.OutputModalities != nil {
+		model.SupportedOutputModalities = append([]string(nil), (*o.OutputModalities)...)
+	}
+	if o.WebSearch != nil {
+		model.SupportsWebSearch = *o.WebSearch
+		if model.NativeCapabilities == nil {
+			model.NativeCapabilities = &NativeCapabilities{}
+		}
+		value := *o.WebSearch
+		model.NativeCapabilities.WebSearch = &value
+	}
 }
 
 func mergeThinkingSupport(base *ThinkingSupport, override *ThinkingSupportOverride) *ThinkingSupport {
@@ -173,12 +224,27 @@ func (m CatalogSources) Validate() error {
 		if strings.TrimSpace(id) == "" {
 			return fmt.Errorf("models.overrides contains an empty model id")
 		}
-		if override.MaxContextLength != nil && *override.MaxContextLength < 0 {
-			return fmt.Errorf("models.overrides.%s.max-context-length must be non-negative", id)
+		if errLimits := override.validate("models.overrides." + id); errLimits != nil {
+			return errLimits
 		}
-		if override.MaxCompletionTokens != nil && *override.MaxCompletionTokens < 0 {
-			return fmt.Errorf("models.overrides.%s.max-completion-tokens must be non-negative", id)
+		for channel, edits := range override.Channels {
+			if strings.TrimSpace(channel) == "" {
+				return fmt.Errorf("models.overrides.%s.channels contains an empty channel", id)
+			}
+			if errLimits := edits.validate("models.overrides." + id + ".channels." + channel); errLimits != nil {
+				return errLimits
+			}
 		}
+	}
+	return nil
+}
+
+func (o CapabilityOverride) validate(path string) error {
+	if o.MaxContextLength != nil && *o.MaxContextLength < 0 {
+		return fmt.Errorf("%s.max-context-length must be non-negative", path)
+	}
+	if o.MaxCompletionTokens != nil && *o.MaxCompletionTokens < 0 {
+		return fmt.Errorf("%s.max-completion-tokens must be non-negative", path)
 	}
 	return nil
 }

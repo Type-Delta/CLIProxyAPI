@@ -1,6 +1,7 @@
 package cliproxy
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -282,14 +283,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 				if len(ms) > 0 {
 					ms = s.appendPluginModels(providerKey, ms, nil)
 					candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
-					overridden := cfg.Models.ApplyModelOverrides(ms)
-					published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
+					published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelMetadataSettings(cfg, a.Provider, authKind, candidates), candidates)
 				} else {
 					ms = s.appendPluginModels(providerKey, nil, nil)
 					if len(ms) > 0 {
 						candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
-						overridden := cfg.Models.ApplyModelOverrides(ms)
-						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
+						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelMetadataSettings(cfg, a.Provider, authKind, candidates), candidates)
 					} else {
 						published = s.unregisterModelsForAuthFenced(a, fence)
 					}
@@ -315,14 +314,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 					if len(ms) > 0 {
 						ms = s.appendPluginModels(providerKey, ms, nil)
 						candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
-						overridden := cfg.Models.ApplyModelOverrides(ms)
-						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
+						published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelMetadataSettings(cfg, a.Provider, authKind, candidates), candidates)
 					} else {
 						ms = s.appendPluginModels(providerKey, nil, nil)
 						if len(ms) > 0 {
 							candidates := applyModelPrefixes(ms, a.Prefix, cfg.ForceModelPrefix)
-							overridden := cfg.Models.ApplyModelOverrides(ms)
-							published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelPrefixes(overridden, a.Prefix, cfg.ForceModelPrefix), candidates)
+							published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, providerKey, applyModelMetadataSettings(cfg, a.Provider, authKind, candidates), candidates)
 						} else {
 							published = s.unregisterModelsForAuthFenced(a, fence)
 						}
@@ -338,7 +335,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			if isCompatAuth {
 				models = s.appendPluginModels(providerKey, nil, nil)
 				if len(models) > 0 {
-					published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelPrefixes(models, a.Prefix, cfg.ForceModelPrefix))
+					published = s.registerResolvedModelsForAuthFenced(a, fence, providerKey, applyModelMetadataSettings(cfg, a.Provider, authKind, applyModelPrefixes(models, a.Prefix, cfg.ForceModelPrefix)))
 				} else {
 					// No matching provider found or models removed entirely; drop any prior registration.
 					published = s.unregisterModelsForAuthFenced(a, fence)
@@ -368,13 +365,8 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 	}
 	models = appendDistinctModels(models, applyExcludedModels(staticModels, excluded))
 	if len(models) > 0 {
-		if cfg != nil {
-			// Apply sparse catalog overrides after aliasing so overrides keyed by either
-			// public ID or source/catalog ID take effect, then let explicit OAuth settings win.
-			models = cfg.Models.ApplyModelOverrides(models)
-		}
-		models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
-		published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, key, applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix), candidates)
+		models = applyModelPrefixes(models, a.Prefix, cfg != nil && cfg.ForceModelPrefix)
+		published = s.registerResolvedModelsWithCandidatesForAuthFenced(a, fence, key, applyModelMetadataSettings(cfg, a.Provider, authKind, models), candidates)
 		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
 			s.asyncProbeAntigravityCapabilities(ctx, a, key)
 		}
@@ -765,6 +757,7 @@ func applyModelPrefixes(models []*ModelInfo, prefix string, forceModelPrefix boo
 		}
 		clone := cloneModelInfoForCatalogRoute(model)
 		clone.ID = prefixedID
+		clone.UnprefixedID = baseID
 		if clone.MetadataModelID == "" {
 			clone.MetadataModelID = baseID
 		}
@@ -1225,6 +1218,19 @@ func applyOAuthSettings(cfg *config.Config, provider, authKind string, models []
 	return applyOAuthSettingsForAuth(cfg, provider, authKind, models)
 }
 
+// applyModelMetadataSettings applies the configured metadata of models that a credential serves,
+// from the widest to the most specific: model overrides, OAuth channel settings, channel overrides.
+// It runs after aliasing and prefixing, so that overrides match the public ID, with or without
+// its prefix, or the source and catalog IDs.
+func applyModelMetadataSettings(cfg *config.Config, provider, authKind string, models []*ModelInfo) []*ModelInfo {
+	if cfg == nil {
+		return models
+	}
+	models = cfg.Models.ApplyModelOverrides(models)
+	models = applyOAuthSettingsForAuth(cfg, provider, authKind, models)
+	return cfg.Models.ApplyChannelOverrides(coreauth.CredentialChannel(provider, authKind), models)
+}
+
 func applyOAuthSettingsForAuth(cfg *config.Config, provider, authKind string, models []*ModelInfo) []*ModelInfo {
 	if len(models) == 0 {
 		return models
@@ -1256,7 +1262,7 @@ func applyOAuthSettingEntries(settings []config.OAuthModelSetting, models []*Mod
 		if model == nil {
 			continue
 		}
-		setting := config.ResolveOAuthModelSetting(settings, model.ID, model.MetadataModelID, model.Name, model.SourceModelID)
+		setting := config.ResolveOAuthModelSetting(settings, cmp.Or(model.UnprefixedID, model.ID), model.MetadataModelID, model.Name, model.SourceModelID)
 		if setting != nil && setting.MaxContextLength > 0 {
 			clone := *model
 			clone.ContextLength = setting.MaxContextLength

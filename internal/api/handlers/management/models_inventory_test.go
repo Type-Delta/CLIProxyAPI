@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -268,7 +269,13 @@ func TestGetModelsInventoryReportsMetadataPerChannel(t *testing.T) {
 		{ID: "src-idle", ContextLength: 4000},
 	})
 
-	h := NewHandlerWithoutConfigFilePath(&config.Config{}, manager)
+	output, own := 500, 700
+	cfg := &config.Config{OAuthSettings: map[string][]config.OAuthModelSetting{"codex": {{Name: "src-model-upstream", MaxContextLength: 1500}}}}
+	cfg.Models.Overrides = map[string]registry.ModelOverride{"src-model": {
+		CapabilityOverride: registry.CapabilityOverride{MaxCompletionTokens: &output},
+		Channels:           map[string]registry.CapabilityOverride{"claude": {MaxContextLength: &own}},
+	}}
+	h := NewHandlerWithoutConfigFilePath(cfg, manager)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/models/inventory", nil)
@@ -293,8 +300,74 @@ func TestGetModelsInventoryReportsMetadataPerChannel(t *testing.T) {
 		len(got[1].Metadata.InputModalities) != 2 || got[1].Metadata.CodexInstructions != "" {
 		t.Fatalf("codex source = %+v %+v", got[1], got[1].Metadata)
 	}
+	// What a channel inherits includes everything but its own override.
+	if in := got[0].Inherited; in.MaxContextLength != 1000 || in.MaxCompletionTokens != 500 {
+		t.Fatalf("claude inherits %+v", in)
+	}
+	if in := got[1].Inherited; in.MaxContextLength != 1500 || in.MaxCompletionTokens != 500 {
+		t.Fatalf("codex inherits %+v", in)
+	}
+	for _, model := range resp.CatalogModels {
+		if model.ID == "src-model" && (strings.Join(model.EditedFields, ",") != "max-completion-tokens,max-context-length" ||
+			*model.Override.Channels["claude"].MaxContextLength != own) {
+			t.Fatalf("override = %+v, edited = %v", model.Override, model.EditedFields)
+		}
+	}
 	// Nobody serves this one, so the credential that lists it is the only source there is.
 	if idle := sources["src-idle"]; len(idle) != 1 || idle[0].Metadata.MaxContextLength != 4000 {
 		t.Fatalf("idle sources = %+v", idle)
+	}
+}
+
+func TestGetModelsInventoryAppliesOverridesUnderThePublicName(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const upstream = "claude-haiku-5-5"
+	limits := map[string]int{"team/" + upstream: 4321, "inv-fast": 1234}
+	cfg := &config.Config{}
+	cfg.Models.Overrides = map[string]registry.ModelOverride{}
+	for id, limit := range limits {
+		cfg.Models.Overrides[id] = registry.ModelOverride{CapabilityOverride: registry.CapabilityOverride{MaxContextLength: &limit}}
+	}
+	limits["team/inv-fast"] = limits["inv-fast"]
+
+	manager := coreauth.NewManager(nil, nil, nil)
+	if _, err := manager.Register(context.Background(), &coreauth.Auth{ID: "named", Provider: "claude", Prefix: "team", Attributes: map[string]string{"auth_kind": "oauth"}}); err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.GetGlobalRegistry()
+	t.Cleanup(func() { reg.UnregisterClient("named") })
+	if _, ok := reg.ReplaceClientModelsWithCandidates("named", "claude", reg.ClientRegistrationEpoch("named"), []*registry.ModelInfo{
+		{ID: upstream},
+		{ID: "team/" + upstream, UnprefixedID: upstream, MetadataModelID: upstream},
+		{ID: "inv-fast", OAuthAlias: "inv-fast", OAuthAliasSource: upstream, MetadataModelID: upstream},
+		{ID: "team/inv-fast", UnprefixedID: "inv-fast", OAuthAlias: "inv-fast", OAuthAliasSource: upstream, MetadataModelID: upstream},
+	}, []*registry.ModelInfo{{ID: upstream, ContextLength: 9000}}); !ok {
+		t.Fatal("register models")
+	}
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/v8/management/models/inventory", nil)
+	NewHandlerWithoutConfigFilePath(cfg, manager).GetModelsInventory(c)
+	var resp inventoryResponsePayload
+	if err := json.Unmarshal(recorder.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, model := range resp.CatalogModels {
+		want, edited := limits[model.ID]
+		if model.ID == upstream && (model.Override != nil || model.Effective.MaxContextLength != model.Defaults.MaxContextLength) {
+			t.Errorf("%s took the override of another name: %+v", model.ID, model.Effective)
+		}
+		if !edited {
+			continue
+		}
+		seen++
+		if model.Override == nil || model.Effective.MaxContextLength != want || model.MetadataSources[0].Inherited.MaxContextLength != want {
+			t.Errorf("%s: override %+v, effective %+v, sources %+v", model.ID, model.Override, model.Effective, model.MetadataSources)
+		}
+	}
+	if seen != len(limits) {
+		t.Errorf("found %d of %d models", seen, len(limits))
 	}
 }

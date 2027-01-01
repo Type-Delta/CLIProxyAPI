@@ -4449,14 +4449,34 @@ Channels can report different metadata for the same public model. `defaults` hol
 answer, so each catalog model also has `metadata_sources`: the distinct answers by
 channel and upstream model, with the credentials that share them, taken before overrides.
 Credentials that do not serve the model count only when none does. Codex instructions are
-left out because they belong to the model.
+left out because they belong to the model. `inherited` is what a channel uses unless it has an
+override of its own.
+
+`models.overrides.<model>.channels.<channel>` holds limits, thinking, modalities and web search
+for one channel. The most specific value wins: channel override, then OAuth channel `settings`,
+then model override, then what the channel reports. Requests use the values of the provider that
+serves them. Listings have one entry per model, so a model with channel overrides is listed with
+the smallest limits and shared modalities of its providers, instead of the values of the
+credential that registered last. Models without channel overrides are listed as before. Overrides
+now also reach models that plugins supply.
+
+An override is found by the public name, then by that name without its auth prefix
+(`ModelInfo.UnprefixedID`), then by the catalog and source names. Settings are applied after
+prefixes, so `team/model` can differ from `model`, and otherwise uses its values. Capability checks
+of a request look up the upstream name, so an override for a prefixed name or an alias changes what
+clients are told, not those checks.
 
 **Implementation evidence:** `internal/registry/catalog_config.go`,
+`internal/registry/model_registry.go` (`publicInfo`),
+`sdk/cliproxy/service_models.go` (`applyModelMetadataSettings`),
 `internal/runtime/executor/helps/payload_system_prompts.go`,
 `internal/api/handlers/management/models_inventory.go`, and related tests.
 
 **Recorded validation:** On 2027-01-01, the inventory handler tests passed, and a local
 server with two OpenAI-compatible providers behind one public model reported both answers
-before and after an override.
+before and after an override. With a channel override on one of them, `/v1/models` listed the
+smaller context window, and the shared value again once the override was removed. With a credential
+prefix, overrides for the prefixed name, the plain name and an alias each showed their own context
+window in `/v1/models` and the inventory.
 
 **Last updated:** 2027-01-01

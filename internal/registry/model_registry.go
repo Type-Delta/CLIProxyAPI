@@ -50,6 +50,8 @@ type ModelInfo struct {
 	OAuthAlias string `json:"-"`
 	// OAuthAliasSource is the exact published source of that alias, including any suffix.
 	OAuthAliasSource string `json:"-"`
+	// UnprefixedID is the public ID that an auth prefix was added to. It is empty without a prefix.
+	UnprefixedID string `json:"-"`
 	// ExplicitThinking indicates thinking/reasoning configuration was explicitly configured for this model.
 	ExplicitThinking bool `json:"-"`
 	// ExplicitInputModalities indicates input modalities were explicitly configured for this model.
@@ -125,6 +127,10 @@ type ModelInfo struct {
 	// IsCompat enables compatibility handling for this configured API-key model.
 	// It is internal metadata and is not exposed in model listings.
 	IsCompat bool `json:"-"`
+
+	// ChannelOverridden reports that models.overrides has values for single channels of this
+	// model. Listings then describe what all of its providers support.
+	ChannelOverridden bool `json:"-"`
 }
 
 // IsAntigravityEffortRoute reports a combined effort ID such as gemini-4-neon-high
@@ -211,6 +217,54 @@ type ModelRegistration struct {
 	// SuspendedClientDeadlines records optional expiry deadlines for suspended clients.
 	// Clients without an entry (or with a zero deadline) stay suspended until resumed.
 	SuspendedClientDeadlines map[string]time.Time
+}
+
+// publicInfo returns the metadata that clients see for a model whoever serves it. Info belongs to
+// the client that registered last. That is arbitrary once channels have values of their own, so
+// the smallest limits and the shared modalities of all providers are used instead.
+func (reg *ModelRegistration) publicInfo() *ModelInfo {
+	info := cloneModelInfo(reg.Info)
+	if info == nil || !info.ChannelOverridden {
+		return info
+	}
+	for _, other := range reg.InfoByProvider {
+		if other == nil {
+			continue
+		}
+		info.ContextLength = smallerLimit(info.ContextLength, other.ContextLength)
+		// An explicit context window replaces the one of a client template, so it has to respect
+		// providers that only report theirs.
+		if info.MaxContextLength > 0 || other.MaxContextLength > 0 {
+			info.MaxContextLength = smallerLimit(smallerLimit(info.MaxContextLength, other.MaxContextLength), info.ContextLength)
+		}
+		info.InputTokenLimit = smallerLimit(info.InputTokenLimit, other.InputTokenLimit)
+		info.OutputTokenLimit = smallerLimit(info.OutputTokenLimit, other.OutputTokenLimit)
+		info.MaxCompletionTokens = smallerLimit(info.MaxCompletionTokens, other.MaxCompletionTokens)
+		info.SupportedInputModalities = sharedModalities(info.SupportedInputModalities, other.SupportedInputModalities)
+		info.SupportedOutputModalities = sharedModalities(info.SupportedOutputModalities, other.SupportedOutputModalities)
+	}
+	return info
+}
+
+// smallerLimit ignores limits that are not known.
+func smallerLimit(a, b int) int {
+	if a <= 0 || (b > 0 && b < a) {
+		return b
+	}
+	return a
+}
+
+// sharedModalities ignores providers that report none.
+func sharedModalities(a, b []string) []string {
+	if len(a) == 0 {
+		return append([]string(nil), b...)
+	}
+	if len(b) == 0 {
+		return a
+	}
+	return slices.DeleteFunc(a, func(item string) bool {
+		return !slices.ContainsFunc(b, func(other string) bool { return strings.EqualFold(item, other) })
+	})
 }
 
 // ModelRegistryHook provides optional callbacks for external integrations to track model list changes.
@@ -1886,7 +1940,7 @@ func (r *ModelRegistry) GetAvailableModelInfos() []*ModelInfo {
 		if !available || registration == nil || registration.Info == nil {
 			continue
 		}
-		result = append(result, cloneModelInfo(registration.Info))
+		result = append(result, registration.publicInfo())
 	}
 	sort.Slice(result, func(i, j int) bool {
 		return strings.TrimSpace(result[i].ID) < strings.TrimSpace(result[j].ID)
@@ -1918,7 +1972,7 @@ func (r *ModelRegistry) GetAvailableModelCatalog() []AvailableModelCatalogEntry 
 			continue
 		}
 		result = append(result, AvailableModelCatalogEntry{
-			Info:      cloneModelInfo(registration.Info),
+			Info:      registration.publicInfo(),
 			Providers: r.availableProvidersForRegistrationLocked(registration, now),
 		})
 	}
@@ -2091,7 +2145,7 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 			continue
 		}
 
-		model := r.convertModelToMap(registration.Info, handlerType)
+		model := r.convertModelToMap(registration.publicInfo(), handlerType)
 		if model != nil {
 			models = append(models, model)
 		}
@@ -2406,8 +2460,8 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 			}
 			return nil
 		}
-		// Fallback to global info (last registered) when provider is unspecified.
-		return cloneModelInfo(reg.Info)
+		// Without a provider, answer for all of them.
+		return reg.publicInfo()
 	}
 	return nil
 }
