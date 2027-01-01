@@ -17,7 +17,7 @@ import (
 
 const (
 	incidentStateName   = "incidents"
-	incidentRuleVersion = 3
+	incidentRuleVersion = 4
 	incidentBucketWidth = 5 * time.Minute
 	// Read a day per query and give late usage events time to arrive.
 	incidentScanLimit = 24 * time.Hour
@@ -225,24 +225,31 @@ func (r *IncidentRecorder) scanDay(ctx context.Context) (done bool, err error) {
 }
 
 // replacedIncidents prepares a rebuild of everything after start: later events go, and the
-// recorded portion of incidents that began before the remaining raw data stays.
-func (r *IncidentRecorder) replacedIncidents(start time.Time) (clipped []Event, remove []string) {
+// recorded portion of incidents that began before the remaining raw data stays. Rejected logins
+// from before they became warnings are corrected, since no scan reaches them again.
+func (r *IncidentRecorder) replacedIncidents(start time.Time) (kept []Event, remove []string) {
 	for _, event := range r.journal.Select(func(event *Event) bool {
 		return event.Origin == OriginAutomatic &&
 			(event.Kind == KindNetwork || event.Kind == KindOverload || event.Kind == KindOutage ||
-				event.Kind == KindAuthRejected || event.Kind == KindServiceDenied) &&
-			(!event.Start.Before(start) || event.Ongoing || event.End != nil && event.End.After(start))
+				event.Kind == KindAuthRejected || event.Kind == KindServiceDenied)
 	}) {
-		if event.Start.Before(start) {
-			event.Ongoing = false
-			event.End = &start
-			event.Stats = nil
-			clipped = append(clipped, event)
-		} else {
+		if !event.Start.Before(start) {
 			remove = append(remove, event.ID)
+			continue
+		}
+		clipped := event.Ongoing || event.End != nil && event.End.After(start)
+		if clipped {
+			event.Ongoing, event.End, event.Stats = false, &start, nil
+		}
+		corrected := event.Kind == KindAuthRejected && event.Severity != SeverityWarning
+		if corrected {
+			event.Severity = SeverityWarning
+		}
+		if clipped || corrected {
+			kept = append(kept, event)
 		}
 	}
-	return clipped, remove
+	return kept, remove
 }
 
 // incidentScan holds the requests of one scan and what the whole scan makes of them.
@@ -401,12 +408,14 @@ func (state *incidentState) scanOverloads(at time.Time, buckets []backend.Failur
 // A single occurrence is enough because CPA immediately cools down or disables the affected credential.
 func (state *incidentState) scanAccessErrors(at time.Time, buckets []backend.FailureBucket, events map[string]Event) {
 	accessKinds := []struct {
-		kind  Kind
-		class string
-		title string
+		kind     Kind
+		severity Severity
+		class    string
+		title    string
 	}{
-		{KindAuthRejected, "provider.auth_rejected", "Authentication rejected"},
-		{KindServiceDenied, "provider.service_denied", "Service denied"},
+		// A rejected login takes one credential out; the others keep serving.
+		{KindAuthRejected, SeverityWarning, "provider.auth_rejected", "Authentication rejected"},
+		{KindServiceDenied, SeverityCritical, "provider.service_denied", "Service denied"},
 	}
 	for _, bucket := range buckets {
 		if bucket.Provider == "" {
@@ -415,12 +424,12 @@ func (state *incidentState) scanAccessErrors(at time.Time, buckets []backend.Fai
 		for _, spec := range accessKinds {
 			sample := bucketSample(at, bucket, []string{spec.class})
 			sample.Providers = []string{bucket.Provider}
-			state.observeImmediate(spec.kind, spec.title, bucket.Provider, sample, events)
+			state.observeImmediate(spec.kind, spec.severity, spec.title, bucket.Provider, sample, events)
 		}
 	}
 }
 
-func (state *incidentState) observeImmediate(kind Kind, title, provider string, sample incidentSample, updated map[string]Event) {
+func (state *incidentState) observeImmediate(kind Kind, severity Severity, title, provider string, sample incidentSample, updated map[string]Event) {
 	if sample.Failed == 0 {
 		return
 	}
@@ -430,7 +439,7 @@ func (state *incidentState) observeImmediate(kind Kind, title, provider string, 
 		track = &incidentTrack{
 			Event: Event{
 				ID: fmt.Sprintf("%s:%d", key, sample.At.Unix()), Kind: kind, Class: ClassProvider,
-				Start: sample.At, Ongoing: true, Precision: PrecisionExact, Severity: SeverityCritical,
+				Start: sample.At, Ongoing: true, Precision: PrecisionExact, Severity: severity,
 				Title: title, Origin: OriginAutomatic, Stats: make(map[string]float64),
 			},
 		}

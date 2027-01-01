@@ -226,10 +226,13 @@ func TestIncidentRuleUpgradeReplacesCoveredAutomaticEvents(t *testing.T) {
 	if err := journal.SaveState(incidentStateName, incidentState{RuleVersion: incidentRuleVersion - 1, ScannedUntil: start.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
+	ended := start.Add(-time.Hour)
 	err := journal.Put(
 		Event{ID: "history", Origin: OriginAutomatic, Kind: KindOverload, Start: start.Add(-time.Hour)},
 		Event{ID: "stale", Origin: OriginAutomatic, Kind: KindOverload, Start: start},
 		Event{ID: "manual", Origin: OriginManual, Kind: KindOverload, Start: start},
+		Event{ID: "old-auth", Origin: OriginAutomatic, Kind: KindAuthRejected, Severity: SeverityCritical, Start: start.Add(-2 * time.Hour), End: &ended, Stats: map[string]float64{"failed": 2}},
+		Event{ID: "old-denied", Origin: OriginAutomatic, Kind: KindServiceDenied, Severity: SeverityCritical, Start: start.Add(-2 * time.Hour), End: &ended},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -239,8 +242,14 @@ func TestIncidentRuleUpgradeReplacesCoveredAutomaticEvents(t *testing.T) {
 	if err := recorder.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := journal.Get("stale"); ok || len(journal.events) != 2 || reader.scans[0][0] != start {
+	if _, ok := journal.Get("stale"); ok || len(journal.events) != 4 || reader.scans[0][0] != start {
 		t.Fatalf("rule upgrade kept or removed the wrong events: %+v, scans %v", journal.events, reader.scans)
+	}
+	// Recorded as critical before rejected logins became warnings, and out of reach of the scan.
+	auth, _ := journal.Get("old-auth")
+	denied, _ := journal.Get("old-denied")
+	if auth.Severity != SeverityWarning || !auth.End.Equal(ended) || auth.Stats["failed"] != 2 || denied.Severity != SeverityCritical {
+		t.Fatalf("old access errors: %+v, %+v", auth, denied)
 	}
 }
 
@@ -306,6 +315,7 @@ func TestIncidentDetectorAccessErrors(t *testing.T) {
 		name     string
 		class    string
 		wantKind Kind
+		severity Severity
 		buckets  []backend.FailureBucket
 		runAt    time.Duration
 		closed   bool
@@ -316,6 +326,7 @@ func TestIncidentDetectorAccessErrors(t *testing.T) {
 			name:     "single auth_rejected triggers immediately",
 			class:    "provider.auth_rejected",
 			wantKind: KindAuthRejected,
+			severity: SeverityWarning,
 			buckets:  []backend.FailureBucket{bucket(0, "antigravity", 1, "provider.auth_rejected", 1)},
 			runAt:    15 * time.Minute,
 			closed:   false,
@@ -325,6 +336,7 @@ func TestIncidentDetectorAccessErrors(t *testing.T) {
 			name:     "service_denied groups repeats and closes after quiet time without unrelated traffic",
 			class:    "provider.service_denied",
 			wantKind: KindServiceDenied,
+			severity: SeverityCritical,
 			buckets: []backend.FailureBucket{
 				bucket(0, "codex", 1, "provider.service_denied", 1),
 				healthy(5, "codex", 50),
@@ -350,8 +362,8 @@ func TestIncidentDetectorAccessErrors(t *testing.T) {
 				if event.Kind != tt.wantKind {
 					t.Fatalf("kind = %s, want %s", event.Kind, tt.wantKind)
 				}
-				if event.Class != ClassProvider || event.Severity != SeverityCritical {
-					t.Fatalf("class=%s severity=%s, want provider/critical", event.Class, event.Severity)
+				if event.Class != ClassProvider || event.Severity != tt.severity {
+					t.Fatalf("class=%s severity=%s, want provider/%s", event.Class, event.Severity, tt.severity)
 				}
 				if event.Ongoing == tt.closed {
 					t.Fatalf("ongoing=%v, want closed=%v", event.Ongoing, tt.closed)

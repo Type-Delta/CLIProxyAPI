@@ -32,7 +32,7 @@ CPA looks for incidents every few minutes and goes over the last 6 hours again e
 | --- | --- |
 | Overload | At least 5 requests to a provider failed because its server broke down or could not be reached, and they are at least 30% of its requests |
 | Network issue | At least 8 connections failed, they are at least 50% of all requests, and at least half of the requests to every provider failed to connect |
-| Authentication rejected / Service denied | Any `provider.auth_rejected` or `provider.service_denied` error opens an incident immediately and closes after an hour without another occurrence |
+| Authentication rejected / Service denied | Any `provider.auth_rejected` or `provider.service_denied` error opens an incident immediately and closes after an hour without another occurrence. A rejected login is a warning, because the other credentials keep serving; a denied service is critical |
 
 A server failure is a 5xx answer, a timeout, a connection that failed or broke off, or an overload error inside a response that had already started.
 
