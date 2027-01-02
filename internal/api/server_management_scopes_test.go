@@ -27,20 +27,23 @@ func TestManagementScopedKeysOnlyStartupAndRouteSecurity(t *testing.T) {
 		t.Fatal("keys-only management disabled")
 	}
 	safeGET := map[string]bool{}
-	for _, path := range []string{"/observability/requests/in-flight", "/live-requests", "/live-requests/stream", "/overview", "/server/latest-version", "/server/server-id", "/observability/logs", "/observability/logs/errors", "/observability/logs/errors/:name", "/observability/logs/requests/:id", "/observability/usage/api-keys", "/session", "/capabilities", "/api-keys", "/storage", "/credentials", "/credentials/models", "/routing/model-definitions/:channel", "/routing/credentials", "/models/inventory", "/telemetry/health", "/telemetry/schema", "/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions", "/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing", "/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas", "/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query", "/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream", "/analytics/benchmarks/models", "/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/:id", "/plugins/:id/quota"} {
+	for _, path := range []string{"/observability/requests/in-flight", "/live-requests", "/live-requests/stream", "/overview", "/server/latest-version", "/server/server-id", "/observability/logs", "/observability/logs/errors", "/observability/logs/errors/:name", "/observability/logs/requests/:id", "/observability/usage/api-keys", "/session", "/capabilities", "/api-keys", "/storage", "/credentials", "/credentials/models", "/routing/model-definitions/:channel", "/routing/credentials", "/models/inventory", "/telemetry/health", "/telemetry/schema", "/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions", "/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing", "/analytics/pricing/catalog-providers", "/analytics/pricing/reprice/jobs", "/analytics/pricing/reprice/jobs/:job_id", "/analytics/providers", "/analytics/quotas", "/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query", "/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream", "/analytics/benchmarks/models", "/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/:id", "/plugins/:id/quota"} {
 		safeGET["/v8/management"+path] = true
 	}
 	safePOST := map[string]bool{}
 	for _, path := range []string{"/analytics/query", "/analytics/exports", "/telemetry/query", "/requests/api-call", "/plugins/:id/quota", "/routing/dry-run"} {
 		safePOST["/v8/management"+path] = true
 	}
-	for _, path := range []string{"/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/test"} {
+	for _, path := range []string{"/analytics/timeline", "/analytics/timeline/index", "/analytics/timeline/events/test", "/analytics/pricing/reprice/jobs", "/analytics/pricing/reprice/jobs/job-1"} {
 		request := httptest.NewRequest(http.MethodGet, "/v8/management"+path, nil)
 		request.RemoteAddr = "127.0.0.1:1234"
 		request.Header.Set("Authorization", "Bearer viewer-secret")
 		response := httptest.NewRecorder()
 		s.engine.ServeHTTP(response, request)
-		if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "analytics_disabled") {
+		if response.Code != http.StatusNotFound && response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("read-only analytics route %s returned %d %s", path, response.Code, response.Body)
+		}
+		if strings.HasPrefix(path, "/analytics/timeline") && (response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "analytics_disabled")) {
 			t.Fatalf("read-only timeline route %s returned %d %s", path, response.Code, response.Body)
 		}
 	}

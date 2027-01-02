@@ -602,6 +602,7 @@ type JobStatus struct {
 	Progress   int            `json:"progress_percent"`
 	Phase      string         `json:"phase,omitempty"`
 	Checkpoint string         `json:"checkpoint,omitempty"`
+	Params     map[string]any `json:"params,omitempty"`
 	Result     map[string]any `json:"result,omitempty"`
 	Error      *ErrorBody     `json:"error,omitempty"`
 	Cancelable bool           `json:"cancelable"`

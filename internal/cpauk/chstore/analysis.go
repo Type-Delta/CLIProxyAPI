@@ -177,7 +177,7 @@ func (s *Store) analysisCosts(ctx context.Context, query model.Query) (model.Ana
 	if s.db == nil {
 		return model.AnalysisCostComponents{}, ErrClosed
 	}
-	selection, err := s.rawSelection(ctx, query, strings.Split(strings.ReplaceAll(analysisCostEventSelect, "\n", ""), ",")...)
+	selection, err := s.rawSelection(ctx, query, append(strings.Split(strings.ReplaceAll(analysisCostEventSelect, "\n", ""), ","), "pricing_breakdown")...)
 	if err != nil {
 		return model.AnalysisCostComponents{}, err
 	}
@@ -185,7 +185,7 @@ func (s *Store) analysisCosts(ctx context.Context, query model.Query) (model.Ana
 	if err != nil {
 		return model.AnalysisCostComponents{}, fmt.Errorf("aggregate analysis costs: %w", err)
 	}
-	rows, err := s.db.Conn().Query(ctx, "SELECT "+analysisCostEventSelect+",toInt64(count()) FROM ("+selection.SQL+") GROUP BY "+analysisCostEventSelect, selection.Args...)
+	rows, err := s.db.Conn().Query(ctx, "SELECT "+analysisCostEventSelect+",pricing_breakdown,toInt64(count()) FROM ("+selection.SQL+") GROUP BY "+analysisCostEventSelect+",pricing_breakdown", selection.Args...)
 	if err != nil {
 		return model.AnalysisCostComponents{}, fmt.Errorf("query analysis costs: %w", err)
 	}
@@ -220,11 +220,11 @@ func (s *Store) analysisCosts(ctx context.Context, query model.Query) (model.Ana
 	for rows.Next() {
 		var event model.Event
 		var multiplicity int64
-		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource sql.NullString
+		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource, breakdown sql.NullString
 		var knownCost, creditRate sql.NullInt64
 		if err := rows.Scan(&event.Provider, &event.Model, &requestedAlias, &requestedTier, &usedTier,
 			&event.Tokens.Input, &event.Tokens.Output, &event.Tokens.CacheRead, &event.Tokens.CacheCreation, &event.Tokens.Total,
-			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate, &multiplicity); err != nil {
+			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate, &breakdown, &multiplicity); err != nil {
 			return model.AnalysisCostComponents{}, fmt.Errorf("scan analysis costs: %w", err)
 		}
 		if requestedAlias.Valid {
@@ -249,6 +249,22 @@ func (s *Store) analysisCosts(ctx context.Context, query model.Query) (model.Ana
 			totals[4] += *event.KnownCost * model.NanoUSD(multiplicity)
 			pricedTokens += multiplicity * max(int64(0), event.Tokens.Total-event.UnpricedTokens)
 			continue
+		}
+		if event.KnownCost != nil {
+			if costs, ok := backend.LockedBreakdownCosts(event.KnownCost, breakdown.String); ok {
+				if event.UnpricedTokens > 0 {
+					pricingIncomplete = true
+				}
+				pricedTokens += multiplicity * max(int64(0), event.Tokens.Total-event.UnpricedTokens)
+				if modelTotals[event.Model] == nil {
+					modelTotals[event.Model] = make([]model.NanoUSD, 5)
+				}
+				for index, cost := range costs {
+					modelTotals[event.Model][index] += cost * model.NanoUSD(multiplicity)
+					totals[index] += cost * model.NanoUSD(multiplicity)
+				}
+				continue
+			}
 		}
 		current, errPrice := priceCached(event)
 		if errPrice != nil {
@@ -528,18 +544,19 @@ func (s *Store) analysisSQLCosts(ctx context.Context, raw readSelection) (contex
  FROM rated), checked AS (SELECT *,
  known_cost_nano IS NOT NULL AND expected=known_cost_nano AND unpriced_tokens=greatest(toInt64(0),total_tokens-input_tokens-output_tokens)
  AND coalesce(price_rule_id,'')=ifNull(rate_rule,'') AND coalesce(price_source,'')=ifNull(rate_source,'') AS valid,
+ fast AND (credit OR known_cost_nano IS NULL OR coalesce(pricing_breakdown,'')='') AS use_fast,
  expected-arraySum(parts) AS residual FROM rounded), reconciled AS (SELECT *,
  arrayMap(i->parts[i]+if(residual>=0,if(i=indexOf(arrayMap(t->t>0,tokens),true),residual,toInt256(0)),
  -least(parts[i],greatest(toInt256(0),-residual-arraySum(arraySlice(parts,1,i-1))))),range(1,5)) AS costs
  FROM checked) `
-	fallback := readSelection{SQL: base + "SELECT " + analysisCostEventSelect + " FROM reconciled WHERE NOT fast", Args: raw.Args}
+	fallback := readSelection{SQL: base + "SELECT " + analysisCostEventSelect + ",pricing_breakdown FROM reconciled WHERE NOT use_fast", Args: raw.Args}
 	rows, err = s.db.Conn().Query(ctx, base+`SELECT model,
  sum(toInt64(if(NOT credit AND valid,costs[1],0))),sum(toInt64(if(NOT credit AND valid,costs[2],0))),
  sum(toInt64(if(NOT credit AND valid,costs[3],0))),sum(toInt64(if(NOT credit AND valid,costs[4],0))),
  sum(if(credit,coalesce(known_cost_nano,0),0)),
  sum(if(credit OR valid,greatest(toInt64(0),total_tokens-unpriced_tokens),0)),
  toUInt8(max(NOT credit AND (NOT valid OR unpriced_tokens>0))),toUInt8(max(credit OR valid))
- FROM reconciled WHERE fast GROUP BY model`, raw.Args...)
+ FROM reconciled WHERE use_fast GROUP BY model`, raw.Args...)
 	if err != nil {
 		return ctx, raw, nil, 0, false, err
 	}

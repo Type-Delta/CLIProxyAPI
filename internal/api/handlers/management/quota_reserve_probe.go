@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -50,6 +51,7 @@ var (
 		"https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
 		"https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 	}
+	antigravityCodeAssistURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 )
 
 // QuotaReserveBars is the coreauth.QuotaReserveProber for supported providers.
@@ -110,30 +112,52 @@ func (h *Handler) quotaReserveFetch(ctx context.Context, auth *coreauth.Auth, ta
 }
 
 func (h *Handler) quotaReserveRequest(ctx context.Context, auth *coreauth.Auth, method, targetURL string, headers map[string]string, body string) ([]byte, error) {
+	data, _, err := h.quotaReserveRequestWithObservedAt(ctx, auth, method, targetURL, headers, body)
+	return data, err
+}
+
+func (h *Handler) quotaReserveRequestWithObservedAt(ctx context.Context, auth *coreauth.Auth, method, targetURL string, headers map[string]string, body string) ([]byte, time.Time, error) {
+	return h.quotaReserveRequestWithMode(ctx, auth, method, targetURL, headers, body, false)
+}
+
+func (h *Handler) quotaReserveRequestWithMode(ctx context.Context, auth *coreauth.Auth, method, targetURL string, headers map[string]string, body string, background bool) ([]byte, time.Time, error) {
 	parsedURL, errParse := url.Parse(targetURL)
 	if errParse != nil || parsedURL.Host == "" {
-		return nil, fmt.Errorf("invalid usage URL")
+		return nil, time.Time{}, fmt.Errorf("invalid usage URL")
 	}
 	if method == http.MethodGet && auth != nil && strings.EqualFold(auth.Provider, "claude") &&
 		exactQuotaURL(parsedURL, claudeUsageQuotaURL) && body == "" {
-		outcome, err := runUsageProbeResponse(ctx, h, auth, "Claude", targetURL, false)
+		outcome, err := runUsageProbeResponse(ctx, h, auth, "Claude", targetURL, background)
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
-		return []byte(outcome.response.Body), nil
+		return []byte(outcome.response.Body), outcome.cachedAt, nil
 	}
 	headers = cloneStringMap(headers)
 	key := buildQuotaCacheKey(h, auth, method, parsedURL, "", headers, body)
-	outcome := h.getQuotaCache().do(ctx, key, func(requestContext context.Context) quotaCallOutcome {
+	call := func(requestContext context.Context) quotaCallOutcome {
 		return h.executeAPICall(requestContext, method, targetURL, "", auth, "", headers, body)
-	})
+	}
+	var outcome quotaCallOutcome
+	if background {
+		outcome = h.getQuotaCache().doBackground(ctx, key, call)
+	} else {
+		outcome = h.getQuotaCache().do(ctx, key, call)
+	}
+	if outcome.callerCanceled {
+		return nil, time.Time{}, context.Canceled
+	}
 	if outcome.outerError != "" {
-		return nil, fmt.Errorf("usage request failed: %s", outcome.outerError)
+		return nil, time.Time{}, fmt.Errorf("usage request failed: %s", outcome.outerError)
 	}
 	if !outcome.successfulResponse() {
-		return nil, fmt.Errorf("usage request returned status %d", outcome.response.StatusCode)
+		return nil, time.Time{}, fmt.Errorf("usage request returned status %d", outcome.response.StatusCode)
 	}
-	return []byte(outcome.response.Body), nil
+	observedAt := outcome.cachedAt
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	return []byte(outcome.response.Body), observedAt, nil
 }
 
 // applyQuotaReserveFromQuotaRead evaluates reserves from a management quota read so a
@@ -557,24 +581,37 @@ func isAntigravityQuotaReserveAuth(auth *coreauth.Auth) bool {
 // in order and bars are merged until one response reports a Gemini pool, because the
 // daily hosts can answer with a partial Claude/GPT-only summary.
 func (h *Handler) antigravityQuotaReserveProbe(ctx context.Context, auth *coreauth.Auth) ([]coreauth.QuotaReserveBar, error) {
+	bars, _, err := h.antigravityQuotaReserveProbeWithObservedAt(ctx, auth)
+	return bars, err
+}
+
+func (h *Handler) antigravityQuotaReserveProbeWithObservedAt(ctx context.Context, auth *coreauth.Auth) ([]coreauth.QuotaReserveBar, time.Time, error) {
+	return h.antigravityQuotaReserveProbeWithMode(ctx, auth, false)
+}
+
+func (h *Handler) antigravityQuotaReserveProbeWithMode(ctx context.Context, auth *coreauth.Auth, background bool) ([]coreauth.QuotaReserveBar, time.Time, error) {
 	projectID := authProjectID(auth)
 	if projectID == "" {
-		return nil, fmt.Errorf("antigravity credential has no project_id")
+		return nil, time.Time{}, fmt.Errorf("antigravity credential has no project_id")
 	}
 	payload := ojson.NewDoc([]byte(`{}`))
 	if errSet := payload.Set("project", projectID); errSet != nil {
-		return nil, fmt.Errorf("encode Antigravity quota request: %w", errSet)
+		return nil, time.Time{}, fmt.Errorf("encode Antigravity quota request: %w", errSet)
 	}
 	requestBody := payload.String()
 	var (
-		bars      []coreauth.QuotaReserveBar
-		seen      = make(map[string]bool)
-		hasGemini bool
-		lastErr   error
+		bars       []coreauth.QuotaReserveBar
+		seen       = make(map[string]bool)
+		hasGemini  bool
+		observedAt time.Time
+		lastErr    error
 	)
 	for _, targetURL := range quotaReserveAntigravityURLs {
-		body, errFetch := h.quotaReserveRequest(ctx, auth, http.MethodPost, targetURL, quotaReserveAntigravityHeaders, requestBody)
+		body, cachedAt, errFetch := h.quotaReserveRequestWithMode(ctx, auth, http.MethodPost, targetURL, quotaReserveAntigravityHeaders, requestBody, background)
 		if errFetch != nil {
+			if errors.Is(errFetch, context.Canceled) {
+				return nil, time.Time{}, errFetch
+			}
 			lastErr = errFetch
 			continue
 		}
@@ -582,6 +619,9 @@ func (h *Handler) antigravityQuotaReserveProbe(ctx context.Context, auth *coreau
 		if errParse != nil {
 			lastErr = errParse
 			continue
+		}
+		if observedAt.IsZero() || (!cachedAt.IsZero() && cachedAt.Before(observedAt)) {
+			observedAt = cachedAt
 		}
 		for _, bar := range parsed {
 			if !seen[bar.ID] {
@@ -598,9 +638,65 @@ func (h *Handler) antigravityQuotaReserveProbe(ctx context.Context, auth *coreau
 		if lastErr == nil {
 			lastErr = fmt.Errorf("Antigravity quota response had no buckets")
 		}
-		return nil, lastErr
+		return nil, time.Time{}, lastErr
 	}
-	return bars, nil
+	if observedAt.IsZero() {
+		observedAt = time.Now().UTC()
+	}
+	return bars, observedAt, nil
+}
+
+func (h *Handler) antigravityPlanForAuth(ctx context.Context, auth *coreauth.Auth) string {
+	return h.antigravityPlanForAuthWithMode(ctx, auth, false)
+}
+
+func (h *Handler) antigravityPlanForAuthWithMode(ctx context.Context, auth *coreauth.Auth, background bool) string {
+	if auth == nil {
+		return ""
+	}
+	for _, key := range []string{"paid_tier", "plan_type"} {
+		if value := strings.TrimSpace(authAttribute(auth, key)); value != "" {
+			return value
+		}
+		if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	body, _, err := h.quotaReserveRequestWithMode(
+		ctx,
+		auth,
+		http.MethodPost,
+		antigravityCodeAssistURL,
+		quotaReserveAntigravityHeaders,
+		`{"metadata":{"ideType":"ANTIGRAVITY"}}`,
+		background,
+	)
+	if err != nil || !ojson.ValidBytes(body) {
+		return ""
+	}
+	root := ojson.ParseBytes(body)
+	for _, path := range []string{"paidTier.id", "paid_tier.id", "currentTier.id", "current_tier.id"} {
+		if value := strings.TrimSpace(root.Get(path).String()); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func normalizeAntigravityPlanID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "free-tier", "free":
+		return "free"
+	case "g1-pro-tier", "pro":
+		return "pro"
+	case "g1-ultra-lite-tier", "ultra-lite", "ultralite":
+		return "ultra-lite"
+	case "g1-ultra-tier", "ultra":
+		return "ultra"
+	default:
+		return trimmed
+	}
 }
 
 // antigravityQuotaReserveBars mirrors buildAntigravityQuotaGroups: one bar per bucket,

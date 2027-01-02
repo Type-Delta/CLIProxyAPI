@@ -70,19 +70,19 @@ func TestServiceTierPricingIngestRestartAndReprice(t *testing.T) {
 	}
 	selected := model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}
 	result, err := database.Reprice(ctx, RepriceOptions{Range: selected}, nil)
-	if err != nil || result.Updated != 4 || !result.Completed {
+	if err != nil || result.Updated != 0 || !result.Completed {
 		t.Fatalf("reprice=%+v err=%v", result, err)
 	}
 	var total int64
 	for _, event := range events {
 		rows, err := database.loadEvents(ctx, "attempt_id=?", event.AttemptID)
 		if err != nil || len(rows) != 1 || rows[0].KnownCost == nil {
-			t.Fatalf("repriced %+v %v", rows, err)
+			t.Fatalf("locked %+v %v", rows, err)
 		}
 		total += int64(*rows[0].KnownCost)
 	}
-	if total != 1_735_500 {
-		t.Fatalf("repriced total=%d", total)
+	if total != 1_335_000 {
+		t.Fatalf("locked total=%d", total)
 	}
 }
 

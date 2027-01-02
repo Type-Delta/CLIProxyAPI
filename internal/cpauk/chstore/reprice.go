@@ -133,47 +133,54 @@ func (s *Store) Reprice(ctx context.Context, options RepriceOptions, progress fu
 		result.Checkpoint = formatRepriceCheckpoint(digest, requestedAt[len(requestedAt)-1], events[len(events)-1].AttemptID)
 	}
 	// Reprocessing resolves the model alias from each event's original model,
-	// then prices the result, exactly as intake would today.
+	// then prices only events that do not already have a locked price.
 	var diff backend.RepriceDiff
+	toWrite := make([]model.Event, 0, len(events))
 	for i := range events {
 		aliased := book.ApplyModelAlias(events[i])
-		priced, err := book.Price(aliased)
-		if err != nil {
-			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", i, err)
+		priced, locked := backend.LockedPrice(events[i])
+		if !locked {
+			var errPrice error
+			priced, errPrice = book.Price(aliased)
+			if errPrice != nil {
+				return RepriceResult{}, fmt.Errorf("reprice event %d: %w", i, errPrice)
+			}
 		}
 		if errDiff := diff.Observe(events[i], aliased, priced); errDiff != nil {
 			return RepriceResult{}, errDiff
 		}
-		if options.DryRun {
+		if options.DryRun || !backend.RepriceEventChanged(events[i], aliased, priced) {
 			continue
 		}
 		aliased.RequestedAt = time.Unix(0, requestedAt[i]).UTC()
-		events[i] = aliased
-		events[i].KnownCost = priced.KnownCost
-		events[i].UnpricedTokens = priced.UnpricedTokens
-		events[i].PriceRuleID = priced.RuleID
-		events[i].PriceSource = priced.Source
-		events[i].PriceUSDPerCredit = priced.PriceUSDPerCredit
-		events[i].PricingBreakdown = priced.Breakdown
+		aliased.KnownCost = priced.KnownCost
+		aliased.UnpricedTokens = priced.UnpricedTokens
+		aliased.PriceRuleID = priced.RuleID
+		aliased.PriceSource = priced.Source
+		aliased.PriceUSDPerCredit = priced.PriceUSDPerCredit
+		aliased.PricingBreakdown = priced.Breakdown
+		toWrite = append(toWrite, aliased)
 	}
 	result.Changes = diff.Changes()
 	if options.DryRun {
 		return result, nil
 	}
-	s.mu.Lock()
-	if s.db == nil {
+	if len(toWrite) > 0 {
+		s.mu.Lock()
+		if s.db == nil {
+			s.mu.Unlock()
+			return RepriceResult{}, ErrClosed
+		}
+		_, err = s.insertEvents(ctx, toWrite, "", true)
 		s.mu.Unlock()
-		return RepriceResult{}, ErrClosed
-	}
-	_, err = s.insertEvents(ctx, events, "", true)
-	s.mu.Unlock()
-	if err != nil {
-		return RepriceResult{}, err
-	}
-	result.Updated = int64(len(events))
-	if progress != nil {
-		for i := range events {
-			progress(min(99, (i+1)*100/len(events)), result.Checkpoint)
+		if err != nil {
+			return RepriceResult{}, err
+		}
+		result.Updated = int64(len(toWrite))
+		if progress != nil {
+			for i := range toWrite {
+				progress(min(99, (i+1)*100/len(toWrite)), result.Checkpoint)
+			}
 		}
 	}
 	if result.Completed {

@@ -3,8 +3,11 @@ package management
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,4 +427,86 @@ func TestQuotaHistoryCollectorReadsConfigDuringReload(t *testing.T) {
 		collector.configPermanentlyDisabled()
 	}
 	<-done
+}
+
+func TestQuotaHistoryCollectorAntigravitySamplesWeeklyAndPlan(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "host1"):
+			_, _ = w.Write([]byte(`{"groups":[{"groupId":"3p","buckets":[{"bucketId":"3p-weekly","remainingFraction":0.25,"resetTime":"2030-01-05T00:00:00Z"}]}]}`))
+		case strings.Contains(r.URL.Path, "host2"):
+			_, _ = w.Write([]byte(`{"groups":[{"groupId":"gemini","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.5,"resetTime":"2030-01-02T05:00:00Z"},{"bucketId":"gemini-weekly","remainingFraction":0.82,"resetTime":"2030-01-08T00:00:00Z"}]}]}`))
+		case strings.Contains(r.URL.Path, "loadCodeAssist"):
+			_, _ = w.Write([]byte(`{"paidTier":{"id":"g1-ultra-lite-tier","name":"Google AI Ultra Lite"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	origQuotaURLs := quotaReserveAntigravityURLs
+	origCodeAssistURL := antigravityCodeAssistURL
+	quotaReserveAntigravityURLs = []string{
+		server.URL + "/host1/v1internal:retrieveUserQuotaSummary",
+		server.URL + "/host2/v1internal:retrieveUserQuotaSummary",
+	}
+	antigravityCodeAssistURL = server.URL + "/v1internal:loadCodeAssist"
+	t.Cleanup(func() {
+		quotaReserveAntigravityURLs = origQuotaURLs
+		antigravityCodeAssistURL = origCodeAssistURL
+	})
+
+	auth := &coreauth.Auth{
+		ID:       "antigravity-history-1",
+		Index:    "credential-a-antigravity",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"access_token": "test-token",
+			"project_id":   "proj-history",
+			"expired":      time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		},
+	}
+	manager := coreauth.NewManager(nil, nil, nil)
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(nil, "", manager)
+	collector := newQuotaHistoryCollector(h)
+	targets := collector.targets()
+	if len(targets) != 1 || targets[0].provider != "antigravity" {
+		t.Fatalf("targets = %+v, want antigravity target", targets)
+	}
+
+	samples, err := h.collectQuotaHistoryCredential(context.Background(), auth, "antigravity", testQuotaHistoryService{})
+	if err != nil {
+		t.Fatalf("collectQuotaHistoryCredential: %v", err)
+	}
+	if len(samples) != 1 {
+		t.Fatalf("samples = %+v, want 1", samples)
+	}
+	got := samples[0]
+	if got.Provider != "antigravity" || got.WindowID != "gemini-weekly" || got.RemainingPercent != 82 || got.PlanID != "ultra-lite" || got.Source != "cpa_auto" {
+		t.Fatalf("sample = %+v", got)
+	}
+	if got.PeriodHours == nil || *got.PeriodHours != 168 {
+		t.Fatalf("period_hours = %v, want 168", got.PeriodHours)
+	}
+	if got.ResetAt == nil || got.ResetAt.Format(time.RFC3339) != "2030-01-08T00:00:00Z" {
+		t.Fatalf("reset_at = %v, want 2030-01-08T00:00:00Z", got.ResetAt)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("upstream calls = %d, want 3 (2 quota hosts + 1 loadCodeAssist)", calls.Load())
+	}
+
+	// Second call reuses the shared quota cache without hitting upstream again.
+	samples2, err := h.collectQuotaHistoryCredential(context.Background(), auth, "antigravity", testQuotaHistoryService{})
+	if err != nil || len(samples2) != 1 || samples2[0].RemainingPercent != 82 {
+		t.Fatalf("cached second call = %+v, err=%v", samples2, err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("cached call hit upstream: calls = %d, want 3", calls.Load())
+	}
 }

@@ -1673,10 +1673,11 @@ type QuotaReserveConfig struct {
 	LoadPool               string             `yaml:"load-pool,omitempty" json:"load-pool,omitempty"`
 }
 
-// LoadLimitConfig caps concurrent requests for one API-key credential. A
-// non-positive value is unlimited.
+// LoadLimitConfig caps concurrent requests and requests per minute for one
+// API-key credential. A non-positive value is explicit unlimited.
 type LoadLimitConfig struct {
 	MaxConcurrent *int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
+	MaxRPM        *int `yaml:"max-rpm,omitempty" json:"max-rpm,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.

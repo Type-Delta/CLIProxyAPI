@@ -77,13 +77,26 @@ func TestCreditPricingPersistsRefreshRepriceAndAnalysis(t *testing.T) {
 	if err != nil || before.CostComponents.CreditBasedUSD != "0.0375" {
 		t.Fatalf("stored price before reprice: %+v %v", before.CostComponents, err)
 	}
+	// Already-priced credit events stay locked when the credit rate changes later.
 	result, err := db.Reprice(ctx, RepriceOptions{Range: model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}}, nil)
-	if err != nil || result.Updated != 2 {
+	if err != nil || result.Updated != 0 {
 		t.Fatalf("reprice: %+v %v", result, err)
 	}
 	rows, err = db.Events(ctx, v2Query(model.OperationEvents, start, start.Add(time.Hour)))
-	if err != nil || rows.Events[1].PricingBreakdown != nil || rows.Events[1].KnownCost == nil || *rows.Events[1].KnownCost != 0 || rows.Events[1].PriceUSDPerCredit == nil || *rows.Events[1].PriceUSDPerCredit != 0 {
-		t.Fatalf("zero reprice: %+v %v", rows, err)
+	if err != nil || rows.Events[1].PricingBreakdown != nil || rows.Events[1].KnownCost == nil || *rows.Events[1].KnownCost != 37_500_000 || rows.Events[1].PriceUSDPerCredit == nil || *rows.Events[1].PriceUSDPerCredit != rate {
+		t.Fatalf("locked credit price changed: %+v %v", rows, err)
+	}
+	// Subsequent events use the updated zero rate.
+	third := first
+	third.AttemptID = strings.Repeat("5", 32)
+	third.ProxyRequestID = strings.Repeat("6", 32)
+	third.RequestedAt = start.Add(3 * time.Minute)
+	if err := db.WriteBatch(ctx, []model.Event{third}); err != nil {
+		t.Fatal(err)
+	}
+	afterNew, ok, err := db.EventByAttemptID(ctx, third.AttemptID, v2Query(model.OperationEvents, start, start.Add(time.Hour)))
+	if err != nil || !ok || afterNew.KnownCost == nil || *afterNew.KnownCost != 0 || afterNew.PriceUSDPerCredit == nil || *afterNew.PriceUSDPerCredit != 0 {
+		t.Fatalf("new credit rate event: %+v ok=%v err=%v", afterNew, ok, err)
 	}
 	if err := db.Close(ctx); err != nil {
 		t.Fatal(err)

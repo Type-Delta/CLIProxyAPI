@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/maintenance"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -144,6 +145,32 @@ func (h *Handler) RepairAnalytics(c *gin.Context) {
 	}
 }
 
+func (h *Handler) ListAnalyticsJobs(c *gin.Context) {
+	h.listAnalyticsJobsWithKind(c, strings.TrimSpace(c.Query("kind")))
+}
+
+func (h *Handler) ListAnalyticsRepriceJobs(c *gin.Context) {
+	h.listAnalyticsJobsWithKind(c, "reprice")
+}
+
+func (h *Handler) listAnalyticsJobsWithKind(c *gin.Context, kind string) {
+	service := h.analyticsService()
+	if service == nil {
+		writeAnalyticsError(c, cpauk.ErrUnavailable)
+		return
+	}
+	jobs, err := service.Maintenance().List(c.Request.Context(), kind)
+	if err != nil {
+		writeAnalyticsError(c, err)
+		return
+	}
+	if jobs == nil {
+		jobs = []model.JobStatus{}
+	}
+	setAnalyticsNoStore(c)
+	c.JSON(http.StatusOK, gin.H{"jobs": jobs})
+}
+
 func (h *Handler) GetAnalyticsJob(c *gin.Context) {
 	service := h.analyticsService()
 	if service == nil {
@@ -153,6 +180,25 @@ func (h *Handler) GetAnalyticsJob(c *gin.Context) {
 	job, err := service.Maintenance().Status(c.Request.Context(), c.Param("job_id"))
 	if err != nil {
 		writeAnalyticsError(c, err)
+		return
+	}
+	setAnalyticsNoStore(c)
+	c.JSON(http.StatusOK, job)
+}
+
+func (h *Handler) GetAnalyticsRepriceJob(c *gin.Context) {
+	service := h.analyticsService()
+	if service == nil {
+		writeAnalyticsError(c, cpauk.ErrUnavailable)
+		return
+	}
+	job, err := service.Maintenance().Status(c.Request.Context(), c.Param("job_id"))
+	if err != nil {
+		writeAnalyticsError(c, err)
+		return
+	}
+	if job.Kind != "reprice" {
+		writeAnalyticsError(c, maintenance.ErrJobNotFound)
 		return
 	}
 	setAnalyticsNoStore(c)
@@ -174,12 +220,16 @@ func (h *Handler) CancelAnalyticsJob(c *gin.Context) {
 }
 
 func (h *Handler) startAnalyticsJob(c *gin.Context, kind string, options map[string]any) {
+	h.startAnalyticsJobWithParams(c, kind, options, nil)
+}
+
+func (h *Handler) startAnalyticsJobWithParams(c *gin.Context, kind string, options, params map[string]any) {
 	service := h.analyticsService()
 	if service == nil {
 		writeAnalyticsError(c, cpauk.ErrUnavailable)
 		return
 	}
-	job, err := service.Maintenance().Start(c.Request.Context(), cpauk.MaintenanceRequest{Kind: kind, Options: options})
+	job, err := service.Maintenance().Start(c.Request.Context(), cpauk.MaintenanceRequest{Kind: kind, Options: options, Params: params})
 	if err != nil {
 		if strings.Contains(err.Error(), "unsupported maintenance job") {
 			writeAnalyticsInvalid(c, err)

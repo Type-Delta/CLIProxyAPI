@@ -139,6 +139,7 @@ func TestRepriceAppliesRawSuffixAndReportsRetainedCutoff(t *testing.T) {
 		v2Event(strings.Repeat("1", 32), strings.Repeat("a", 32), strings.Repeat("d", 64), start.Add(time.Minute), true, nil, 0, 0, 10, 20),
 		v2Event(strings.Repeat("2", 32), strings.Repeat("b", 32), strings.Repeat("e", 64), start.Add(time.Hour+time.Minute), true, nil, 0, 0, 10, 20),
 	}
+	events[1].Model = "model-unpriced"
 	if err := database.WriteBatch(ctx, events); err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +151,7 @@ func TestRepriceAppliesRawSuffixAndReportsRetainedCutoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	newRate := model.NanoUSD(2_000_000_000)
-	if _, err := database.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: []aggregate.PricingRule{{ID: "new", Model: "model-v2", InputPerMillion: &newRate, OutputPerMillion: &newRate, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "test"}}}); err != nil {
+	if _, err := database.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: []aggregate.PricingRule{{ID: "new", Model: "model-unpriced", InputPerMillion: &newRate, OutputPerMillion: &newRate, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "test"}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -295,5 +296,128 @@ FROM events WHERE attempt_id=?`, attemptID).Scan(&knownCost, &unpriced, &ruleID,
 	}
 	if knownCost == nil || unpriced != 0 || ruleID != "reprice-v2" || source != "management-api" {
 		t.Fatalf("committed pricing: cost=%v unpriced=%d rule=%v source=%v", knownCost, unpriced, ruleID, source)
+	}
+}
+
+func TestRepriceLocksPricedEventsAgainstCatalogChangesAndRemovals(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)
+	initialRate := model.NanoUSD(1_000_000_000)
+	database, err := Open(ctx, Config{
+		Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20,
+		PriceBook: aggregate.PriceBook{Rules: []aggregate.PricingRule{{
+			ID: "paid-rule", Model: "model-paid", InputPerMillion: &initialRate, OutputPerMillion: &initialRate,
+			CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog",
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close(context.Background()) })
+
+	paid := v2Event(strings.Repeat("1", 32), strings.Repeat("a", 32), strings.Repeat("d", 64), start.Add(time.Minute), true, nil, 0, 0, 10, 20)
+	paid.Model = "model-paid"
+	unpriced := v2Event(strings.Repeat("2", 32), strings.Repeat("b", 32), strings.Repeat("e", 64), start.Add(2*time.Minute), true, nil, 0, 0, 10, 20)
+	unpriced.Model = "model-unpriced"
+	if err := database.WriteBatch(ctx, []model.Event{paid, unpriced}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove the rule for model-paid completely, add a rule for model-unpriced, and alias model-paid.
+	newRate := model.NanoUSD(3_000_000_000)
+	if _, err := database.UpdatePriceBook(ctx, aggregate.PriceBook{
+		Rules: []aggregate.PricingRule{{
+			ID: "new-rule", Model: "model-unpriced", InputPerMillion: &newRate, OutputPerMillion: &newRate,
+			CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog",
+		}},
+		ModelAliases: []aggregate.ModelAlias{{Pattern: "model-paid", Target: "model-paid-canonical"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	selected := model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}
+	dry, err := database.Reprice(ctx, RepriceOptions{Range: selected, DryRun: true, ChunkSize: 100}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dry.Changes) != 2 {
+		t.Fatalf("dry run changes = %+v, want 2 (alias-only + unpriced)", dry.Changes)
+	}
+	for _, change := range dry.Changes {
+		if change.Model == "model-paid-canonical" {
+			if change.BeforeCost != 200_000 || change.AfterCost != 200_000 || change.BeforeRuleID != "paid-rule" || change.AfterRuleID != "paid-rule" || change.AfterUnpricedTokens != 0 {
+				t.Fatalf("paid event price not locked in dry run: %+v", change)
+			}
+		}
+	}
+
+	result, err := database.Reprice(ctx, RepriceOptions{Range: selected, ChunkSize: 100}, nil)
+	if err != nil || result.Updated != 2 {
+		t.Fatalf("reprice = %+v err = %v", result, err)
+	}
+	query := v2Query(model.OperationEvents, start, start.Add(time.Hour))
+	gotPaid, ok, err := database.EventByAttemptID(ctx, paid.AttemptID, query)
+	if err != nil || !ok {
+		t.Fatalf("read paid: %v %v", ok, err)
+	}
+	if gotPaid.Model != "model-paid-canonical" || gotPaid.ModelOriginal == nil || *gotPaid.ModelOriginal != "model-paid" {
+		t.Fatalf("alias not applied to locked event: %+v", gotPaid)
+	}
+	if gotPaid.KnownCost == nil || *gotPaid.KnownCost != 200_000 || gotPaid.UnpricedTokens != 0 || gotPaid.PriceRuleID != "paid-rule" {
+		t.Fatalf("locked event was unpriced or altered: %+v", gotPaid)
+	}
+	gotUnpriced, ok, err := database.EventByAttemptID(ctx, unpriced.AttemptID, query)
+	if err != nil || !ok || gotUnpriced.KnownCost == nil || *gotUnpriced.KnownCost != 600_000 || gotUnpriced.PriceRuleID != "new-rule" {
+		t.Fatalf("unpriced event not priced: %+v %v %v", gotUnpriced, ok, err)
+	}
+}
+
+func TestAnalysisPreservesLockedPricingBreakdownWhenRuleRatesShift(t *testing.T) {
+	ctx := context.Background()
+	start := time.Date(2026, 9, 3, 0, 0, 0, 0, time.UTC)
+	inRate := model.NanoUSD(1_000_000_000)
+	outRate := model.NanoUSD(3_000_000_000)
+	database, err := Open(ctx, Config{
+		Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20,
+		PriceBook: aggregate.PriceBook{Rules: []aggregate.PricingRule{{
+			ID: "shift-rule", Model: "model-shift", InputPerMillion: &inRate, OutputPerMillion: &outRate,
+			CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog",
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close(context.Background()) })
+
+	event := v2Event(strings.Repeat("3", 32), strings.Repeat("c", 32), strings.Repeat("f", 64), start.Add(time.Minute), true, nil, 0, 0, 10, 20)
+	event.Model = "model-shift"
+	event.Tokens.Input = 1_000_000
+	event.Tokens.Output = 1_000_000
+	event.Tokens.Cached = 0
+	event.Tokens.CacheRead = 0
+	event.Tokens.CacheCreation = 0
+	event.Tokens.Reasoning = 0
+	event.Tokens.Total = 2_000_000
+	if err := database.WriteBatch(ctx, []model.Event{event}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update the same rule from $1/$3 to $2/$2: the $4 total stays identical, but
+	// analysis must still display the locked $1 input / $3 output split.
+	newRate := model.NanoUSD(2_000_000_000)
+	if _, err := database.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: []aggregate.PricingRule{{
+		ID: "shift-rule", Model: "model-shift", InputPerMillion: &newRate, OutputPerMillion: &newRate,
+		CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog",
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	analysis, err := database.Analysis(ctx, v2Query(model.OperationAnalysis, start, start.Add(time.Hour)))
+	if err != nil {
+		t.Fatalf("Analysis() error = %v", err)
+	}
+	if analysis.CostComponents.UncachedInputUSD != "1" || analysis.CostComponents.OutputUSD != "3" {
+		t.Fatalf("locked breakdown drifted to live catalog: input=%s output=%s (%+v)",
+			analysis.CostComponents.UncachedInputUSD, analysis.CostComponents.OutputUSD, analysis.CostComponents)
 	}
 }

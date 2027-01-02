@@ -146,7 +146,23 @@ func TestHistoryCacheMutationClasses(t *testing.T) {
 			case "bindings":
 				s.SetCatalogBindings(nil)
 			case "reprice":
-				_, err = s.Reprice(ctx, RepriceOptions{Range: model.Range{Start: q.Start, End: q.End, TimeZone: q.TimeZone}, ChunkSize: 1}, nil)
+				unpriced := event
+				unpriced.AttemptID = fmt.Sprintf("%032x", 802)
+				unpriced.Model = "model-cache-unpriced"
+				if err = s.WriteBatch(ctx, []model.Event{unpriced}); err != nil {
+					t.Fatal(err)
+				}
+				rate := model.NanoUSD(1_000_000_000)
+				if _, err = s.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: append(fixturePriceBook().Rules, aggregate.PricingRule{
+					ID: "cache-reprice", Model: unpriced.Model, InputPerMillion: &rate, OutputPerMillion: &rate, Source: "test",
+				})}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = s.Summary(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+				before = s.historyRevision
+				_, err = s.Reprice(ctx, RepriceOptions{Range: model.Range{Start: q.Start, End: q.End, TimeZone: q.TimeZone}, ChunkSize: 10}, nil)
 			case "retention":
 				_, err = s.ApplyRetention(ctx, q.End, 100)
 			case "purge":

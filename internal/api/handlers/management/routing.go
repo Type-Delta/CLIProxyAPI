@@ -21,23 +21,28 @@ import (
 var routingClientTypes = []string{"claude", "codex", "opencode", "pi", "agy", "gemini", "generic"}
 
 type routingCredential struct {
-	ID                 string                  `json:"id"`
-	Label              string                  `json:"label"`
-	Name               string                  `json:"name,omitempty"`
-	Provider           string                  `json:"provider"`
-	Kind               string                  `json:"kind"`
-	Priority           int                     `json:"priority"`
-	Weight             int64                   `json:"weight"`
-	Disabled           bool                    `json:"disabled"`
-	Status             string                  `json:"status,omitempty"`
-	Prefix             string                  `json:"prefix"`
-	Cooldowns          []coreauth.CooldownView `json:"cooldowns"`
-	LoadLimit          map[string]int          `json:"load_limit,omitempty"`
-	LoadPool           string                  `json:"load_pool"`
-	LoadInFlight       int                     `json:"load_in_flight"`
-	LoadInFlightSelf   int                     `json:"load_in_flight_self"`
-	LoadLimitEffective int                     `json:"load_limit_effective"`
-	LoadLimitSource    string                  `json:"load_limit_source"`
+	ID                    string                  `json:"id"`
+	Label                 string                  `json:"label"`
+	Name                  string                  `json:"name,omitempty"`
+	Provider              string                  `json:"provider"`
+	Kind                  string                  `json:"kind"`
+	Priority              int                     `json:"priority"`
+	Weight                int64                   `json:"weight"`
+	Disabled              bool                    `json:"disabled"`
+	Status                string                  `json:"status,omitempty"`
+	Prefix                string                  `json:"prefix"`
+	Cooldowns             []coreauth.CooldownView `json:"cooldowns"`
+	LoadLimit             map[string]int          `json:"load_limit,omitempty"`
+	LoadPool              string                  `json:"load_pool"`
+	LoadInFlight          int                     `json:"load_in_flight"`
+	LoadInFlightSelf      int                     `json:"load_in_flight_self"`
+	LoadLimitEffective    int                     `json:"load_limit_effective"`
+	LoadLimitSource       string                  `json:"load_limit_source"`
+	LoadRPMPool           string                  `json:"load_rpm_pool"`
+	LoadRPMUsed           int                     `json:"load_rpm_used"`
+	LoadRPMUsedSelf       int                     `json:"load_rpm_used_self"`
+	LoadRPMLimitEffective int                     `json:"load_rpm_limit_effective"`
+	LoadRPMLimitSource    string                  `json:"load_rpm_limit_source"`
 	routingCredentialDetail
 }
 
@@ -141,10 +146,7 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 			cooldowns = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 		}
 		load, _ := h.authManager.LoadLimitStatus(auth.ID)
-		var explicitLimit map[string]int
-		if load.Explicit {
-			explicitLimit = map[string]int{"max_concurrent": load.MemberLimit}
-		}
+		explicitLimit := load.ExplicitConfigMap()
 		credentials = append(credentials, routingCredential{
 			ID:                      auth.ID,
 			Label:                   routingCredentialLabel(auth),
@@ -163,6 +165,11 @@ func (h *Handler) GetRoutingCredentials(c *gin.Context) {
 			LoadInFlightSelf:        load.InFlightSelf,
 			LoadLimitEffective:      load.EffectiveLimit,
 			LoadLimitSource:         load.Source,
+			LoadRPMPool:             load.RPMPool,
+			LoadRPMUsed:             load.RPMUsed,
+			LoadRPMUsedSelf:         load.RPMUsedSelf,
+			LoadRPMLimitEffective:   load.RPMEffectiveLimit,
+			LoadRPMLimitSource:      load.RPMSource,
 			routingCredentialDetail: routingCredentialDetails(auth, observedAt),
 		})
 	}

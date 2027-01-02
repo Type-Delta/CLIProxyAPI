@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -12,6 +13,7 @@ import (
 	ch "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clickhouse/chtest"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -78,8 +80,21 @@ func TestS3MigrationExistingDataAndRetry(t *testing.T) {
 
 func TestS3RepriceCountReusedWithinRun(t *testing.T) {
 	ctx := ch.Context(context.Background(), ch.WithSettings(ch.Settings{"log_comment": "s3_reprice_count", "log_queries": 1}))
-	s := openTestStore(t)
+	s := openTestStore(t, Config{Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20})
 	events := insertFixtureEvents(t, s)
+	rate := model.NanoUSD(1_000_000_000)
+	rules := make([]aggregate.PricingRule, 0, len(events))
+	seen := map[string]bool{}
+	for _, e := range events {
+		if seen[e.Model] {
+			continue
+		}
+		seen[e.Model] = true
+		rules = append(rules, aggregate.PricingRule{ID: "rule-" + e.Model, Model: e.Model, InputPerMillion: &rate, OutputPerMillion: &rate, Source: "test"})
+	}
+	if _, err := s.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: rules}); err != nil {
+		t.Fatal(err)
+	}
 	start, end := events[0].RequestedAt, events[0].RequestedAt
 	for _, e := range events {
 		if e.RequestedAt.Before(start) {

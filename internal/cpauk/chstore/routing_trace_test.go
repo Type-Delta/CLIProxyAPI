@@ -15,7 +15,7 @@ import (
 func TestRoutingTraceReadContractAndRewrites(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	s := openTestStore(t)
+	s := openTestStore(t, Config{Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20})
 	events := loadFixtureEvents(t)[:2]
 	trace := json.RawMessage(`{"version":1,"mode":"local","retry_round":0,"selection":0,"decided_by":"strategy","candidates":[{"id":"` + strings.Repeat("a", 64) + `","provider":"openai"}],"pick":0,"strategy_step":{"applied":"greedy-soonest-recovery","last":-1,"wanted":0,"weights":[{"index":0,"share":1,"weight":42,"credit":17,"recovery_source":"manual_reset"}]},"affinity":{"state":"kept","bound":0,"bound_at_ms":123,"bound_request_id":"0123456789abcdef0123456789abcdef"}}`)
 	events[0].RoutingTrace = trace
@@ -73,6 +73,9 @@ func TestRoutingTraceReadContractAndRewrites(t *testing.T) {
 		}
 	})
 	t.Run("reprice", func(t *testing.T) {
+		if _, err := s.UpdatePriceBook(ctx, fixturePriceBook()); err != nil {
+			t.Fatal(err)
+		}
 		result, err := s.Reprice(ctx, RepriceOptions{Range: model.Range{Start: q.Start, End: q.End, TimeZone: q.TimeZone}}, nil)
 		if err != nil || result.Updated != 2 {
 			t.Fatalf("reprice=%+v err=%v", result, err)

@@ -2,6 +2,7 @@ package helps
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -44,6 +45,27 @@ func ShouldNormalizeOpenAIToolResultsForProvider(compat *config.OpenAICompatibil
 	return IsOpenCodeGoProvider(compat, provider)
 }
 
+// IsOpenCodeGoBaseURL reports whether raw points at the canonical OpenCode Go
+// endpoint origin and path (https://opencode.ai/zen/go[/...]).
+func IsOpenCodeGoBaseURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil {
+		return false
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http") {
+		return false
+	}
+	if !strings.EqualFold(parsed.Hostname(), "opencode.ai") {
+		return false
+	}
+	cleanedPath := strings.TrimRight(strings.ToLower(parsed.Path), "/")
+	return cleanedPath == "/zen/go" || strings.HasPrefix(cleanedPath, "/zen/go/")
+}
+
 // IsOpenCodeGoProvider reports whether the selected OpenAI-compatible
 // provider is OpenCode Go, whose upstream has stricter payload and session
 // requirements than generic OpenAI-compatible providers.
@@ -52,7 +74,10 @@ func IsOpenCodeGoProvider(compat *config.OpenAICompatibility, provider string) b
 	if strings.Contains(provider, "opencode") && strings.Contains(provider, "go") {
 		return true
 	}
-	return compat != nil && strings.EqualFold(strings.TrimSpace(compat.Name), "opencode go")
+	if compat == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(compat.Name), "opencode go") || IsOpenCodeGoBaseURL(compat.BaseURL)
 }
 
 // NormalizeOpenAIToolResultsTextOnly converts tool message content to strings

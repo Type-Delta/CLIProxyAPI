@@ -2193,7 +2193,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		executor = executorForAuth(executor, auth)
 		var authErr error
 		didRefreshOnUnauthorized := false
-		for _, upstreamModel := range models {
+		for modelIdx, upstreamModel := range models {
 			execCtx = m.newUpstreamAttemptContext(execCtx)
 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
 			execReq := req
@@ -2272,7 +2272,17 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					}
 					return cliproxyexecutor.Response{}, errPolicy
 				}
-				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+				if okRPM, resetAt := m.tryConsumeRPMLimit(auth); !okRPM {
+					if modelIdx == 0 {
+						delete(tried, auth.ID)
+						delete(attempted, auth.ID)
+						authErr = nil
+						break
+					}
+					errExec = newLoadLimitError(resetAt)
+				} else {
+					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+				}
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2314,6 +2324,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 						}
 						return cliproxyexecutor.Response{}, errPolicy
 					}
+					m.recordRPMSend(auth)
 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2488,6 +2499,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		}
 		opts.Metadata = cloneRequestMetadata(baseMetadata)
 		setAntigravityKeepaliveMetadata(&opts, false)
+		ctx = withCountTokensOperation(ctx)
 		setCountTokensOperationMetadata(&opts, true)
 		if !homeMode && lastAttemptedAuthID != "" {
 			// Preserve the mid-round selected_auth_id signal for scheduler plugins (#7434)
@@ -2675,6 +2687,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			errExec := errIntercept
 			if errExec == nil {
 				resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+				if cliproxyexecutor.UpstreamAttempted(execCtx) {
+					m.recordRPMSend(auth)
+				}
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2702,6 +2717,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					startRetry := time.Now()
 					attemptStart = startRetry
 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+					if cliproxyexecutor.UpstreamAttempted(execCtx) {
+						m.recordRPMSend(auth)
+					}
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
@@ -3329,6 +3347,21 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 		}
 		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
 		if errStream != nil {
+			if isLoadLimitError(errStream) {
+				if auth != nil {
+					delete(tried, auth.ID)
+					delete(attempted, auth.ID)
+				}
+				if selection != nil {
+					releaseAttempt()
+					selection.End("load_limit")
+					_, _, maxWait := m.retrySettings()
+					if errWait := m.waitForLoadLimitUntil(ctx, maxWait.Nanoseconds(), loadLimitResetAtFromError(errStream), m.loadLimitSignal()); errWait != nil {
+						return nil, errWait
+					}
+				}
+				continue
+			}
 			var policyDispatchErr *policyGuardDispatchError
 			if errors.As(errStream, &policyDispatchErr) {
 				if fallbackCtx, fallbackProviders, ok := m.policyGuardAPIKeyFallback(ctx, routeModel, opts, errStream); ok {

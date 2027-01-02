@@ -445,3 +445,29 @@ func TestOpenAICompatOpenCodeSessionHeaderStableAcrossTurnsAndCompaction(t *test
 		}
 	}
 }
+
+func TestOpenAICompatOpenCodeSessionHeaderDetectedByBaseURL(t *testing.T) {
+	ctx := util.WithSessionID(context.Background(), "")
+	metadata := map[string]any{
+		cliproxyexecutor.DerivedSessionIDMetadataKey: "ctx:v1:baseurl-session",
+		cliproxyexecutor.CallerScopeMetadataKey:      "caller-scope",
+	}
+	wantHeader := helps.OpenCodeSessionUUID(ctx, metadata)
+
+	if !helps.IsOpenCodeGoBaseURL("https://opencode.ai/zen/go/v1") || !helps.IsOpenCodeGoBaseURL("https://opencode.ai/zen/go") {
+		t.Fatal("expected canonical OpenCode Go base URL to match")
+	}
+	if helps.IsOpenCodeGoBaseURL("https://opencode.ai/zen/v1") || helps.IsOpenCodeGoBaseURL("https://evil.example/opencode.ai/zen/go") {
+		t.Fatal("unexpected match for non-OpenCode Go base URL")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "https://opencode.ai/zen/go/v1/chat/completions", nil)
+	auth := &cliproxyauth.Auth{
+		Provider:   "my-custom-compat",
+		Attributes: map[string]string{"base_url": "https://opencode.ai/zen/go/v1"},
+	}
+	applyOpenAICompatOpenCodeSessionHeader(ctx, req, auth, nil, "my-custom-compat", metadata)
+	if got := req.Header.Get(helps.OpenCodeSessionHeader); got != wantHeader {
+		t.Fatalf("generic compat targeting OpenCode Go base URL header = %q, want %q", got, wantHeader)
+	}
+}

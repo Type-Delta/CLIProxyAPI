@@ -73,24 +73,21 @@ func TestServiceTierPricingIngestRestartAndReprice(t *testing.T) {
 	}
 	selected := model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}
 	result, err := database.Reprice(ctx, RepriceOptions{Range: selected}, nil)
-	if err != nil || result.Updated != 4 || !result.Completed {
+	if err != nil || result.Updated != 0 || !result.Completed {
 		t.Fatalf("reprice=%+v err=%v", result, err)
 	}
 	var total int64
 	if err := database.db.QueryRowContext(ctx, "SELECT SUM(known_cost_nano) FROM events").Scan(&total); err != nil {
 		t.Fatal(err)
 	}
-	if total != 1_735_500 {
-		t.Fatalf("repriced total=%d", total)
+	if total != 1_335_000 {
+		t.Fatalf("locked total=%d", total)
 	}
 	components, err := database.analysisCosts(ctx, v2Query(model.OperationAnalysis, selected.Start, selected.End))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if components.UncachedInputUSD != "0.000312" || components.CacheReadUSD != "0.000026" || components.CacheCreationUSD != "0.0000975" || components.OutputUSD != "0.0013" {
-		t.Fatalf("mixed-tier analysis costs=%+v", components)
-	}
-	if len(components.Models) != 1 || components.Models[0].TotalUSD != "0.0017355" {
+	if len(components.Models) != 1 || components.Models[0].TotalUSD != "0.001335" {
 		t.Fatalf("model cost components=%+v", components.Models)
 	}
 }

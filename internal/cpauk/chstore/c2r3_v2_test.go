@@ -394,18 +394,23 @@ func TestV2AnalysisHistoricalCostsWaitForExplicitReprice(t *testing.T) {
 	ctx := context.Background()
 	start := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	rateA := model.NanoUSD(1_000_000_000)
-	bookA := aggregate.PriceBook{Rules: []aggregate.PricingRule{{ID: "price", Model: "model-v2", InputPerMillion: &rateA, OutputPerMillion: &rateA, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog"}}}
+	bookA := aggregate.PriceBook{Rules: []aggregate.PricingRule{{ID: "price-a", Model: "model-priced", InputPerMillion: &rateA, OutputPerMillion: &rateA, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog"}}}
 	database, err := openR3Store(t, Config{Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20, PriceBook: bookA})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close(context.Background()) })
-	event := r3V2Event(strings.Repeat("6", 32), strings.Repeat("e", 32), strings.Repeat("b", 64), start.Add(time.Minute), true, nil, 0, 0, 1, 10)
-	if err := database.WriteBatch(ctx, []model.Event{event}); err != nil {
+	pricedEvent := r3V2Event(strings.Repeat("5", 32), strings.Repeat("d", 32), strings.Repeat("b", 64), start.Add(time.Minute), true, nil, 0, 0, 1, 10)
+	pricedEvent.Model = "model-priced"
+	unpricedEvent := r3V2Event(strings.Repeat("6", 32), strings.Repeat("e", 32), strings.Repeat("b", 64), start.Add(2*time.Minute), true, nil, 0, 0, 1, 10)
+	if err := database.WriteBatch(ctx, []model.Event{pricedEvent, unpricedEvent}); err != nil {
 		t.Fatal(err)
 	}
 	rateB := model.NanoUSD(2_000_000_000)
-	bookB := aggregate.PriceBook{Rules: []aggregate.PricingRule{{ID: "price", Model: "model-v2", InputPerMillion: &rateB, OutputPerMillion: &rateB, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog"}}}
+	bookB := aggregate.PriceBook{Rules: []aggregate.PricingRule{
+		{ID: "price-a", Model: "model-priced", InputPerMillion: &rateB, OutputPerMillion: &rateB, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog"},
+		{ID: "price-b", Model: "model-v2", InputPerMillion: &rateB, OutputPerMillion: &rateB, CacheReadMultiplier: "1", CacheCreationMultiplier: "1", Source: "catalog"},
+	}}
 	if _, err := database.UpdatePriceBook(ctx, bookB); err != nil {
 		t.Fatal(err)
 	}
@@ -414,8 +419,8 @@ func TestV2AnalysisHistoricalCostsWaitForExplicitReprice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if before.CostComponents == nil || !before.CostComponents.Meta.Partial || before.CostComponents.UncachedInputUSD == "0.0002" {
-		t.Fatalf("analysis changed historical cost before reprice: %+v", before.CostComponents)
+	if before.CostComponents == nil || !before.CostComponents.Meta.Partial || before.CostComponents.UncachedInputUSD != "0.0001" {
+		t.Fatalf("analysis before reprice: %+v", before.CostComponents)
 	}
 	if _, err := database.Reprice(ctx, RepriceOptions{Range: model.Range{Start: query.Start, End: query.End, TimeZone: query.TimeZone}, ChunkSize: 100}, nil); err != nil {
 		t.Fatal(err)
@@ -424,7 +429,7 @@ func TestV2AnalysisHistoricalCostsWaitForExplicitReprice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.CostComponents == nil || after.CostComponents.Meta.Partial || after.CostComponents.UncachedInputUSD != "0.0002" || after.CostComponents.OutputUSD != "0.0002" {
+	if after.CostComponents == nil || after.CostComponents.Meta.Partial || after.CostComponents.UncachedInputUSD != "0.0003" || after.CostComponents.OutputUSD != "0.0003" {
 		t.Fatalf("analysis cost after reprice: %+v", after.CostComponents)
 	}
 }

@@ -168,14 +168,20 @@ func applyOpenAICompatRequestHeaders(r *http.Request, apiKey, contentType string
 // authoritative; this helper only supplies a caller-scoped synthetic value
 // when the upstream requires one and none was provided.
 func applyOpenAICompatOpenCodeSessionHeader(ctx context.Context, r *http.Request, auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string, metadataSets ...map[string]any) {
-	if r == nil || !isOpenCodeGoRequest(auth, compat, provider) || strings.TrimSpace(r.Header.Get(helps.OpenCodeSessionHeader)) != "" {
+	if r == nil || !isOpenCodeGoRequest(r, auth, compat, provider) || strings.TrimSpace(r.Header.Get(helps.OpenCodeSessionHeader)) != "" {
 		return
 	}
 	r.Header.Set(helps.OpenCodeSessionHeader, helps.OpenCodeSessionUUID(ctx, metadataSets...))
 }
 
-func isOpenCodeGoRequest(auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string) bool {
-	return cliproxyauth.QuotaRecoveryProviderForAuth(auth) == "opencode-go" || helps.IsOpenCodeGoProvider(compat, provider)
+func isOpenCodeGoRequest(r *http.Request, auth *cliproxyauth.Auth, compat *config.OpenAICompatibility, provider string) bool {
+	if cliproxyauth.QuotaRecoveryProviderForAuth(auth) == "opencode-go" || helps.IsOpenCodeGoProvider(compat, provider) {
+		return true
+	}
+	if auth != nil && auth.Attributes != nil && helps.IsOpenCodeGoBaseURL(auth.Attributes["base_url"]) {
+		return true
+	}
+	return r != nil && r.URL != nil && helps.IsOpenCodeGoBaseURL(r.URL.String())
 }
 
 // applyOpenAICompatOpenDesignWorkspaceHeader sets x-vela-workspace-id on
@@ -1764,6 +1770,21 @@ func openAICompatRetryAfter(status int, headers http.Header, body []byte, now ti
 
 	code := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.code").String()))
 	message := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.message").String()))
+	if code == "tier_limit_exceeded" {
+		if rawResetAt := strings.TrimSpace(ojson.GetBytesNoCopy(body, "error.details.reset_at").String()); rawResetAt != "" {
+			if resetAt, errParse := time.Parse(time.RFC3339, rawResetAt); errParse == nil {
+				delay := resetAt.Sub(now)
+				if delay < 0 {
+					delay = 0
+				}
+				return &delay
+			}
+		}
+		if sec := ojson.GetBytesNoCopy(body, "error.details.reset_after_sec").Int(); sec > 0 {
+			delay := time.Duration(sec) * time.Second
+			return &delay
+		}
+	}
 	if strings.Contains(code, "tpmratelimitexceeded") ||
 		(strings.Contains(message, "tokens per minute") && strings.Contains(message, "limit") && strings.Contains(message, "exceeded")) {
 		delay := openAICompatTPMFallbackRetryAfter

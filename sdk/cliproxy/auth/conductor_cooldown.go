@@ -3599,6 +3599,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if authSnapshot != nil && !result.stateOnly && !result.Success {
+		m.recordUpstreamRPMExhaustion(authSnapshot, result, now)
+	}
 	if authSnapshot != nil && !result.stateOnly && result.Success {
 		recordRemoteUpstreamSuccess(ctx, authSnapshot, result.Provider, result.startedAt, now)
 	}

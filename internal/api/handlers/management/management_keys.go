@@ -40,7 +40,7 @@ func readOnlyManagementRoute(c *gin.Context) bool {
 		"/models/inventory",
 		"/analytics/health", "/analytics/summary", "/analytics/timeseries", "/analytics/dimensions",
 		"/analytics/events", "/analytics/events/:attempt_id", "/analytics/attempts/:attempt_id", "/analytics/pricing",
-		"/analytics/pricing/catalog-providers", "/analytics/providers", "/analytics/quotas",
+		"/analytics/pricing/catalog-providers", "/analytics/pricing/reprice/jobs", "/analytics/pricing/reprice/jobs/:job_id", "/analytics/providers", "/analytics/quotas",
 		"/analytics/quota-history", "/analytics/keys", "/analytics/leaderboard", "/analytics/request-health", "/analytics/query",
 		"/analytics/benchmarks", "/analytics/benchmarks/results", "/analytics/benchmarks/logs", "/analytics/benchmarks/models",
 		"/analytics/benchmarks/logs/telemetry", "/analytics/benchmarks/stream",
@@ -231,7 +231,7 @@ func sanitizeReadOnlyCredentials(c *gin.Context, files []gin.H) {
 	// Preserve quota identifiers and observations without exposing arbitrary
 	// provider-owned metadata, error messages, bypass API keys, or filesystem paths.
 	allowed := map[string]bool{}
-	for _, field := range []string{"id", "auth_index", "name", "display_name", "type", "provider", "label", "status", "disabled", "unavailable", "runtime_only", "source", "size", "success", "failed", "recent_requests", "quota", "quota_reserve", "quota_reserve_state", "quota_reserve_bypassable", "load_in_flight", "load_in_flight_self", "load_limit", "load_limit_effective", "load_limit_source", "load_pool", "manual_reset_armed", "model_quotas", "supports_quota", "quota_provider", "quota_plugin_id", "email", "project_id", "profile_arn", "account_type", "account", "created_at", "updated_at", "modtime", "last_refresh", "next_retry_after", "cooldowns", "id_token", "usage_probe", "pricing_catalog"} {
+	for _, field := range []string{"id", "auth_index", "name", "display_name", "type", "provider", "label", "status", "disabled", "unavailable", "runtime_only", "source", "size", "success", "failed", "recent_requests", "quota", "quota_reserve", "quota_reserve_state", "quota_reserve_bypassable", "load_in_flight", "load_in_flight_self", "load_limit", "load_limit_effective", "load_limit_source", "load_pool", "load_rpm_used", "load_rpm_used_self", "load_rpm_limit_effective", "load_rpm_limit_source", "load_rpm_pool", "manual_reset_armed", "model_quotas", "supports_quota", "quota_provider", "quota_plugin_id", "email", "project_id", "profile_arn", "account_type", "account", "created_at", "updated_at", "modtime", "last_refresh", "next_retry_after", "cooldowns", "id_token", "usage_probe", "pricing_catalog"} {
 		allowed[field] = true
 	}
 	for _, entry := range files {

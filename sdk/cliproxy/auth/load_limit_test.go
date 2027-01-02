@@ -15,11 +15,15 @@ import (
 
 func TestLoadLimitAcquireReleaseAndPool(t *testing.T) {
 	m := NewManager(nil, nil, nil)
-	a := &Auth{ID: "a", Provider: "opendesign", Metadata: map[string]any{"tier": "go", "workspace_id": "team"}}
-	b := &Auth{ID: "b", Provider: "opendesign", Metadata: map[string]any{"tier": "go", "workspace_id": "team"}}
+	defaultGo := &Auth{ID: "go-default", Provider: "opendesign", Metadata: map[string]any{"tier": "go", "workspace_id": "team", "user_id": "u-1"}}
+	if got := m.loadLimitSettings(defaultGo); got.limit != 10 || got.poolKey != "opendesign:team" || !got.defaulted || got.rpmLimit != 1 || !got.rpmDefaulted || got.rpmPoolKey != "opendesign:account:u-1" {
+		t.Fatalf("settings = %+v", got)
+	}
+	a := &Auth{ID: "a", Provider: "opendesign", Metadata: map[string]any{"tier": "go", "workspace_id": "team", AttributeLoadLimit: map[string]any{"max_rpm": 0}}}
+	b := &Auth{ID: "b", Provider: "opendesign", Metadata: map[string]any{"tier": "go", "workspace_id": "team", AttributeLoadLimit: map[string]any{"max_rpm": 0}}}
 	m.auths[a.ID] = a
 	m.auths[b.ID] = b
-	if got := m.loadLimitSettings(a); got.limit != 10 || got.poolKey != "opendesign:team" || !got.defaulted {
+	if got := m.loadLimitSettings(a); got.limit != 10 || got.poolKey != "opendesign:team" || !got.defaulted || got.rpmLimit != 0 || !got.rpmConfigured {
 		t.Fatalf("settings = %+v", got)
 	}
 	leases := make([]*loadLimitLease, 0, 10)
@@ -491,5 +495,382 @@ func TestLoadLimitWaitedPickIsNotGated(t *testing.T) {
 	}
 	if gate := trace.Candidates[trace.Pick].Gate; gate != "" {
 		t.Fatalf("picked candidate gate = %q, want none", gate)
+	}
+}
+
+func TestLoadLimitOpenDesignAccountRPMSharedAcrossWorkspaces(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	current := time.Date(2027, 1, 2, 10, 15, 25, 0, time.UTC)
+	timeNow = func() time.Time { return current }
+
+	m := NewManager(nil, nil, nil)
+	ws1 := &Auth{ID: "od-ws1", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-1", "user_id": "user-1", "email": "alice@example.com"}}
+	ws2 := &Auth{ID: "od-ws2", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-2", "user_id": "user-1", "email": "alice@example.com"}}
+	other := &Auth{ID: "od-other", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-3", "user_id": "user-2", "email": "bob@example.com"}}
+	m.auths[ws1.ID], m.auths[ws2.ID], m.auths[other.ID] = ws1, ws2, other
+
+	lease, ok := m.acquireLoadLimit(ws1)
+	if !ok || lease == nil {
+		t.Fatal("first acquire on ws1 failed")
+	}
+	if ok, _ := m.tryConsumeRPMLimit(ws1); !ok {
+		t.Fatal("first RPM send on ws1 failed")
+	}
+	// Release concurrency slot immediately; RPM stays consumed for the UTC minute.
+	lease.release()
+
+	if !m.loadLimitBlocked(ws2) {
+		t.Fatal("sibling workspace ws2 should be blocked by shared account 1 RPM")
+	}
+	if ok, _ := m.tryConsumeRPMLimit(ws2); ok {
+		t.Fatal("ws2 consumed RPM despite shared account 1 RPM exhaustion")
+	}
+	statusWS2, ok := m.LoadLimitStatus(ws2.ID)
+	if !ok || statusWS2.RPMUsed != 1 || statusWS2.RPMUsedSelf != 0 || statusWS2.RPMEffectiveLimit != 1 || statusWS2.RPMSource != "default" || statusWS2.RPMPool != "opendesign:account:user-1" || statusWS2.Pool != "opendesign:ws-2" {
+		t.Fatalf("ws2 status = %+v", statusWS2)
+	}
+	if explicit := statusWS2.ExplicitConfigMap(); explicit != nil {
+		t.Fatalf("explicit config = %+v, want nil", explicit)
+	}
+
+	// Another account is unaffected.
+	otherLease, ok := m.acquireLoadLimit(other)
+	if !ok || otherLease == nil {
+		t.Fatal("other account was blocked")
+	}
+	if ok, _ := m.tryConsumeRPMLimit(other); !ok {
+		t.Fatal("other account RPM send failed")
+	}
+	otherLease.release()
+
+	// Still inside 10:15 UTC minute -> still blocked.
+	current = time.Date(2027, 1, 2, 10, 15, 59, 900_000_000, time.UTC)
+	if m.loadLimitBlocked(ws2) == false {
+		t.Fatal("ws2 unblocked before UTC minute rollover")
+	}
+
+	// Cross 10:16:00Z boundary -> unblocked immediately.
+	current = time.Date(2027, 1, 2, 10, 16, 0, 0, time.UTC)
+	if m.loadLimitBlocked(ws2) {
+		t.Fatal("ws2 still blocked after UTC minute rollover")
+	}
+	lease2, ok := m.acquireLoadLimit(ws2)
+	if !ok || lease2 == nil {
+		t.Fatal("ws2 acquire failed after minute rollover")
+	}
+	if ok, _ := m.tryConsumeRPMLimit(ws2); !ok {
+		t.Fatal("ws2 RPM send failed after minute rollover")
+	}
+	lease2.release()
+}
+
+func TestLoadLimitOpenDesignTierRPMDefaultsAndOverrides(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	cases := []struct {
+		tier     string
+		wantConc int
+		wantRPM  int
+		rpmDef   bool
+	}{
+		{tier: "go", wantConc: 10, wantRPM: 1, rpmDef: true},
+		{tier: "plus", wantConc: 20, wantRPM: 0, rpmDef: false},
+		{tier: "pro", wantConc: 30, wantRPM: 0, rpmDef: false},
+		{tier: "max", wantConc: 50, wantRPM: 0, rpmDef: false},
+		{tier: "ultra-200", wantConc: 0, wantRPM: 200, rpmDef: true},
+		{tier: "ultra_300", wantConc: 0, wantRPM: 350, rpmDef: true},
+		{tier: "ultra 400", wantConc: 0, wantRPM: 500, rpmDef: true},
+	}
+	for _, tc := range cases {
+		auth := &Auth{ID: "tier-" + tc.tier, Provider: "opendesign", Metadata: map[string]any{"tier": tc.tier, "email": "User@Example.com"}}
+		got := m.loadLimitSettings(auth)
+		if got.limit != tc.wantConc || got.rpmLimit != tc.wantRPM || got.rpmDefaulted != tc.rpmDef {
+			t.Fatalf("tier %q settings = %+v, want conc=%d rpm=%d rpmDef=%v", tc.tier, got, tc.wantConc, tc.wantRPM, tc.rpmDef)
+		}
+		if got.rpmPoolKey != "opendesign:account:user@example.com" {
+			t.Fatalf("tier %q rpmPoolKey = %q", tc.tier, got.rpmPoolKey)
+		}
+	}
+
+	// Partial override: max_concurrent only preserves default max_rpm.
+	concOnly := &Auth{ID: "conc-only", Provider: "opendesign", Metadata: map[string]any{
+		"tier":             "go",
+		AttributeLoadLimit: map[string]any{"max_concurrent": 3},
+	}}
+	m.auths[concOnly.ID] = concOnly
+	stConc, _ := m.LoadLimitStatus(concOnly.ID)
+	if stConc.EffectiveLimit != 3 || stConc.Source != "explicit" || stConc.RPMEffectiveLimit != 1 || stConc.RPMSource != "default" {
+		t.Fatalf("conc-only status = %+v", stConc)
+	}
+	if cfg := stConc.ExplicitConfigMap(); len(cfg) != 1 || cfg["max_concurrent"] != 3 {
+		t.Fatalf("conc-only explicit map = %+v", cfg)
+	}
+
+	// Explicit max_rpm: 0 overrides Go default to unlimited while keeping concurrency default.
+	rpmZero := &Auth{ID: "rpm-zero", Provider: "opendesign", Metadata: map[string]any{
+		"tier":             "go",
+		AttributeLoadLimit: map[string]any{"max_rpm": 0},
+	}}
+	m.auths[rpmZero.ID] = rpmZero
+	stZero, _ := m.LoadLimitStatus(rpmZero.ID)
+	if stZero.EffectiveLimit != 10 || stZero.Source != "default" || stZero.RPMEffectiveLimit != 0 || stZero.RPMSource != "explicit" {
+		t.Fatalf("rpm-zero status = %+v", stZero)
+	}
+	if cfg := stZero.ExplicitConfigMap(); len(cfg) != 1 || cfg["max_rpm"] != 0 {
+		t.Fatalf("rpm-zero explicit map = %+v", cfg)
+	}
+}
+
+func TestLoadLimitGenericSlidingWindowRPM(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	current := time.Date(2027, 1, 2, 10, 15, 50, 0, time.UTC)
+	timeNow = func() time.Time { return current }
+
+	m := NewManager(nil, nil, nil)
+	a := &Auth{ID: "claude-rpm", Provider: "claude", Status: StatusActive, Metadata: map[string]any{
+		AttributeLoadLimit: map[string]any{"max_rpm": 2},
+	}}
+	m.auths[a.ID] = a
+
+	if ok, _ := m.tryConsumeRPMLimit(a); !ok {
+		t.Fatal("first RPM send failed")
+	}
+
+	current = current.Add(15 * time.Second) // 10:16:05Z (crosses minute boundary, still inside 60s window!)
+	if ok, _ := m.tryConsumeRPMLimit(a); !ok {
+		t.Fatal("second RPM send failed")
+	}
+
+	if ok, _ := m.tryConsumeRPMLimit(a); ok {
+		t.Fatal("third RPM send succeeded inside sliding 60s window")
+	}
+
+	// 60s after first hit (10:16:50Z) -> first hit expired, second still active.
+	current = time.Date(2027, 1, 2, 10, 16, 50, 0, time.UTC)
+	if ok, _ := m.tryConsumeRPMLimit(a); !ok {
+		t.Fatal("RPM send failed after oldest sliding hit expired")
+	}
+}
+
+func TestLoadLimitUpstreamOpenDesign429SyncsAccountRPM(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	current := time.Date(2027, 1, 2, 18, 8, 25, 0, time.UTC)
+	timeNow = func() time.Time { return current }
+
+	m := NewManager(nil, nil, nil)
+	ws1 := &Auth{ID: "od-429-ws1", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-1", "user_id": "acct-429"}}
+	ws2 := &Auth{ID: "od-429-ws2", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-2", "user_id": "acct-429"}}
+	m.auths[ws1.ID], m.auths[ws2.ID] = ws1, ws2
+
+	body := `{"error":{"code":"tier_limit_exceeded","message":"membership rpm limit exceeded: 2/1 resets 2027-01-02T18:09:00Z","details":{"current":2,"limit":1,"limit_kind":"rpm","reset_after_sec":35,"reset_at":"2027-01-02T18:09:00Z"}}}`
+	m.recordUpstreamRPMExhaustion(ws1, Result{
+		AuthID:   ws1.ID,
+		Provider: "opendesign",
+		Success:  false,
+		Error:    &Error{HTTPStatus: http.StatusTooManyRequests, Message: body},
+	}, current)
+
+	if !m.loadLimitBlocked(ws2) {
+		t.Fatal("sibling workspace ws2 should be blocked after upstream 429 on ws1")
+	}
+	if status, _ := m.LoadLimitStatus(ws2.ID); status.RPMUsed != 1 || status.RPMEffectiveLimit != 1 {
+		t.Fatalf("ws2 status during exhaustion = %+v", status)
+	}
+
+	current = time.Date(2027, 1, 2, 18, 9, 0, 0, time.UTC)
+	if m.loadLimitBlocked(ws2) {
+		t.Fatal("sibling workspace ws2 still blocked after reset_at")
+	}
+}
+
+func TestLoadLimitWaitWakesAtRPMReset(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	now := time.Date(2027, 1, 2, 10, 15, 59, 980_000_000, time.UTC) // 20ms before next minute
+	timeNow = func() time.Time { return now }
+
+	m := NewManager(nil, nil, nil)
+	ws := &Auth{ID: "od-wake", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-wake", "user_id": "u-wake"}}
+	m.auths[ws.ID] = ws
+	if ok, _ := m.tryConsumeRPMLimit(ws); !ok {
+		t.Fatal("consume RPM")
+	}
+
+	err := m.waitForLoadLimit(context.Background(), (5 * time.Second).Nanoseconds())
+	if err != nil {
+		t.Fatalf("waitForLoadLimit() = %v, want nil early wake at minute rollover", err)
+	}
+}
+
+func TestLoadLimitWaitImmediateWakeWhenRPMAlreadyRolledOver(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	now := time.Date(2027, 1, 2, 10, 15, 59, 999_000_000, time.UTC)
+	timeNow = func() time.Time { return now }
+
+	m := NewManager(nil, nil, nil)
+	ws := &Auth{ID: "od-rollover", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-roll", "user_id": "u-roll"}}
+	m.auths[ws.ID] = ws
+	if ok, _ := m.tryConsumeRPMLimit(ws); !ok {
+		t.Fatal("consume RPM")
+	}
+	ok, resetAt := m.tryConsumeRPMLimit(ws)
+	if ok || resetAt.IsZero() {
+		t.Fatalf("expected RPM blocked with resetAt, got ok=%v resetAt=%v", ok, resetAt)
+	}
+
+	// Simulate the minute rolling over between selection failure and wait entry.
+	now = resetAt
+	start := time.Now()
+	err := m.waitForLoadLimitUntil(context.Background(), (5 * time.Second).Nanoseconds(), resetAt)
+	if err != nil {
+		t.Fatalf("waitForLoadLimitUntil() = %v, want immediate nil wake", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("waitForLoadLimitUntil slept %v after resetAt already passed", elapsed)
+	}
+}
+
+func TestLoadLimitOpenDesignMixedEmailAndUserIDShareAccountRPMPool(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	current := time.Date(2027, 1, 2, 11, 20, 10, 0, time.UTC)
+	timeNow = func() time.Time { return current }
+
+	m := NewManager(nil, nil, nil)
+	legacyEmailOnly := &Auth{ID: "od-legacy", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-legacy", "email": "Shared@Example.com"}}
+	withUserID := &Auth{ID: "od-modern", Provider: "opendesign", Status: StatusActive, Metadata: map[string]any{"tier": "go", "workspace_id": "ws-modern", "user_id": "acct-shared", "email": "shared@example.com"}}
+	m.auths[legacyEmailOnly.ID], m.auths[withUserID.ID] = legacyEmailOnly, withUserID
+
+	sLegacy := m.loadLimitSettings(legacyEmailOnly)
+	sModern := m.loadLimitSettings(withUserID)
+	if sLegacy.rpmPoolKey != "opendesign:account:acct-shared" || sModern.rpmPoolKey != "opendesign:account:acct-shared" {
+		t.Fatalf("rpm pools diverged: legacy=%q modern=%q", sLegacy.rpmPoolKey, sModern.rpmPoolKey)
+	}
+	if ok, _ := m.tryConsumeRPMLimit(legacyEmailOnly); !ok {
+		t.Fatal("legacy RPM consume failed")
+	}
+	if !m.loadLimitBlocked(withUserID) {
+		t.Fatal("modern credential was not blocked by legacy email-only sibling in same account")
+	}
+}
+
+type loadLimitRefreshMockExecutor struct {
+	mockCustomErrorExecutor
+}
+
+func (e *loadLimitRefreshMockExecutor) Refresh(_ context.Context, auth *Auth) (*Auth, error) {
+	cloned := auth.Clone()
+	if cloned.Metadata == nil {
+		cloned.Metadata = make(map[string]any)
+	}
+	cloned.Metadata["access_token"] = "refreshed-token"
+	return cloned, nil
+}
+
+func TestLoadLimitCountTokensLocalSkipsRPMAndRetrySendChargesEachAttempt(t *testing.T) {
+	origNow := timeNow
+	defer func() { timeNow = origNow }()
+
+	current := time.Date(2027, 1, 2, 12, 0, 15, 0, time.UTC)
+	timeNow = func() time.Time { return current }
+
+	var execCalls int
+	exec := &loadLimitRefreshMockExecutor{
+		mockCustomErrorExecutor: mockCustomErrorExecutor{
+			identifier: "opendesign",
+			countFn: func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				return cliproxyexecutor.Response{Payload: []byte(`{"input_tokens":42}`)}, nil
+			},
+			executeFn: func(ctx context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+				cliproxyexecutor.MarkUpstreamAttempt(ctx)
+				execCalls++
+				if execCalls == 1 {
+					return cliproxyexecutor.Response{}, &Error{HTTPStatus: http.StatusUnauthorized, Message: "expired token"}
+				}
+				return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+			},
+		},
+	}
+	cred := newIssue7521Auth("od-count-and-retry")
+	cred.Provider = "opendesign"
+	cred.Metadata = map[string]any{
+		"tier":          "go",
+		"workspace_id":  "ws-1",
+		"user_id":       "u-count",
+		"access_token":  "initial-token",
+		"refresh_token": "refresh-tok",
+	}
+	cred.Attributes[AttributeLoadLimit] = `{"max_rpm":2}`
+	m := newIssue7521Manager(t, nil, exec, cred)
+	m.SetRetryConfig(0, 0, 0)
+
+	// Local CountTokens (does not mark upstream attempt) must not consume any RPM slot.
+	if _, err := m.ExecuteCount(context.Background(), []string{"opendesign"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("ExecuteCount() error = %v", err)
+	}
+	if st, _ := m.LoadLimitStatus(cred.ID); st.RPMUsed != 0 {
+		t.Fatalf("local CountTokens consumed RPM: %+v", st)
+	}
+
+	// Execute with a 401 refresh retry sends two upstream requests under one lease -> 2 RPM hits.
+	if _, err := m.Execute(context.Background(), []string{"opendesign"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if execCalls != 2 {
+		t.Fatalf("execCalls = %d, want 2", execCalls)
+	}
+	if st, _ := m.LoadLimitStatus(cred.ID); st.RPMUsed != 2 {
+		t.Fatalf("RPMUsed after initial + 401 retry send = %d, want 2 (%+v)", st.RPMUsed, st)
+	}
+
+	// Local CountTokens must still succeed even when RPM is exhausted.
+	if _, err := m.ExecuteCount(context.Background(), []string{"opendesign"}, cliproxyexecutor.Request{Model: issue7521PoolModel}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("local CountTokens blocked by exhausted RPM: %v", err)
+	}
+}
+
+func TestLoadLimitValidateAndApplyMetadata(t *testing.T) {
+	for _, valid := range []any{
+		nil,
+		map[string]any{"max_concurrent": 5},
+		map[string]any{"max-rpm": 10},
+		map[string]any{"max_concurrent": 0, "max_rpm": 0},
+	} {
+		if err := ValidateLoadLimit(valid); err != nil {
+			t.Fatalf("ValidateLoadLimit(%v) unexpected error: %v", valid, err)
+		}
+	}
+	for _, invalid := range []any{
+		map[string]any{},
+		map[string]any{"max_concurrent": -1},
+		map[string]any{"max_rpm": -2},
+		map[string]any{"max_rpm": 1.5},
+		map[string]any{"unknown": 3},
+		"invalid",
+	} {
+		if err := ValidateLoadLimit(invalid); err == nil {
+			t.Fatalf("ValidateLoadLimit(%v) succeeded, want error", invalid)
+		}
+	}
+
+	auth := &Auth{
+		ID:       "meta-roundtrip",
+		Provider: "claude",
+		Metadata: map[string]any{AttributeLoadLimit: map[string]any{"max_concurrent": 4, "max_rpm": 12}},
+	}
+	ApplyLoadLimitMetadata(auth)
+	auth.Metadata = nil
+	cfg := loadLimitConfigFromAuth(auth)
+	if cfg.MaxConcurrent == nil || *cfg.MaxConcurrent != 4 || cfg.MaxRPM == nil || *cfg.MaxRPM != 12 {
+		t.Fatalf("round-trip config from attributes = %+v", cfg)
 	}
 }

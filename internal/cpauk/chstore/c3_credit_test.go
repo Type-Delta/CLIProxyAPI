@@ -58,11 +58,22 @@ func TestC3CreditPricingRestartAndReprice(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := s.Reprice(ctx, RepriceOptions{Range: model.Range{Start: now, End: now.Add(time.Hour), TimeZone: "UTC"}}, nil)
-	if err != nil || result.Updated != 1 {
+	if err != nil || result.Updated != 0 {
 		t.Fatalf("reprice %+v %v", result, err)
 	}
 	rows, err = s.loadEvents(ctx, "attempt_id=?", event.AttemptID)
-	if err != nil || rows[0].KnownCost == nil || *rows[0].KnownCost != 0 || rows[0].PriceUSDPerCredit == nil || *rows[0].PriceUSDPerCredit != 0 {
+	if err != nil || rows[0].KnownCost == nil || *rows[0].KnownCost != 37_500_000 || rows[0].PriceUSDPerCredit == nil || *rows[0].PriceUSDPerCredit != rate {
+		t.Fatalf("locked credit price changed %+v %v", rows, err)
+	}
+	nextEvent := event
+	nextEvent.AttemptID = strings.Repeat("5", 32)
+	nextEvent.ProxyRequestID = strings.Repeat("6", 32)
+	nextEvent.RequestedAt = now.Add(2 * time.Minute)
+	if err := s.WriteBatch(ctx, []model.Event{nextEvent}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = s.loadEvents(ctx, "attempt_id=?", nextEvent.AttemptID)
+	if err != nil || len(rows) != 1 || rows[0].KnownCost == nil || *rows[0].KnownCost != 0 || rows[0].PriceUSDPerCredit == nil || *rows[0].PriceUSDPerCredit != 0 {
 		t.Fatalf("zero price %+v %v", rows, err)
 	}
 }

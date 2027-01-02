@@ -48,11 +48,13 @@ type EventLookup interface {
 type MaintenanceRequest struct {
 	Kind    string         `json:"kind"`
 	Options map[string]any `json:"options,omitempty"`
+	Params  map[string]any `json:"params,omitempty"`
 }
 
 type Maintenance interface {
 	Start(context.Context, MaintenanceRequest) (model.JobStatus, error)
 	Status(context.Context, string) (model.JobStatus, error)
+	List(context.Context, string) ([]model.JobStatus, error)
 	Cancel(context.Context, string) error
 }
 
@@ -1850,6 +1852,10 @@ func (p *maintenanceProxy) Status(ctx context.Context, jobID string) (model.JobS
 	return p.target().Status(ctx, jobID)
 }
 
+func (p *maintenanceProxy) List(ctx context.Context, kind string) ([]model.JobStatus, error) {
+	return p.target().List(ctx, kind)
+}
+
 func (p *maintenanceProxy) Cancel(ctx context.Context, jobID string) error {
 	return p.target().Cancel(ctx, jobID)
 }
@@ -1857,11 +1863,15 @@ func (p *maintenanceProxy) Cancel(ctx context.Context, jobID string) error {
 type maintenanceAdapter struct{ controller *maintenance.Controller }
 
 func (a maintenanceAdapter) Start(ctx context.Context, request MaintenanceRequest) (model.JobStatus, error) {
-	return a.controller.Start(ctx, maintenance.Request{Kind: request.Kind, Options: request.Options})
+	return a.controller.Start(ctx, maintenance.Request{Kind: request.Kind, Options: request.Options, Params: request.Params})
 }
 
 func (a maintenanceAdapter) Status(ctx context.Context, jobID string) (model.JobStatus, error) {
 	return a.controller.Status(ctx, jobID)
+}
+
+func (a maintenanceAdapter) List(ctx context.Context, kind string) ([]model.JobStatus, error) {
+	return a.controller.List(ctx, kind), nil
 }
 
 func (a maintenanceAdapter) Cancel(ctx context.Context, jobID string) error {
@@ -2066,6 +2076,9 @@ func (u unavailableMaintenance) Start(context.Context, MaintenanceRequest) (mode
 }
 func (u unavailableMaintenance) Status(context.Context, string) (model.JobStatus, error) {
 	return model.JobStatus{}, u.err
+}
+func (u unavailableMaintenance) List(context.Context, string) ([]model.JobStatus, error) {
+	return nil, u.err
 }
 func (u unavailableMaintenance) Cancel(context.Context, string) error { return u.err }
 

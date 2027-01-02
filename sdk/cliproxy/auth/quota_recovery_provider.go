@@ -8,12 +8,13 @@ import "strings"
 // OpenCode credential served through another adapter is still probed and read
 // as OpenCode.
 const (
-	quotaRecoveryProviderZai        = "zai"
-	quotaRecoveryProviderOpenCodeGo = "opencode-go"
-	quotaRecoveryProviderCodex      = "codex"
-	quotaRecoveryProviderClaude     = "claude"
-	quotaRecoveryProviderKiro       = "kiro"
-	quotaRecoveryProviderOpenDesign = "opendesign"
+	quotaRecoveryProviderZai         = "zai"
+	quotaRecoveryProviderOpenCodeGo  = "opencode-go"
+	quotaRecoveryProviderCodex       = "codex"
+	quotaRecoveryProviderClaude      = "claude"
+	quotaRecoveryProviderKiro        = "kiro"
+	quotaRecoveryProviderOpenDesign  = "opendesign"
+	quotaRecoveryProviderAntigravity = "antigravity"
 )
 
 // QuotaRecoveryProviderForAuth resolves the provider identity that owns a
@@ -63,6 +64,8 @@ func quotaRecoveryIdentityForProviderName(name string) string {
 		return quotaRecoveryProviderKiro
 	case compact == quotaRecoveryProviderOpenDesign:
 		return quotaRecoveryProviderOpenDesign
+	case compact == quotaRecoveryProviderAntigravity:
+		return quotaRecoveryProviderAntigravity
 	case strings.Contains(compact, "opencode") && strings.Contains(compact, "go"):
 		return quotaRecoveryProviderOpenCodeGo
 	case strings.Contains(compact, "zai"):

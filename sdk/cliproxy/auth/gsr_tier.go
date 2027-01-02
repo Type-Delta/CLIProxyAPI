@@ -58,13 +58,20 @@ func gsrAllowanceDetails(auth *Auth, provider string) (GSRAllowanceTier, string,
 			return tier, "override", gsrAllowanceMultiplier(tier)
 		}
 	}
-	for i, raw := range []string{auth.Attributes["plan_type"], stringMetadata(auth.Metadata, "plan_type"), tierSignal(auth.Quota.Signals, provider)} {
-		if tier, ok := parseGSRProviderPlan(provider, raw); ok {
-			multiplier := gsrPlanMultiplier(provider, raw, tier)
-			if i == 2 {
-				return tier, "signal", multiplier
-			}
-			return tier, "plan", multiplier
+	planInputs := []struct {
+		raw    string
+		source string
+	}{
+		{raw: auth.Attributes["plan_type"], source: "plan"},
+		{raw: stringMetadata(auth.Metadata, "plan_type"), source: "plan"},
+		{raw: auth.Attributes["paid_tier"], source: "plan"},
+		{raw: stringMetadata(auth.Metadata, "paid_tier"), source: "plan"},
+		{raw: tierSignal(auth.Quota.Signals, provider), source: "signal"},
+	}
+	for _, input := range planInputs {
+		if tier, ok := parseGSRProviderPlan(provider, input.raw); ok {
+			multiplier := gsrPlanMultiplier(provider, input.raw, tier)
+			return tier, input.source, multiplier
 		}
 	}
 	return GSRAllowanceUnknown, "", 1
@@ -101,6 +108,17 @@ func gsrPlanMultiplier(provider, raw string, tier GSRAllowanceTier) int64 {
 			return 6
 		case "max", "ultra":
 			return 14
+		}
+	case "antigravity":
+		switch plan {
+		case "free", "free-tier", "free_tier", "freetier":
+			return 0
+		case "pro", "g1-pro-tier", "standard-tier":
+			return 1
+		case "ultra-lite", "ultra_lite", "ultralite", "g1-ultra-lite-tier":
+			return 6
+		case "ultra", "g1-ultra-tier":
+			return 25
 		}
 	}
 	return gsrAllowanceMultiplier(tier)
@@ -174,6 +192,17 @@ func parseGSRProviderPlan(provider, raw string) (GSRAllowanceTier, bool) {
 		case "pro+", "pro plus", "proplus":
 			return GSRAllowancePremium, true
 		case "power":
+			return GSRAllowanceMax, true
+		}
+	case "antigravity":
+		switch normalized {
+		case "free", "free-tier", "free_tier", "freetier", "unknown":
+			return GSRAllowanceUnknown, true
+		case "pro", "g1-pro-tier", "standard-tier":
+			return GSRAllowancePro, true
+		case "ultra-lite", "ultra_lite", "ultralite", "g1-ultra-lite-tier":
+			return GSRAllowancePremium, true
+		case "ultra", "g1-ultra-tier":
 			return GSRAllowanceMax, true
 		}
 	default:

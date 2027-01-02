@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -20,11 +22,13 @@ const (
 	ErrorCodeLoadLimit = "load_limit"
 )
 
-// LoadLimitConfig is the provider-neutral concurrency setting. A non-positive
-// value means unlimited. The pointer preserves the difference between an
-// explicit setting and an omitted setting so provider defaults can apply.
+// LoadLimitConfig holds provider-neutral concurrency and requests-per-minute
+// settings. A non-positive value means explicit unlimited. Pointer fields
+// preserve the difference between an explicit setting and an omitted setting
+// so provider defaults can apply independently per dimension.
 type LoadLimitConfig struct {
 	MaxConcurrent *int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
+	MaxRPM        *int `yaml:"max-rpm,omitempty" json:"max-rpm,omitempty"`
 }
 
 // wrapLoadLimitStreamResult forwards stream chunks and releases the load slot
@@ -84,10 +88,15 @@ func wrapLoadLimitStreamResult(ctx context.Context, result *cliproxyexecutor.Str
 }
 
 type loadLimitSettings struct {
-	limit      int
-	configured bool
-	defaulted  bool
-	poolKey    string
+	limit          int
+	configured     bool
+	defaulted      bool
+	poolKey        string
+	rpmLimit       int
+	rpmConfigured  bool
+	rpmDefaulted   bool
+	rpmPoolKey     string
+	rpmFixedMinute bool
 }
 
 type loadLimitedAffinityKey struct{}
@@ -126,10 +135,22 @@ type loadLimitPool struct {
 	member map[string]int
 }
 
+type rpmHit struct {
+	at     time.Time
+	authID string
+}
+
+type rpmLimitPool struct {
+	fixedMinute    bool
+	hits           []rpmHit
+	exhaustedUntil time.Time
+}
+
 type loadLimitTracker struct {
-	mu     sync.Mutex
-	pools  map[string]*loadLimitPool
-	notify chan struct{}
+	mu       sync.Mutex
+	pools    map[string]*loadLimitPool
+	rpmPools map[string]*rpmLimitPool
+	notify   chan struct{}
 }
 
 type loadLimitLease struct {
@@ -153,18 +174,45 @@ func isLoadLimitError(err error) bool {
 }
 
 type LoadLimitStatus struct {
-	InFlight       int    `json:"load_in_flight"`
-	InFlightSelf   int    `json:"load_in_flight_self"`
-	EffectiveLimit int    `json:"load_limit"`
-	Explicit       bool   `json:"load_limit_explicit"`
-	Default        bool   `json:"load_limit_default"`
-	MemberLimit    int    `json:"-"`
-	Source         string `json:"load_limit_source"`
-	Pool           string `json:"load_pool"`
+	InFlight          int    `json:"load_in_flight"`
+	InFlightSelf      int    `json:"load_in_flight_self"`
+	EffectiveLimit    int    `json:"load_limit"`
+	Explicit          bool   `json:"load_limit_explicit"`
+	Default           bool   `json:"load_limit_default"`
+	MemberLimit       int    `json:"-"`
+	Source            string `json:"load_limit_source"`
+	Pool              string `json:"load_pool"`
+	RPMUsed           int    `json:"load_rpm_used"`
+	RPMUsedSelf       int    `json:"load_rpm_used_self"`
+	RPMEffectiveLimit int    `json:"load_rpm_limit"`
+	RPMExplicit       bool   `json:"load_rpm_limit_explicit"`
+	RPMDefault        bool   `json:"load_rpm_limit_default"`
+	RPMMemberLimit    int    `json:"-"`
+	RPMSource         string `json:"load_rpm_limit_source"`
+	RPMPool           string `json:"load_rpm_pool"`
+}
+
+// ExplicitConfigMap returns the wire map of explicitly configured load-limit fields.
+func (s LoadLimitStatus) ExplicitConfigMap() map[string]int {
+	if !s.Explicit && !s.RPMExplicit {
+		return nil
+	}
+	out := make(map[string]int, 2)
+	if s.Explicit {
+		out["max_concurrent"] = s.MemberLimit
+	}
+	if s.RPMExplicit {
+		out["max_rpm"] = s.RPMMemberLimit
+	}
+	return out
 }
 
 func newLoadLimitTracker() *loadLimitTracker {
-	return &loadLimitTracker{pools: make(map[string]*loadLimitPool), notify: make(chan struct{})}
+	return &loadLimitTracker{
+		pools:    make(map[string]*loadLimitPool),
+		rpmPools: make(map[string]*rpmLimitPool),
+		notify:   make(chan struct{}),
+	}
 }
 
 func (t *loadLimitTracker) poolLocked(key string) *loadLimitPool {
@@ -176,7 +224,229 @@ func (t *loadLimitTracker) poolLocked(key string) *loadLimitPool {
 	return p
 }
 
-func (t *loadLimitTracker) acquire(authID, poolKey string, memberLimit, poolLimit int, members bool) (*loadLimitLease, bool) {
+func (t *loadLimitTracker) rpmPoolLocked(key string, fixedMinute bool) *rpmLimitPool {
+	if t.rpmPools == nil {
+		t.rpmPools = make(map[string]*rpmLimitPool)
+	}
+	p := t.rpmPools[key]
+	if p == nil {
+		p = &rpmLimitPool{fixedMinute: fixedMinute}
+		t.rpmPools[key] = p
+	} else {
+		p.fixedMinute = fixedMinute
+	}
+	return p
+}
+
+func pruneRPMPoolLocked(p *rpmLimitPool, now time.Time) {
+	if p == nil {
+		return
+	}
+	if !p.exhaustedUntil.IsZero() && !p.exhaustedUntil.After(now) {
+		p.exhaustedUntil = time.Time{}
+	}
+	if len(p.hits) == 0 {
+		return
+	}
+	var cutoff time.Time
+	if p.fixedMinute {
+		cutoff = now.UTC().Truncate(time.Minute)
+	} else {
+		cutoff = now.Add(-time.Minute)
+	}
+	keep := 0
+	for _, hit := range p.hits {
+		if p.fixedMinute {
+			if !hit.at.Before(cutoff) {
+				p.hits[keep] = hit
+				keep++
+			}
+		} else if hit.at.After(cutoff) {
+			p.hits[keep] = hit
+			keep++
+		}
+	}
+	clear(p.hits[keep:])
+	p.hits = p.hits[:keep]
+}
+
+type countTokensOperationContextKey struct{}
+
+func withCountTokensOperation(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, countTokensOperationContextKey{}, true)
+}
+
+func isCountTokensOperationContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(countTokensOperationContextKey{}).(bool)
+	return v
+}
+
+type loadLimitWaitError struct {
+	err     *Error
+	resetAt time.Time
+}
+
+func (e *loadLimitWaitError) Error() string {
+	if e == nil || e.err == nil {
+		return ""
+	}
+	return e.err.Error()
+}
+
+func (e *loadLimitWaitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func newLoadLimitError(resetAt time.Time) error {
+	base := &Error{
+		Code:       ErrorCodeLoadLimit,
+		Message:    "all credentials are at their load limit",
+		Retryable:  true,
+		HTTPStatus: http.StatusTooManyRequests,
+	}
+	if resetAt.IsZero() {
+		return base
+	}
+	return &loadLimitWaitError{err: base, resetAt: resetAt}
+}
+
+func loadLimitResetAtFromError(err error) time.Time {
+	var waitErr *loadLimitWaitError
+	if errors.As(err, &waitErr) && waitErr != nil {
+		return waitErr.resetAt
+	}
+	return time.Time{}
+}
+
+func (t *loadLimitTracker) rpmStateLocked(poolKey, authID string, now time.Time) (int, int, bool, time.Time, time.Time) {
+	if t == nil || poolKey == "" {
+		return 0, 0, false, time.Time{}, time.Time{}
+	}
+	p := t.rpmPools[poolKey]
+	if p == nil {
+		return 0, 0, false, time.Time{}, time.Time{}
+	}
+	pruneRPMPoolLocked(p, now)
+	if len(p.hits) == 0 && p.exhaustedUntil.IsZero() {
+		delete(t.rpmPools, poolKey)
+		return 0, 0, false, time.Time{}, time.Time{}
+	}
+	self := 0
+	var earliestSelf time.Time
+	for _, hit := range p.hits {
+		if hit.authID == authID {
+			self++
+			if earliestSelf.IsZero() || hit.at.Before(earliestSelf) {
+				earliestSelf = hit.at
+			}
+		}
+	}
+	exhausted := p.exhaustedUntil.After(now)
+	var poolReset, selfReset time.Time
+	if exhausted {
+		poolReset = p.exhaustedUntil
+		selfReset = p.exhaustedUntil
+	} else {
+		if len(p.hits) > 0 {
+			if p.fixedMinute {
+				poolReset = now.UTC().Truncate(time.Minute).Add(time.Minute)
+			} else {
+				poolReset = p.hits[0].at.Add(time.Minute)
+			}
+		}
+		if self > 0 {
+			if p.fixedMinute {
+				selfReset = now.UTC().Truncate(time.Minute).Add(time.Minute)
+			} else if !earliestSelf.IsZero() {
+				selfReset = earliestSelf.Add(time.Minute)
+			}
+		}
+	}
+	return len(p.hits), self, exhausted, poolReset, selfReset
+}
+
+func (t *loadLimitTracker) rpmCountLocked(poolKey, authID string, now time.Time) (int, int, bool) {
+	total, self, exhausted, _, _ := t.rpmStateLocked(poolKey, authID, now)
+	return total, self, exhausted
+}
+
+func (t *loadLimitTracker) rpmState(poolKey, authID string, now time.Time) (int, int, bool, time.Time, time.Time) {
+	if t == nil {
+		return 0, 0, false, time.Time{}, time.Time{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rpmStateLocked(poolKey, authID, now)
+}
+
+func (t *loadLimitTracker) rpmCount(poolKey, authID string, now time.Time) (int, int, bool) {
+	if t == nil {
+		return 0, 0, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rpmCountLocked(poolKey, authID, now)
+}
+
+func (t *loadLimitTracker) markRPMExhausted(poolKey string, fixedMinute bool, until time.Time) {
+	if t == nil || poolKey == "" {
+		return
+	}
+	now := timeNow()
+	if !until.After(now) {
+		return
+	}
+	t.mu.Lock()
+	p := t.rpmPoolLocked(poolKey, fixedMinute)
+	pruneRPMPoolLocked(p, now)
+	if until.After(p.exhaustedUntil) {
+		p.exhaustedUntil = until
+	}
+	close(t.notify)
+	t.notify = make(chan struct{})
+	t.mu.Unlock()
+}
+
+func (t *loadLimitTracker) nextRPMWake(now time.Time) time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var earliest time.Time
+	for key, p := range t.rpmPools {
+		pruneRPMPoolLocked(p, now)
+		if len(p.hits) == 0 && p.exhaustedUntil.IsZero() {
+			delete(t.rpmPools, key)
+			continue
+		}
+		var candidate time.Time
+		if p.exhaustedUntil.After(now) {
+			candidate = p.exhaustedUntil
+		} else if len(p.hits) > 0 {
+			if p.fixedMinute {
+				candidate = now.UTC().Truncate(time.Minute).Add(time.Minute)
+			} else {
+				candidate = p.hits[0].at.Add(time.Minute)
+			}
+		}
+		if candidate.After(now) && (earliest.IsZero() || candidate.Before(earliest)) {
+			earliest = candidate
+		}
+	}
+	return earliest
+}
+
+func (t *loadLimitTracker) acquireConcurrency(authID, poolKey string, memberLimit, poolLimit int) (*loadLimitLease, bool) {
 	if t == nil || authID == "" {
 		return nil, false
 	}
@@ -189,12 +459,63 @@ func (t *loadLimitTracker) acquire(authID, poolKey string, memberLimit, poolLimi
 	if poolLimit > 0 && p.count >= poolLimit {
 		return nil, false
 	}
-	if !members {
-		return nil, false
-	}
 	p.count++
 	p.member[authID]++
 	return &loadLimitLease{tracker: t, poolKey: poolKey, authID: authID}, true
+}
+
+func rpmBlockReset(rpmTotal, rpmSelf int, rpmExhausted bool, poolReset, selfReset time.Time, rpmMemberLimit, rpmPoolLimit int, rpmConfigured bool) (bool, time.Time) {
+	var resetAt time.Time
+	blocked := false
+	addReset := func(candidate time.Time) {
+		if candidate.IsZero() {
+			return
+		}
+		if resetAt.IsZero() || candidate.After(resetAt) {
+			resetAt = candidate
+		}
+	}
+	if rpmExhausted && (rpmMemberLimit > 0 || rpmPoolLimit > 0 || !rpmConfigured) {
+		blocked = true
+		addReset(poolReset)
+	}
+	if rpmMemberLimit > 0 && rpmSelf >= rpmMemberLimit {
+		blocked = true
+		addReset(selfReset)
+	}
+	if rpmPoolLimit > 0 && rpmTotal >= rpmPoolLimit {
+		blocked = true
+		addReset(poolReset)
+	}
+	return blocked, resetAt
+}
+
+func (t *loadLimitTracker) tryConsumeRPM(authID, rpmPoolKey string, rpmFixedMinute bool, rpmMemberLimit, rpmPoolLimit int, rpmConfigured bool, now time.Time) (bool, time.Time) {
+	if t == nil || authID == "" || rpmPoolKey == "" {
+		return true, time.Time{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	rpmTotal, rpmSelf, rpmExhausted, poolReset, selfReset := t.rpmStateLocked(rpmPoolKey, authID, now)
+	if blocked, resetAt := rpmBlockReset(rpmTotal, rpmSelf, rpmExhausted, poolReset, selfReset, rpmMemberLimit, rpmPoolLimit, rpmConfigured); blocked {
+		return false, resetAt
+	}
+	if rpmMemberLimit > 0 || rpmPoolLimit > 0 {
+		rp := t.rpmPoolLocked(rpmPoolKey, rpmFixedMinute)
+		rp.hits = append(rp.hits, rpmHit{at: now, authID: authID})
+	}
+	return true, time.Time{}
+}
+
+func (t *loadLimitTracker) recordRPMHit(authID, rpmPoolKey string, rpmFixedMinute bool, rpmMemberLimit, rpmPoolLimit int, now time.Time) {
+	if t == nil || authID == "" || rpmPoolKey == "" || (rpmMemberLimit <= 0 && rpmPoolLimit <= 0) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	rp := t.rpmPoolLocked(rpmPoolKey, rpmFixedMinute)
+	pruneRPMPoolLocked(rp, now)
+	rp.hits = append(rp.hits, rpmHit{at: now, authID: authID})
 }
 
 func (l *loadLimitLease) release() {
@@ -237,26 +558,132 @@ func (t *loadLimitTracker) count(poolKey, authID string) (int, int, <-chan struc
 	return p.count, p.member[authID], t.notify
 }
 
+func normalizeOpenDesignTier(raw string) string {
+	normalized := strings.ToLower(strings.TrimSpace(raw))
+	normalized = strings.ReplaceAll(normalized, "-", "_")
+	normalized = strings.ReplaceAll(normalized, " ", "_")
+	return normalized
+}
+
+func openDesignTierForAuth(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	tier := normalizeOpenDesignTier(stringValue(auth.Metadata, "tier"))
+	if tier == "" {
+		tier = normalizeOpenDesignTier(auth.Attributes["tier"])
+	}
+	return tier
+}
+
+func openDesignUserID(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if userID := stringValue(auth.Metadata, "user_id"); userID != "" {
+		return userID
+	}
+	return strings.TrimSpace(auth.Attributes["user_id"])
+}
+
+func openDesignEmail(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	if email := strings.ToLower(stringValue(auth.Metadata, "email")); email != "" {
+		return email
+	}
+	if email := strings.ToLower(strings.TrimSpace(auth.Attributes["email"])); email != "" {
+		return email
+	}
+	if label := strings.ToLower(strings.TrimSpace(auth.Label)); strings.Contains(label, "@") {
+		return label
+	}
+	return ""
+}
+
+// openDesignAccountPoolKeyLocked resolves a canonical account RPM pool across
+// all registered OpenDesign credentials so an email-only legacy credential and
+// a sibling carrying both email and user_id share the same RPM bucket.
+func (m *Manager) openDesignAccountPoolKeyLocked(auth *Auth) string {
+	if auth == nil {
+		return ""
+	}
+	userID := openDesignUserID(auth)
+	email := openDesignEmail(auth)
+	if userID == "" && email != "" && m != nil {
+		var canonical string
+		for _, member := range m.auths {
+			if member == nil || !strings.EqualFold(strings.TrimSpace(member.Provider), "opendesign") {
+				continue
+			}
+			if openDesignEmail(member) != email {
+				continue
+			}
+			if memberUserID := openDesignUserID(member); memberUserID != "" {
+				if canonical == "" || memberUserID < canonical {
+					canonical = memberUserID
+				}
+			}
+		}
+		if canonical != "" {
+			userID = canonical
+		}
+	}
+	if userID != "" {
+		return "opendesign:account:" + userID
+	}
+	if email != "" {
+		return "opendesign:account:" + email
+	}
+	return ""
+}
+
 func (m *Manager) loadLimitSettings(auth *Auth) loadLimitSettings {
 	if auth == nil {
 		return loadLimitSettings{}
 	}
-	limit, explicit := loadLimitValue(auth)
-	defaulted := false
-	if !explicit && strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
-		tier := strings.ToLower(strings.TrimSpace(stringValue(auth.Metadata, "tier")))
-		if tier == "" {
-			tier = strings.ToLower(strings.TrimSpace(auth.Attributes["tier"]))
-		}
+	if m != nil {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+	}
+	return m.loadLimitSettingsLocked(auth)
+}
+
+func (m *Manager) loadLimitSettingsLocked(auth *Auth) loadLimitSettings {
+	if auth == nil {
+		return loadLimitSettings{}
+	}
+	cfg := loadLimitConfigFromAuth(auth)
+	isOpenDesign := strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign")
+	tier := ""
+	if isOpenDesign {
+		tier = openDesignTierForAuth(auth)
+	}
+
+	limit, explicit, defaulted := 0, false, false
+	if cfg.MaxConcurrent != nil {
+		limit, explicit = *cfg.MaxConcurrent, true
+	} else if isOpenDesign {
 		if value, ok := opendesignLoadDefaults[tier]; ok {
-			limit, explicit, defaulted = value, false, true
+			limit, defaulted = value, true
 		}
 	}
+
+	rpmLimit, rpmExplicit, rpmDefaulted := 0, false, false
+	if cfg.MaxRPM != nil {
+		rpmLimit, rpmExplicit = *cfg.MaxRPM, true
+	} else if isOpenDesign {
+		if value, ok := opendesignRPMDefaults[tier]; ok {
+			rpmLimit, rpmDefaulted = value, true
+		}
+	}
+
 	poolKey := stringValue(auth.Metadata, AttributeLoadPool)
 	if poolKey == "" {
 		poolKey = strings.TrimSpace(auth.Attributes[AttributeLoadPool])
 	}
-	if strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
+	if isOpenDesign {
 		workspace := stringValue(auth.Metadata, "workspace_id")
 		if workspace == "" {
 			workspace = strings.TrimSpace(auth.Attributes["workspace_id"])
@@ -268,47 +695,126 @@ func (m *Manager) loadLimitSettings(auth *Auth) loadLimitSettings {
 	if poolKey == "" {
 		poolKey = "auth:" + auth.ID
 	}
-	return loadLimitSettings{limit: limit, configured: explicit, defaulted: defaulted, poolKey: poolKey}
+
+	rpmPoolKey := poolKey
+	rpmFixedMinute := false
+	if isOpenDesign {
+		rpmFixedMinute = true
+		if accountPool := m.openDesignAccountPoolKeyLocked(auth); accountPool != "" {
+			rpmPoolKey = accountPool
+		}
+	}
+
+	return loadLimitSettings{
+		limit:          limit,
+		configured:     explicit,
+		defaulted:      defaulted,
+		poolKey:        poolKey,
+		rpmLimit:       rpmLimit,
+		rpmConfigured:  rpmExplicit,
+		rpmDefaulted:   rpmDefaulted,
+		rpmPoolKey:     rpmPoolKey,
+		rpmFixedMinute: rpmFixedMinute,
+	}
 }
 
 // Provider defaults live in one table so adding another provider does not
-// change the generic gate.
+// change the generic gate. OpenDesign concurrency is workspace-scoped, while
+// OpenDesign RPM is account/membership-scoped on fixed UTC minute boundaries.
 var opendesignLoadDefaults = map[string]int{"go": 10, "plus": 20, "pro": 30, "max": 50}
+var opendesignRPMDefaults = map[string]int{"go": 1, "ultra_200": 200, "ultra_300": 350, "ultra_400": 500}
 
-func loadLimitValue(auth *Auth) (int, bool) {
-	if auth == nil {
-		return 0, false
-	}
-	if value, ok := loadLimitFromAny(auth.Metadata[AttributeLoadLimit]); ok {
-		return value, true
-	}
-	if raw := strings.TrimSpace(auth.Attributes[AttributeLoadLimit]); raw != "" {
-		var config LoadLimitConfig
-		if err := json.Unmarshal([]byte(raw), &config); err == nil && config.MaxConcurrent != nil {
-			return *config.MaxConcurrent, true
-		}
-	}
-	return 0, false
+func hasExplicitLoadLimit(auth *Auth) bool {
+	cfg := loadLimitConfigFromAuth(auth)
+	return cfg.MaxConcurrent != nil || cfg.MaxRPM != nil
 }
 
-func loadLimitFromAny(value any) (int, bool) {
-	if value == nil {
-		return 0, false
+func loadLimitConfigFromAuth(auth *Auth) LoadLimitConfig {
+	if auth == nil {
+		return LoadLimitConfig{}
 	}
-	if config, ok := value.(map[string]any); ok {
-		for key, item := range config {
-			if strings.EqualFold(strings.ReplaceAll(key, "_", "-"), "max-concurrent") {
-				return integerValue(item)
+	if cfg, err := parseLoadLimitConfig(auth.Metadata[AttributeLoadLimit]); err == nil && (cfg.MaxConcurrent != nil || cfg.MaxRPM != nil) {
+		return cfg
+	}
+	if raw := strings.TrimSpace(auth.Attributes[AttributeLoadLimit]); raw != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+			if cfg, errCfg := parseLoadLimitConfig(parsed); errCfg == nil {
+				return cfg
 			}
 		}
-		return 0, true
 	}
-	var config LoadLimitConfig
-	raw, errMarshal := json.Marshal(value)
-	if errMarshal == nil && json.Unmarshal(raw, &config) == nil && config.MaxConcurrent != nil {
-		return *config.MaxConcurrent, true
+	return LoadLimitConfig{}
+}
+
+func parseLoadLimitConfig(value any) (LoadLimitConfig, error) {
+	if value == nil {
+		return LoadLimitConfig{}, nil
 	}
-	return 0, false
+	switch typed := value.(type) {
+	case LoadLimitConfig:
+		return validateParsedLoadLimitConfig(typed)
+	case *LoadLimitConfig:
+		if typed == nil {
+			return LoadLimitConfig{}, nil
+		}
+		return validateParsedLoadLimitConfig(*typed)
+	case map[string]any:
+		return parseLoadLimitMap(typed)
+	default:
+		raw, errMarshal := json.Marshal(value)
+		if errMarshal != nil {
+			return LoadLimitConfig{}, fmt.Errorf("load_limit must be an object with max_concurrent or max_rpm")
+		}
+		var asMap map[string]any
+		if errUnmarshal := json.Unmarshal(raw, &asMap); errUnmarshal != nil {
+			return LoadLimitConfig{}, fmt.Errorf("load_limit must be an object with max_concurrent or max_rpm")
+		}
+		return parseLoadLimitMap(asMap)
+	}
+}
+
+func parseLoadLimitMap(raw map[string]any) (LoadLimitConfig, error) {
+	var cfg LoadLimitConfig
+	for key, item := range raw {
+		normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(key), "_", "-"))
+		switch normalized {
+		case "max-concurrent":
+			if item == nil {
+				continue
+			}
+			v, ok := integerValue(item)
+			if !ok || v < 0 {
+				return LoadLimitConfig{}, fmt.Errorf("load_limit.max_concurrent must be a non-negative integer")
+			}
+			cfg.MaxConcurrent = &v
+		case "max-rpm":
+			if item == nil {
+				continue
+			}
+			v, ok := integerValue(item)
+			if !ok || v < 0 {
+				return LoadLimitConfig{}, fmt.Errorf("load_limit.max_rpm must be a non-negative integer")
+			}
+			cfg.MaxRPM = &v
+		default:
+			return LoadLimitConfig{}, fmt.Errorf("load_limit contains unsupported field %q", key)
+		}
+	}
+	return validateParsedLoadLimitConfig(cfg)
+}
+
+func validateParsedLoadLimitConfig(cfg LoadLimitConfig) (LoadLimitConfig, error) {
+	if cfg.MaxConcurrent == nil && cfg.MaxRPM == nil {
+		return LoadLimitConfig{}, fmt.Errorf("load_limit must contain max_concurrent or max_rpm")
+	}
+	if cfg.MaxConcurrent != nil && *cfg.MaxConcurrent < 0 {
+		return LoadLimitConfig{}, fmt.Errorf("load_limit.max_concurrent must be a non-negative integer")
+	}
+	if cfg.MaxRPM != nil && *cfg.MaxRPM < 0 {
+		return LoadLimitConfig{}, fmt.Errorf("load_limit.max_rpm must be a non-negative integer")
+	}
+	return cfg, nil
 }
 
 func integerValue(value any) (int, bool) {
@@ -341,10 +847,11 @@ func stringValue(values map[string]any, key string) string {
 	return strings.TrimSpace(value)
 }
 
-func (m *Manager) loadLimitSnapshot(auth *Auth) (loadLimitSettings, int, int) {
+func (m *Manager) loadLimitSnapshot(auth *Auth) (loadLimitSettings, int, int, int, int, bool) {
 	settings := m.loadLimitSettings(auth)
 	count, self, _ := m.loadLimits.count(settings.poolKey, auth.ID)
-	return settings, count, self
+	rpmTotal, rpmSelf, rpmExhausted := m.loadLimits.rpmCount(settings.rpmPoolKey, auth.ID, timeNow())
+	return settings, count, self, rpmTotal, rpmSelf, rpmExhausted
 }
 
 func (m *Manager) loadLimitPoolLimit(settings loadLimitSettings, auth *Auth) int {
@@ -371,7 +878,7 @@ func (m *Manager) loadLimitPoolLimitLocked(settings loadLimitSettings) int {
 		if member == nil || isAuthDisabled(member) {
 			continue
 		}
-		memberSettings := m.loadLimitSettings(member)
+		memberSettings := m.loadLimitSettingsLocked(member)
 		if memberSettings.poolKey != settings.poolKey {
 			continue
 		}
@@ -382,14 +889,56 @@ func (m *Manager) loadLimitPoolLimitLocked(settings loadLimitSettings) int {
 	return limit
 }
 
-func (m *Manager) loadLimitBlockedLocked(auth *Auth) bool {
-	if m == nil || auth == nil || m.loadLimits == nil {
-		return false
+func (m *Manager) loadLimitRPMPoolLimit(settings loadLimitSettings) int {
+	if m == nil || settings.rpmPoolKey == "" {
+		return max(0, settings.rpmLimit)
 	}
-	settings := m.loadLimitSettings(auth)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.loadLimitRPMPoolLimitLocked(settings)
+}
+
+func (m *Manager) loadLimitRPMPoolLimitLocked(settings loadLimitSettings) int {
+	if m == nil || settings.rpmPoolKey == "" || strings.HasPrefix(settings.rpmPoolKey, "auth:") {
+		return max(0, settings.rpmLimit)
+	}
+	limit := max(0, settings.rpmLimit)
+	for _, member := range m.auths {
+		if member == nil || isAuthDisabled(member) {
+			continue
+		}
+		memberSettings := m.loadLimitSettingsLocked(member)
+		if memberSettings.rpmPoolKey != settings.rpmPoolKey {
+			continue
+		}
+		if memberSettings.rpmLimit > 0 && (limit == 0 || memberSettings.rpmLimit < limit) {
+			limit = memberSettings.rpmLimit
+		}
+	}
+	return limit
+}
+
+func (m *Manager) loadLimitBlockedWithResetLocked(auth *Auth, now time.Time, checkRPM bool) (bool, time.Time) {
+	if m == nil || auth == nil || m.loadLimits == nil {
+		return false, time.Time{}
+	}
+	settings := m.loadLimitSettingsLocked(auth)
 	count, self, _ := m.loadLimits.count(settings.poolKey, auth.ID)
 	poolLimit := m.loadLimitPoolLimitLocked(settings)
-	return (settings.limit > 0 && self >= settings.limit) || (poolLimit > 0 && count >= poolLimit)
+	if (settings.limit > 0 && self >= settings.limit) || (poolLimit > 0 && count >= poolLimit) {
+		return true, time.Time{}
+	}
+	if !checkRPM {
+		return false, time.Time{}
+	}
+	rpmTotal, rpmSelf, rpmExhausted, poolReset, selfReset := m.loadLimits.rpmState(settings.rpmPoolKey, auth.ID, now)
+	rpmPoolLimit := m.loadLimitRPMPoolLimitLocked(settings)
+	return rpmBlockReset(rpmTotal, rpmSelf, rpmExhausted, poolReset, selfReset, settings.rpmLimit, rpmPoolLimit, settings.rpmConfigured)
+}
+
+func (m *Manager) loadLimitBlockedLocked(auth *Auth) bool {
+	blocked, _ := m.loadLimitBlockedWithResetLocked(auth, timeNow(), true)
+	return blocked
 }
 
 func (m *Manager) loadLimitBlocked(auth *Auth) bool {
@@ -410,9 +959,92 @@ func (m *Manager) acquireLoadLimit(auth *Auth) (*loadLimitLease, bool) {
 	if current := m.auths[auth.ID]; current != nil {
 		auth = current
 	}
-	settings := m.loadLimitSettings(auth)
+	settings := m.loadLimitSettingsLocked(auth)
 	poolLimit := m.loadLimitPoolLimitLocked(settings)
-	return m.loadLimits.acquire(auth.ID, settings.poolKey, settings.limit, poolLimit, true)
+	return m.loadLimits.acquireConcurrency(auth.ID, settings.poolKey, settings.limit, poolLimit)
+}
+
+func (m *Manager) tryConsumeRPMLimit(auth *Auth) (bool, time.Time) {
+	if m == nil || auth == nil || m.loadLimits == nil {
+		return true, time.Time{}
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if current := m.auths[auth.ID]; current != nil {
+		auth = current
+	}
+	settings := m.loadLimitSettingsLocked(auth)
+	rpmPoolLimit := m.loadLimitRPMPoolLimitLocked(settings)
+	return m.loadLimits.tryConsumeRPM(
+		auth.ID,
+		settings.rpmPoolKey,
+		settings.rpmFixedMinute,
+		settings.rpmLimit,
+		rpmPoolLimit,
+		settings.rpmConfigured,
+		timeNow(),
+	)
+}
+
+func (m *Manager) recordRPMSend(auth *Auth) {
+	if m == nil || auth == nil || m.loadLimits == nil {
+		return
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if current := m.auths[auth.ID]; current != nil {
+		auth = current
+	}
+	settings := m.loadLimitSettingsLocked(auth)
+	rpmPoolLimit := m.loadLimitRPMPoolLimitLocked(settings)
+	m.loadLimits.recordRPMHit(
+		auth.ID,
+		settings.rpmPoolKey,
+		settings.rpmFixedMinute,
+		settings.rpmLimit,
+		rpmPoolLimit,
+		timeNow(),
+	)
+}
+
+func parseOpenDesignRPMReset(resultErr *Error, now time.Time) (time.Time, bool) {
+	if resultErr == nil || statusCodeFromResult(resultErr) != http.StatusTooManyRequests {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(resultErr.Message)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	code := strings.ToLower(strings.TrimSpace(ojson.Get(raw, "error.code").String()))
+	limitKind := strings.ToLower(strings.TrimSpace(ojson.Get(raw, "error.details.limit_kind").String()))
+	msg := strings.ToLower(strings.TrimSpace(ojson.Get(raw, "error.message").String()))
+	if code != "tier_limit_exceeded" || (limitKind != "rpm" && !strings.Contains(msg, "rpm limit exceeded")) {
+		return time.Time{}, false
+	}
+	if rawResetAt := strings.TrimSpace(ojson.Get(raw, "error.details.reset_at").String()); rawResetAt != "" {
+		if resetAt, errParse := time.Parse(time.RFC3339, rawResetAt); errParse == nil && resetAt.After(now) {
+			return resetAt, true
+		}
+	}
+	if sec := ojson.Get(raw, "error.details.reset_after_sec").Int(); sec > 0 {
+		return now.Add(time.Duration(sec) * time.Second), true
+	}
+	return now.UTC().Truncate(time.Minute).Add(time.Minute), true
+}
+
+func (m *Manager) recordUpstreamRPMExhaustion(auth *Auth, result Result, now time.Time) {
+	if m == nil || m.loadLimits == nil || auth == nil || result.Success || result.Error == nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign") {
+		return
+	}
+	resetAt, ok := parseOpenDesignRPMReset(result.Error, now)
+	if !ok || !resetAt.After(now) {
+		return
+	}
+	settings := m.loadLimitSettings(auth)
+	m.loadLimits.markRPMExhausted(settings.rpmPoolKey, settings.rpmFixedMinute, resetAt)
 }
 
 func (m *Manager) loadLimitSignal() <-chan struct{} {
@@ -459,6 +1091,10 @@ func (m *Manager) loadLimitWaitBudget(ctx context.Context) time.Duration {
 }
 
 func (m *Manager) waitForLoadLimit(ctx context.Context, maxWait int64, signals ...<-chan struct{}) error {
+	return m.waitForLoadLimitUntil(ctx, maxWait, time.Time{}, signals...)
+}
+
+func (m *Manager) waitForLoadLimitUntil(ctx context.Context, maxWait int64, resetAt time.Time, signals ...<-chan struct{}) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -472,6 +1108,12 @@ func (m *Manager) waitForLoadLimit(ctx context.Context, maxWait int64, signals .
 				return err
 			}
 		}
+		now := timeNow()
+		// If the RPM window that caused saturation already rolled over before
+		// entering the wait, reselect immediately instead of sleeping out the budget.
+		if !resetAt.IsZero() && !resetAt.After(now) {
+			return nil
+		}
 		notify := m.loadLimitSignal()
 		if len(signals) > 0 {
 			notify = signals[0]
@@ -479,16 +1121,35 @@ func (m *Manager) waitForLoadLimit(ctx context.Context, maxWait int64, signals .
 		if notify == nil {
 			return nil
 		}
-		remaining := deadline.Sub(timeNow())
+		remaining := deadline.Sub(now)
 		if remaining <= 0 {
 			return &Error{Code: ErrorCodeLoadLimit, Message: "all credentials are at their load limit", Retryable: true, HTTPStatus: 429}
 		}
-		timer := time.NewTimer(remaining)
+		waitFor := remaining
+		wakeEarly := false
+		if !resetAt.IsZero() && resetAt.After(now) {
+			if untilReset := resetAt.Sub(now); untilReset < waitFor {
+				waitFor = untilReset
+				wakeEarly = true
+			}
+		}
+		if m != nil && m.loadLimits != nil {
+			if wakeAt := m.loadLimits.nextRPMWake(now); !wakeAt.IsZero() && wakeAt.After(now) {
+				if untilWake := wakeAt.Sub(now); untilWake < waitFor {
+					waitFor = untilWake
+					wakeEarly = true
+				}
+			}
+		}
+		timer := time.NewTimer(waitFor)
 		select {
 		case <-notify:
 			timer.Stop()
 			return nil
 		case <-timer.C:
+			if wakeEarly {
+				return nil
+			}
 			return &Error{Code: ErrorCodeLoadLimit, Message: "all credentials are at their load limit", Retryable: true, HTTPStatus: 429}
 		case <-ctx.Done():
 			timer.Stop()
@@ -499,6 +1160,16 @@ func (m *Manager) waitForLoadLimit(ctx context.Context, maxWait int64, signals .
 
 var timeNow = func() time.Time { return time.Now() }
 
+func loadLimitSource(configured, defaulted bool) string {
+	if configured {
+		return "explicit"
+	}
+	if defaulted {
+		return "default"
+	}
+	return "unlimited"
+}
+
 func (m *Manager) LoadLimitStatus(authID string) (LoadLimitStatus, bool) {
 	if m == nil {
 		return LoadLimitStatus{}, false
@@ -507,14 +1178,29 @@ func (m *Manager) LoadLimitStatus(authID string) (LoadLimitStatus, bool) {
 	if !ok || auth == nil {
 		return LoadLimitStatus{}, false
 	}
-	settings, count, self := m.loadLimitSnapshot(auth)
-	source := "unlimited"
-	if settings.configured {
-		source = "explicit"
-	} else if settings.defaulted {
-		source = "default"
+	settings, count, self, rpmTotal, rpmSelf, rpmExhausted := m.loadLimitSnapshot(auth)
+	rpmEffective := m.loadLimitRPMPoolLimit(settings)
+	if rpmExhausted && rpmEffective > 0 && rpmTotal < rpmEffective {
+		rpmTotal = rpmEffective
 	}
-	return LoadLimitStatus{InFlight: count, InFlightSelf: self, EffectiveLimit: m.loadLimitPoolLimit(settings, auth), MemberLimit: settings.limit, Explicit: settings.configured, Default: settings.defaulted, Source: source, Pool: publicLoadPool(settings.poolKey)}, true
+	return LoadLimitStatus{
+		InFlight:          count,
+		InFlightSelf:      self,
+		EffectiveLimit:    m.loadLimitPoolLimit(settings, auth),
+		MemberLimit:       settings.limit,
+		Explicit:          settings.configured,
+		Default:           settings.defaulted,
+		Source:            loadLimitSource(settings.configured, settings.defaulted),
+		Pool:              publicLoadPool(settings.poolKey),
+		RPMUsed:           rpmTotal,
+		RPMUsedSelf:       rpmSelf,
+		RPMEffectiveLimit: rpmEffective,
+		RPMMemberLimit:    settings.rpmLimit,
+		RPMExplicit:       settings.rpmConfigured,
+		RPMDefault:        settings.rpmDefaulted,
+		RPMSource:         loadLimitSource(settings.rpmConfigured, settings.rpmDefaulted),
+		RPMPool:           publicLoadPool(settings.rpmPoolKey),
+	}, true
 }
 
 func ApplyLoadLimitMetadata(auth *Auth) {
@@ -526,8 +1212,8 @@ func ApplyLoadLimitMetadata(auth *Auth) {
 	}
 	delete(auth.Attributes, AttributeLoadLimit)
 	delete(auth.Attributes, AttributeLoadPool)
-	if value, ok := loadLimitFromAny(auth.Metadata[AttributeLoadLimit]); ok {
-		raw, _ := json.Marshal(LoadLimitConfig{MaxConcurrent: &value})
+	if cfg, err := parseLoadLimitConfig(auth.Metadata[AttributeLoadLimit]); err == nil && (cfg.MaxConcurrent != nil || cfg.MaxRPM != nil) {
+		raw, _ := json.Marshal(cfg)
 		auth.Attributes[AttributeLoadLimit] = string(raw)
 	}
 	if pool := stringValue(auth.Metadata, AttributeLoadPool); pool != "" {
@@ -539,9 +1225,6 @@ func ValidateLoadLimit(value any) error {
 	if value == nil {
 		return nil
 	}
-	_, ok := loadLimitFromAny(value)
-	if !ok {
-		return fmt.Errorf("load_limit must contain max_concurrent")
-	}
-	return nil
+	_, err := parseLoadLimitConfig(value)
+	return err
 }

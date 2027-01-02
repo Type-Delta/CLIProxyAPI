@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/maintenance"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/store"
 )
@@ -55,18 +56,51 @@ func (s *analyticsV2ServiceFake) Maintenance() cpauk.Maintenance {
 type analyticsV2MaintenanceFake struct {
 	request cpauk.MaintenanceRequest
 	status  model.JobStatus
+	jobs    []model.JobStatus
+	kind    string
 }
 
 func (m *analyticsV2MaintenanceFake) Start(_ context.Context, request cpauk.MaintenanceRequest) (model.JobStatus, error) {
 	m.request = request
 	if m.status.JobID == "" {
-		m.status = model.JobStatus{JobID: "job-v2", Kind: request.Kind, State: model.JobQueued}
+		m.status = model.JobStatus{JobID: "job-v2", Kind: request.Kind, State: model.JobQueued, Params: request.Params}
 	}
 	return m.status, nil
 }
 
-func (m *analyticsV2MaintenanceFake) Status(context.Context, string) (model.JobStatus, error) {
+func (m *analyticsV2MaintenanceFake) Status(_ context.Context, jobID string) (model.JobStatus, error) {
+	for _, job := range m.jobs {
+		if job.JobID == jobID {
+			return job, nil
+		}
+	}
+	if m.status.JobID != "" && (jobID == "" || m.status.JobID == jobID) {
+		return m.status, nil
+	}
+	if len(m.jobs) > 0 {
+		return model.JobStatus{}, maintenance.ErrJobNotFound
+	}
 	return m.status, nil
+}
+
+func (m *analyticsV2MaintenanceFake) List(_ context.Context, kind string) ([]model.JobStatus, error) {
+	m.kind = kind
+	if m.jobs != nil {
+		if kind == "" {
+			return m.jobs, nil
+		}
+		filtered := make([]model.JobStatus, 0, len(m.jobs))
+		for _, job := range m.jobs {
+			if job.Kind == kind {
+				filtered = append(filtered, job)
+			}
+		}
+		return filtered, nil
+	}
+	if m.status.JobID != "" && (kind == "" || m.status.Kind == kind) {
+		return []model.JobStatus{m.status}, nil
+	}
+	return []model.JobStatus{}, nil
 }
 
 func (*analyticsV2MaintenanceFake) Cancel(context.Context, string) error { return nil }
@@ -499,5 +533,74 @@ func TestAnalyticsEventsOverRetainedRangeNamesCutoff(t *testing.T) {
 	}
 	if strings.Contains(responseBody, "query analytics events") {
 		t.Fatalf("internal error text leaked: %s", responseBody)
+	}
+}
+
+func TestListAnalyticsJobsFiltersByKindAndPersistsRepriceParams(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	maintenance := &analyticsV2MaintenanceFake{
+		jobs: []model.JobStatus{
+			{
+				JobID:  "job-reprice-1",
+				Kind:   "reprice",
+				State:  model.JobRunning,
+				Params: map[string]any{"all_history": true, "dry_run": true, "time_zone": "UTC"},
+			},
+			{
+				JobID: "job-backfill-1",
+				Kind:  "backfill",
+				State: model.JobSucceeded,
+			},
+		},
+	}
+	handler := v2HandlerWithReader(&analyticsV2ReaderFake{analyticsHandlerReader: &analyticsHandlerReader{}}, maintenance)
+
+	// Start a reprice job with fractional-second bounds and verify RFC3339Nano is preserved.
+	postCtx, postRec := v2Request(http.MethodPost, "/v8/management/analytics/pricing/reprice", `{"start":"2026-08-01T00:00:00.123456789Z","end":"2026-08-02T00:00:00.987Z","dry_run":true,"time_zone":"UTC"}`)
+	handler.PostAnalyticsReprice(postCtx)
+	if postRec.Code != http.StatusAccepted {
+		t.Fatalf("POST reprice status=%d body=%s", postRec.Code, postRec.Body.String())
+	}
+	if maintenance.request.Params["start"] != "2026-08-01T00:00:00.123456789Z" || maintenance.request.Params["end"] != "2026-08-02T00:00:00.987Z" || maintenance.request.Params["dry_run"] != true || maintenance.request.Params["time_zone"] != "UTC" {
+		t.Fatalf("reprice params = %+v", maintenance.request.Params)
+	}
+
+	// List jobs filtered by kind=reprice via both generic and reprice-scoped read endpoints.
+	for _, call := range []struct {
+		path string
+		fn   func(*gin.Context)
+	}{
+		{"/v8/management/analytics/jobs?kind=reprice", handler.ListAnalyticsJobs},
+		{"/v8/management/analytics/pricing/reprice/jobs", handler.ListAnalyticsRepriceJobs},
+	} {
+		getCtx, getRec := v2Request(http.MethodGet, call.path, "")
+		call.fn(getCtx)
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", call.path, getRec.Code, getRec.Body.String())
+		}
+		var payload struct {
+			Jobs []model.JobStatus `json:"jobs"`
+		}
+		if err := json.Unmarshal(getRec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode jobs response: %v body=%s", err, getRec.Body.String())
+		}
+		if len(payload.Jobs) != 1 || payload.Jobs[0].JobID != "job-reprice-1" || payload.Jobs[0].Params["dry_run"] != true {
+			t.Fatalf("filtered jobs (%s) = %+v", call.path, payload.Jobs)
+		}
+	}
+
+	// Reprice-scoped GET returns 200 for reprice job and 404 for non-reprice job.
+	repriceCtx, repriceRec := v2Request(http.MethodGet, "/v8/management/analytics/pricing/reprice/jobs/job-reprice-1", "")
+	repriceCtx.Params = gin.Params{{Key: "job_id", Value: "job-reprice-1"}}
+	handler.GetAnalyticsRepriceJob(repriceCtx)
+	if repriceRec.Code != http.StatusOK || !strings.Contains(repriceRec.Body.String(), `"job-reprice-1"`) {
+		t.Fatalf("GET reprice job status=%d body=%s", repriceRec.Code, repriceRec.Body.String())
+	}
+
+	nonRepriceCtx, nonRepriceRec := v2Request(http.MethodGet, "/v8/management/analytics/pricing/reprice/jobs/job-backfill-1", "")
+	nonRepriceCtx.Params = gin.Params{{Key: "job_id", Value: "job-backfill-1"}}
+	handler.GetAnalyticsRepriceJob(nonRepriceCtx)
+	if nonRepriceRec.Code != http.StatusNotFound {
+		t.Fatalf("GET non-reprice job on reprice route status=%d body=%s, want 404", nonRepriceRec.Code, nonRepriceRec.Body.String())
 	}
 }

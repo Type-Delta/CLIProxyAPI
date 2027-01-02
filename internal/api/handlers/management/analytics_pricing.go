@@ -350,9 +350,14 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 			writeAnalyticsInvalid(c, fmt.Errorf("invalid IANA range time zone %q", timeZone))
 			return
 		}
-		h.startAnalyticsJob(c, "reprice", map[string]any{
+		h.startAnalyticsJobWithParams(c, "reprice", map[string]any{
 			"range": model.Range{Start: allHistoryStart, End: allHistoryEnd, TimeZone: timeZone}, "online": true,
 			"dry_run": request.DryRun, "resume": request.Resume,
+		}, map[string]any{
+			"all_history": true,
+			"time_zone":   timeZone,
+			"dry_run":     request.DryRun,
+			"resume":      request.Resume,
 		})
 		return
 	}
@@ -368,9 +373,17 @@ func (h *Handler) PostAnalyticsReprice(c *gin.Context) {
 		writeAnalyticsInvalid(c, err)
 		return
 	}
-	h.startAnalyticsJob(c, "reprice", map[string]any{
-		"range": model.Range{Start: query.Start.UTC(), End: query.End.UTC(), TimeZone: query.TimeZone}, "online": true,
+	startUTC := query.Start.UTC()
+	endUTC := query.End.UTC()
+	h.startAnalyticsJobWithParams(c, "reprice", map[string]any{
+		"range": model.Range{Start: startUTC, End: endUTC, TimeZone: query.TimeZone}, "online": true,
 		"dry_run": request.DryRun, "resume": request.Resume,
+	}, map[string]any{
+		"start":     startUTC.Format(time.RFC3339Nano),
+		"end":       endUTC.Format(time.RFC3339Nano),
+		"time_zone": query.TimeZone,
+		"dry_run":   request.DryRun,
+		"resume":    request.Resume,
 	})
 }
 

@@ -500,8 +500,13 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			executor := executorForAuth(selection.Executor, preparedAuth)
 			execute := func() (cliproxyexecutor.Response, error) {
 				if countTokens {
-					return executor.CountTokens(executorCtx, preparedAuth, execReq, execOpts)
+					resp, errCount := executor.CountTokens(executorCtx, preparedAuth, execReq, execOpts)
+					if cliproxyexecutor.UpstreamAttempted(executorCtx) {
+						m.recordRPMSend(preparedAuth)
+					}
+					return resp, errCount
 				}
+				m.recordRPMSend(preparedAuth)
 				return executor.Execute(execCtx, preparedAuth, execReq, execOpts)
 			}
 			attemptedAuthID := strings.TrimSpace(preparedAuth.ID)

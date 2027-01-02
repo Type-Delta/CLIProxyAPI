@@ -1518,7 +1518,7 @@ func greedySoonestRecoveryWeightsWithFactors(auths []*Auth, provider, model stri
 		quotaProvider := QuotaRecoveryProviderForAuth(auth)
 		tier, source, multiplier := gsrAllowanceDetails(auth, quotaProvider)
 		remaining, observed := gsrRemainingFraction(auth, quotaProvider, model, now)
-		if !observed && source != "override" {
+		if !observed && source != "override" && multiplier > 1 {
 			multiplier = 1
 		}
 		quotaWeight := multiplyGSRWeight(base, multiplier)

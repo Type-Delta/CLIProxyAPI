@@ -104,6 +104,8 @@ Keep full key IDs and credential IDs in POST bodies, never URL parameters. For c
 | `GET /v8/management/analytics/pricing/catalog-providers` | List pricing catalog providers | No params |
 | `PUT /v8/management/analytics/pricing` | Replace manual pricing overrides and analytics model aliases | JSON `rules` or `overrides`; optional `currency_unit`, `rounding`, `kiro_usd_per_credit`, `model_aliases` (`pattern`, `target`, optional `provider`; omit to keep) |
 | `POST /v8/management/analytics/pricing/reprice` | Reprocess stored history: re-alias and reprice raw events, merge retained rollup models | JSON `range` or `start`, `end`, `time_zone`, or `all_history: true`; `dry_run`, `resume` |
+| `GET /v8/management/analytics/pricing/reprice/jobs` | List active and recent reprice jobs (read-only management keys allowed) | No params; returns `jobs` ordered by activity |
+| `GET /v8/management/analytics/pricing/reprice/jobs/:job_id` | Read one reprice job state (read-only management keys allowed) | Path `job_id`; 404 for non-reprice jobs |
 | `GET /v8/management/analytics/providers` | Read provider credential availability and activity | Optional analytics GET range and filters |
 | `GET /v8/management/analytics/quotas` | Read observed credential quota state | Optional analytics GET range and filters |
 | `GET /v8/management/analytics/quota-history` | Read quota samples and credential identity mapping | Query `provider`, RFC3339 `start`, `end`, at most 90 days |
@@ -134,6 +136,7 @@ ascending.
 | `POST /v8/management/analytics/imports/:batch_id/rollback` | Start rollback of an import batch | Path `batch_id` |
 | `POST /v8/management/analytics/purges/key` | Preview or execute key erasure | JSON `key_id`, `preview`; execution needs `confirmed:true`, preview `batch_id`, `backup_path` |
 | `POST /v8/management/analytics/repairs` | Start repair or retry intake | JSON `kind`: `integrity_check`, `checkpoint`, `reindex`, `retry_intake`, `abandon_legacy_import` with `reason`, or `start_new_identity_epoch` with `confirmed`, `archive_path` |
+| `GET /v8/management/analytics/jobs` | List active and recent maintenance jobs | Optional query `kind` (`reprice`, `backfill`, etc.); returns `jobs` ordered by activity |
 | `GET /v8/management/analytics/jobs/:job_id` | Read maintenance job state | Path `job_id` |
 | `DELETE /v8/management/analytics/jobs/:job_id` | Cancel maintenance job | Path `job_id`; 204 on success |
 | `GET /v8/management/analytics/timeline/index` | Read a compact mark for every timeline event, plus classes, kinds and since when each source has recorded | Optional RFC3339 `start`, `end`; repeatable `class`, `kind`, `severity`, `origin`, `provider`, `model`; `q`. `end_ms` is 0 for a point in time and -1 while ongoing |
@@ -215,7 +218,7 @@ Both live-request endpoints include `session` when known, the first eight hex ch
 | `GET /v8/management/oauth/callback` | Submit OAuth callback without management key | Query `state`, `code` or `error`, optional `provider` |
 | `POST /v8/management/oauth/callback` | Submit OAuth callback without management key | JSON `state`, `code` or `error`, optional `provider`; alternatively `redirect_url` |
 
-Credential rows include `load_limit` when explicitly configured, `load_pool` (empty for an independent credential), `load_in_flight` for the pool, `load_in_flight_self` for the credential, `load_limit_effective` for the current pool limit (0 means unlimited), and `load_limit_source` (`explicit`, `default`, or `unlimited`).
+Credential rows include `load_limit` when explicitly configured (`max_concurrent` and/or `max_rpm`), `load_pool` (empty for an independent credential), `load_in_flight` for the pool, `load_in_flight_self` for the credential, `load_limit_effective` for the current concurrency pool limit (0 means unlimited), `load_limit_source` (`explicit`, `default`, or `unlimited`), and parallel RPM fields (`load_rpm_pool`, `load_rpm_used`, `load_rpm_used_self`, `load_rpm_limit_effective`, `load_rpm_limit_source`). OpenDesign concurrency is workspace-scoped, while OpenDesign RPM is account-scoped (default 1 RPM on Go).
 
 ## Plugins
 

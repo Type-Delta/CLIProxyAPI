@@ -62,7 +62,7 @@ func TestEventPricingSnapshotSessionAndReprice(t *testing.T) {
 	if err != nil || len(page.Events) != 0 {
 		t.Fatalf("filter not exact: %+v %v", page, err)
 	}
-	// Changing the catalog does not change stored evidence until maintenance reprices it.
+	// Changing the catalog and running reprice keeps already-priced evidence locked.
 	rule.ServiceTierPrices = nil
 	if _, err = db.UpdatePriceBook(ctx, aggregate.PriceBook{Rules: []aggregate.PricingRule{rule}}); err != nil {
 		t.Fatal(err)
@@ -72,16 +72,17 @@ func TestEventPricingSnapshotSessionAndReprice(t *testing.T) {
 	if err != nil || page.Events[0].PricingBreakdown.Input.RatePerMillion != "2" {
 		t.Fatalf("snapshot changed: %+v %v", page, err)
 	}
-	if _, err = db.Reprice(ctx, RepriceOptions{Range: model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}}, nil); err != nil {
-		t.Fatal(err)
+	res, err := db.Reprice(ctx, RepriceOptions{Range: model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}}, nil)
+	if err != nil || res.Updated != 0 {
+		t.Fatalf("reprice = %+v err = %v", res, err)
 	}
 	page, err = db.Events(ctx, q)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check(page.Events[0])
-	if page.Events[0].PricingBreakdown.Input.RatePerMillion != "1" || *page.Events[0].KnownCost == *recorded.KnownCost {
-		t.Fatalf("reprice did not update snapshot: %+v", page)
+	if page.Events[0].PricingBreakdown.Input.RatePerMillion != "2" || *page.Events[0].KnownCost != *recorded.KnownCost {
+		t.Fatalf("reprice mutated locked snapshot: %+v", page)
 	}
 }
 

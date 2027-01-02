@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -471,7 +472,7 @@ func (s *SQLiteStore) analysisCosts(ctx context.Context, query model.Query) (mod
 	if s.db == nil {
 		return model.AnalysisCostComponents{}, ErrClosed
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT "+analysisCostEventSelect+" FROM events "+where, arguments...)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+analysisCostEventSelect+",pricing_breakdown FROM events "+where, arguments...)
 	if err != nil {
 		return model.AnalysisCostComponents{}, fmt.Errorf("query analysis costs: %w", err)
 	}
@@ -503,11 +504,11 @@ func (s *SQLiteStore) analysisCosts(ctx context.Context, query model.Query) (mod
 	var pricedTokens int64
 	for rows.Next() {
 		var event model.Event
-		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource sql.NullString
+		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource, breakdown sql.NullString
 		var knownCost, creditRate sql.NullInt64
 		if err := rows.Scan(&event.Provider, &event.Model, &requestedAlias, &requestedTier, &usedTier,
 			&event.Tokens.Input, &event.Tokens.Output, &event.Tokens.CacheRead, &event.Tokens.CacheCreation, &event.Tokens.Total,
-			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate); err != nil {
+			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate, &breakdown); err != nil {
 			return model.AnalysisCostComponents{}, fmt.Errorf("scan analysis costs: %w", err)
 		}
 		if requestedAlias.Valid {
@@ -532,6 +533,22 @@ func (s *SQLiteStore) analysisCosts(ctx context.Context, query model.Query) (mod
 			totals[4] += *event.KnownCost
 			pricedTokens += max(int64(0), event.Tokens.Total-event.UnpricedTokens)
 			continue
+		}
+		if event.KnownCost != nil {
+			if costs, ok := backend.LockedBreakdownCosts(event.KnownCost, breakdown.String); ok {
+				if event.UnpricedTokens > 0 {
+					pricingIncomplete = true
+				}
+				pricedTokens += max(int64(0), event.Tokens.Total-event.UnpricedTokens)
+				if modelTotals[event.Model] == nil {
+					modelTotals[event.Model] = make([]model.NanoUSD, 5)
+				}
+				for index, cost := range costs {
+					modelTotals[event.Model][index] += cost
+					totals[index] += cost
+				}
+				continue
+			}
 		}
 		current, errPrice := priceCached(event)
 		if errPrice != nil {

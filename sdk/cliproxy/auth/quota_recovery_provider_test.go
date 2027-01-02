@@ -63,7 +63,7 @@ func TestQuotaRecoveryProviderForAuth(t *testing.T) {
 			want: "opencode-go",
 		},
 		{name: "unrelated adapter has no identity", auth: &Auth{Provider: "gemini"}, want: ""},
-		{name: "antigravity has no quota recovery probe", auth: &Auth{Provider: "antigravity"}, want: ""},
+		{name: "antigravity provider passes through", auth: &Auth{Provider: "antigravity"}, want: "antigravity"},
 		{
 			name: "model names are never provider names",
 			auth: &Auth{

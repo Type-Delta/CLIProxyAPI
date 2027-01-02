@@ -23,6 +23,7 @@ var (
 type Request struct {
 	Kind    string
 	Options map[string]any
+	Params  map[string]any
 }
 
 // Hooks isolate the controller from CPA lifecycle types. Detach must stop new
@@ -78,7 +79,14 @@ func (c *Controller) Start(_ context.Context, request Request) (model.JobStatus,
 		return model.JobStatus{}, err
 	}
 	created := c.now().UTC()
-	status := model.JobStatus{JobID: "job-" + id[:12], Kind: request.Kind, State: model.JobQueued, CreatedAt: created, Cancelable: true}
+	status := model.JobStatus{
+		JobID:      "job-" + id[:12],
+		Kind:       request.Kind,
+		State:      model.JobQueued,
+		CreatedAt:  created,
+		Params:     maps.Clone(request.Params),
+		Cancelable: true,
+	}
 	jobContext, cancel := context.WithCancel(context.Background())
 	current := &job{status: status, cancel: cancel, done: make(chan struct{})}
 	c.jobs[status.JobID] = current
@@ -202,6 +210,26 @@ func (c *Controller) Status(_ context.Context, jobID string) (model.JobStatus, e
 	return cloneStatus(current.status), nil
 }
 
+func (c *Controller) List(_ context.Context, kind string) []model.JobStatus {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	kind = strings.TrimSpace(kind)
+	out := make([]model.JobStatus, 0, len(c.jobs))
+	for _, current := range c.jobs {
+		if kind != "" && current.status.Kind != kind {
+			continue
+		}
+		out = append(out, cloneStatus(current.status))
+	}
+	slices.SortFunc(out, func(left, right model.JobStatus) int {
+		if cmp := right.CreatedAt.Compare(left.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(right.JobID, left.JobID)
+	})
+	return out
+}
+
 func (c *Controller) Cancel(_ context.Context, jobID string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -316,6 +344,7 @@ func invokeOperation(ctx context.Context, operation Operation, options map[strin
 }
 
 func cloneStatus(status model.JobStatus) model.JobStatus {
+	status.Params = maps.Clone(status.Params)
 	status.Result = maps.Clone(status.Result)
 	if status.Error != nil {
 		copyError := *status.Error

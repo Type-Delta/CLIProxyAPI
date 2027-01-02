@@ -115,9 +115,13 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 		var diff backend.RepriceDiff
 		for index, event := range events {
 			aliased := s.config.PriceBook.ApplyModelAlias(event)
-			priced, errPrice := s.price(aliased)
-			if errPrice != nil {
-				return RepriceResult{}, fmt.Errorf("dry-run reprice event %d: %w", index, errPrice)
+			priced, locked := backend.LockedPrice(event)
+			if !locked {
+				var errPrice error
+				priced, errPrice = s.price(aliased)
+				if errPrice != nil {
+					return RepriceResult{}, fmt.Errorf("dry-run reprice event %d: %w", index, errPrice)
+				}
 			}
 			if errDiff := diff.Observe(event, aliased, priced); errDiff != nil {
 				return RepriceResult{}, errDiff
@@ -139,21 +143,26 @@ WHERE requested_at_ns >= ? AND requested_at_ns < ?`
 		return RepriceResult{}, fmt.Errorf("begin reprice chunk: %w", err)
 	}
 	bucketSet := make(map[int64]struct{}, len(events))
-	for _, event := range events {
-		bucketSet[materialized15mBucketStart(event.RequestedAt.UnixNano())] = struct{}{}
-	}
 	var diff backend.RepriceDiff
 	for index, event := range events {
 		aliased := s.config.PriceBook.ApplyModelAlias(event)
-		priced, errPrice := s.price(aliased)
-		if errPrice != nil {
-			_ = tx.Rollback()
-			return RepriceResult{}, fmt.Errorf("reprice event %d: %w", index, errPrice)
+		priced, locked := backend.LockedPrice(event)
+		if !locked {
+			var errPrice error
+			priced, errPrice = s.price(aliased)
+			if errPrice != nil {
+				_ = tx.Rollback()
+				return RepriceResult{}, fmt.Errorf("reprice event %d: %w", index, errPrice)
+			}
 		}
 		if errDiff := diff.Observe(event, aliased, priced); errDiff != nil {
 			_ = tx.Rollback()
 			return RepriceResult{}, errDiff
 		}
+		if !backend.RepriceEventChanged(event, aliased, priced) {
+			continue
+		}
+		bucketSet[materialized15mBucketStart(event.RequestedAt.UnixNano())] = struct{}{}
 		var knownCost any
 		if priced.KnownCost != nil {
 			knownCost = int64(*priced.KnownCost)
@@ -182,13 +191,15 @@ WHERE attempt_id=?`, aliased.Model, knownCost, priced.UnpricedTokens, nullString
 	for bucket := range bucketSet {
 		bucketStarts = append(bucketStarts, bucket)
 	}
-	if err := rebuildMaterialized15mBucketsTx(ctx, tx, bucketStarts); err != nil {
-		_ = tx.Rollback()
-		return RepriceResult{}, fmt.Errorf("rebuild 15-minute aggregates after reprice: %w", err)
-	}
-	if err := touchHistoryGenerationsTx(ctx, tx, bucketStarts); err != nil {
-		_ = tx.Rollback()
-		return RepriceResult{}, fmt.Errorf("update history generations after reprice: %w", err)
+	if len(bucketStarts) > 0 {
+		if err := rebuildMaterialized15mBucketsTx(ctx, tx, bucketStarts); err != nil {
+			_ = tx.Rollback()
+			return RepriceResult{}, fmt.Errorf("rebuild 15-minute aggregates after reprice: %w", err)
+		}
+		if err := touchHistoryGenerationsTx(ctx, tx, bucketStarts); err != nil {
+			_ = tx.Rollback()
+			return RepriceResult{}, fmt.Errorf("update history generations after reprice: %w", err)
+		}
 	}
 	if result.Completed {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM analytics_metadata WHERE key=?", checkpointKey); err != nil {

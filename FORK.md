@@ -1672,9 +1672,13 @@ request-level quota-provider identity mapping.
 
 Plugin exclusions constrain the pool before quota refresh and the full eligible RR fallback. Quota-provider identity remains separate from the adapter/model name, and the fallback cursor persists across requests.
 
-**Implementation evidence:** `sdk/cliproxy/auth/quota_recovery_provider.go`. `sdk/cliproxy/auth/{conductor_selection.go,selector.go,scheduler.go,gsr_tier.go,quota_recovery_provider.go}`, `internal/api/handlers/management/usage_probe.go`, and their routing and provider tests.
+Antigravity is now included as a first-class GSR quota-recovery provider (`antigravity`) with tier sizing `pro: 1`, `ultra-lite: 6`, `ultra: 25` (matching `g1-pro-tier`, `g1-ultra-lite-tier`, `g1-ultra-tier`, and `free: 0`). GSR probes Antigravity weekly quota windows (`gemini-weekly` for Gemini models, `3p-weekly` for Claude/GPT models) via `refreshAntigravityQuotaForRouting` and persists normalized plan tiers and recovery timestamps so Antigravity routes with GSR instead of falling back to round-robin.
 
-**Recorded validation:** On 2026-11-18, `sdk/cliproxy/auth/quota_recovery_provider.go` keeps quota identity separate from adapter/model names; plugin exclusions are applied before refresh and RR fallback. Full eligible-pool, persistent cursor, mixed-provider, failed-probe and canceled-probe tests pass.
+**Implementation evidence:** `sdk/cliproxy/auth/quota_recovery_provider.go`, `sdk/cliproxy/auth/{conductor_selection.go,selector.go,scheduler.go,gsr_tier.go,gsr_quota.go,quota_recovery_provider.go}`, `internal/api/handlers/management/{usage_probe.go,quota_reserve_probe.go}`, and their routing and provider tests.
+
+**Recorded validation:** On 2027-01-02, `sdk/cliproxy/auth` GSR and quota-recovery tests and `TestRefreshQuotaForRoutingAntigravity` verify Antigravity tier weights (`1:6:25`), `gemini-weekly`/`3p-weekly` routing window selection, and active GSR selection without round-robin fallback.
+
+**Last updated:** 2027-01-02
 
 Follow-up regressions exercise real Claude and Codex HTTPS quota lookups returning
 429 or disconnecting, plus optional reset lookups returning malformed HTTP 200
@@ -3767,28 +3771,26 @@ OpenDesign credentials are workspace-scoped: inference (`OpenAICompatExecutor`) 
 
 ### DL087 — Credential load limits and shared pools
 
-Credentials can set `load_limit.max_concurrent` in auth files or
-`load-limit.max-concurrent` in API-key configuration. Non-positive values
-disable that credential's cap. The routing gate accounts for in-flight
-attempts and reports `load_limit` in traces. A trace is captured before any wait, so the credential a request finally gets after waiting is not reported as load-limited. Saturated requests wait for a
-release notification. Each retry round has one wait budget equal to the maximum retry interval, carried in the request context, so a request that loses a slot race after selection reselects without restarting the wait. A reload wakes waiters once, including when it removes every credential. Streams release the slot when the upstream stream ends, errors or the request is cancelled; chunks the consumer has not read yet are queued, so a stalled consumer cannot hold the slot.
+Credentials can set `load_limit.max_concurrent` and `load_limit.max_rpm` in auth files or
+`load-limit.max-concurrent` and `load-limit.max-rpm` in API-key configuration. Non-positive values
+disable that credential's cap for that dimension. The routing gate accounts for both in-flight
+attempts and requests per minute, reporting `load_limit` in traces. A trace is captured before any wait, so the credential a request finally gets after waiting is not reported as load-limited. Saturated requests wait for a
+release notification or the earliest RPM window reset. Each retry round has one wait budget equal to the maximum retry interval, carried in the request context, so a request that loses a slot race after selection reselects without restarting the wait. A reload wakes waiters once, including when it removes every credential. Streams release the concurrency slot when the upstream stream ends, errors or the request is cancelled; chunks the consumer has not read yet are queued, so a stalled consumer cannot hold the slot. Consumed RPM hits remain accounted until the minute window expires.
 
 Credentials with the same load pool share a counter. The pool limit is the
 smallest positive effective limit among enabled members, while each member's
-own limit also applies. OpenDesign credentials use their workspace ID as the
-pool key and default to 10, 20, 30, or 50 for Go, Plus, Pro, or Max plans.
+own limit also applies. Concurrency leases are acquired at credential selection while RPM is charged per upstream send (local tokenizers such as OpenAI-compatible `CountTokens` skip RPM, while in-lease retries such as 401 token refreshes charge each upstream send). OpenDesign credentials use their workspace ID (`opendesign:<workspace_id>`) for concurrency and default to 10, 20, 30, or 50 for Go, Plus, Pro, or Max plans. OpenDesign RPM is account/membership-scoped (`opendesign:account:<user_id|email>`, resolving legacy email-only credentials into their sibling `user_id` account pool) on fixed UTC minute boundaries and defaults to 1 RPM for Go (and 200 / 350 / 500 for Ultra 200 / 300 / 400); other providers use a sliding 60-second window when `max_rpm` is explicitly configured. When OpenDesign returns an upstream HTTP 429 `tier_limit_exceeded` (`limit_kind: "rpm"`), CPA extracts `reset_at` / `reset_after_sec` for retry-after and marks the account's RPM pool exhausted until reset so sibling workspaces do not cascade 429s. Waiters clamp to the earliest RPM reset and wake immediately if the minute rolled over between selection and wait entry.
 In Home mode CPA can use only the dispatched credential and pool members known
-locally to determine the limit. The v8 credential list exposes the counters,
-effective limit and source.
+locally to determine the limit. The v8 credential and routing-credential lists expose both concurrency and RPM counters, effective limits, sources, and pools.
 
-**Implementation evidence:** `sdk/cliproxy/auth/load_limit.go`,
-`sdk/cliproxy/auth/conductor_execution.go`, `sdk/cliproxy/auth/conductor_selection.go`,
-`internal/watcher/synthesizer/config.go`, and
-`internal/api/handlers/management/auth_files.go`.
+**Implementation evidence:** `sdk/cliproxy/auth/{load_limit.go,conductor_execution.go,conductor_selection.go,conductor_cooldown.go}`,
+`internal/config/config_types.go`, `internal/watcher/synthesizer/{config.go,file.go}`,
+`internal/runtime/executor/openai_compat_executor.go`, and
+`internal/api/handlers/management/{auth_files.go,auth_files_fields.go,routing.go,management_keys.go}`.
 
-**Recorded validation:** On 2026-12-10, `go test -race ./sdk/cliproxy/auth -run '^TestLoadLimit'` passed on branch `feat/credential-load-limit`; `sdk/cliproxy/auth/load_limit_test.go` covers failover at the limit, notified waits, cancellation, timeout 429, single release across success, error, stream and disconnect paths, workspace pools, hot reload and dry-run non-acquisition. Later tests cover release when upstream ends while the consumer has stopped reading, a fixed per-round wait budget, and waking waiters on an empty reload; each failed before its fix. Live against OpenDesign Go, 12 concurrent requests held in-flight at 10 with the two extras waiting and succeeding, an explicit limit of 3 applied without restart, and mid-stream client disconnects returned the count to 0. `TestLoadLimitWaitedPickIsNotGated` failed before the trace fix (picked candidate gated `load_limit`) and passes after it. Against a local CPA with ClickHouse and a 25-second fake upstream, two limit-1 credentials and three requests: the dry run showed each busy credential gated `load_limit`, the second request's event showed the first credential blocked, and the third request waited 21 seconds and its event showed only the other credential blocked.
+**Recorded validation:** On 2027-01-02, `sdk/cliproxy/auth/load_limit_test.go` and `internal/runtime/executor/openai_compat_executor_opendesign_test.go` pass, covering OpenDesign account-shared 1 RPM across sibling workspaces alongside independent workspace concurrency pools, fixed UTC minute rollover wakeup, sliding 60-second generic RPM windows, explicit `max_rpm: 0` unlimited overrides, upstream 429 `tier_limit_exceeded` retry-after parsing and sibling RPM exhaustion sync, and metadata/validation round-trips.
 
-**Last updated:** 2026-12-10
+**Last updated:** 2027-01-02
 
 ### DL089 — Reasoning effort cap and requested-effort telemetry
 
@@ -3844,27 +3846,25 @@ while exact request counts still come from deduplicated request identities. Dry 
 `before_model` in the change groups and `rollup_changes`/`rollup_buckets` without writing.
 `all_history: true` reprocesses every event and rollup over one fixed range, so resumes find their
 checkpoint. The resume digest includes aliases only when some exist, keeping older checkpoints valid.
+Once an event has a recorded price (`known_cost_nano != nil`), reprice locks that price permanently so future catalog edits or removals never re-rate or un-price already-paid usage; reprice still applies model aliases and prices previously unpriced events. Analysis cost breakdowns prefer each event's valid locked `pricing_breakdown` before consulting the live price book (including bypassing the ClickHouse SQL fast path when a stored breakdown exists), so shifting per-token rates under the same rule never alters historical component splits. Maintenance jobs record their request parameters (`Params`, preserving `RFC3339Nano` bounds) and are listable via `GET /v8/management/analytics/jobs?kind=<kind>` (admin) and the read-only-safe reprice-scoped endpoints `GET /v8/management/analytics/pricing/reprice/jobs` and `GET /v8/management/analytics/pricing/reprice/jobs/:job_id` so clients recover active and recent dry-run/apply jobs across reloads and across users.
 The legacy SQLite store (an import source only) neither stores nor applies aliases.
 
 **Implementation evidence:** `internal/cpauk/aggregate/{model_alias.go,pricing.go}`,
-`internal/cpauk/model/event.go`, `internal/cpauk/backend/{types.go,reprice_diff.go}`,
-`internal/cpauk/chstore/{model_alias_rollups.go,reprice.go,write.go,pricing.go,pricing_discovery.go,store.go,backup.go,legacy_control.go}`,
-`internal/cpauk/maintenance/operations.go`,
-`internal/api/handlers/management/{analytics_pricing.go,analytics_events.go}`,
+`internal/cpauk/model/{event.go,result.go}`, `internal/cpauk/backend/{types.go,reprice_diff.go}`,
+`internal/cpauk/store/{reprice.go,analysis.go}`,
+`internal/cpauk/chstore/{model_alias_rollups.go,reprice.go,analysis.go,write.go,pricing.go,pricing_discovery.go,store.go,backup.go,legacy_control.go}`,
+`internal/cpauk/maintenance/{controller.go,operations.go}`, `internal/cpauk/service.go`,
+`internal/api/server_management_v8.go`,
+`internal/api/handlers/management/{analytics_maintenance.go,analytics_pricing.go,analytics_events.go}`,
 `docs/analytics-operations.md`, `internal/agentdocs/management.md`; tests:
 `internal/cpauk/aggregate/model_alias_test.go`, `internal/cpauk/backend/reprice_diff_test.go`,
-`internal/cpauk/chstore/model_alias_test.go`, `internal/cpauk/maintenance/reprice_test.go`,
+`internal/cpauk/store/reprice_test.go`, `internal/cpauk/chstore/{model_alias_test.go,c3_reprice_test.go,s5_legacy_test.go}`,
+`internal/cpauk/maintenance/{controller_list_test.go,reprice_test.go}`,
 `internal/api/handlers/management/{analytics_pricing_catalog_test.go,analytics_v2_test.go}`.
 
-**Recorded validation:** `TestModelAliasIntakeReprocessAndRollupMerge` runs against ClickHouse: a
-retained `flash-eco` bucket and raw `flash-eco` event merge into `flash` (the model dimension across
-retained and raw history returns one row with all four attempts), a dry run changes nothing, a
-second merge finds nothing, and removing the alias restores the raw event while the rollup stays
-merged. Replacing the remap with the stored model fails the test. Unit tests cover glob matching
-(including `/`), precedence, idempotent re-aliasing and reversal, chain and limit validation, model
-transitions in the change report, the PUT keep/clear contract, and the stable all-history range.
+**Recorded validation:** On 2027-01-02, SQLite and ClickHouse reprice/analysis tests verify locked historical prices survive catalog edits and rule removals without un-pricing or losing cost breakdown components; `controller_list_test.go` and `TestListAnalyticsJobsFiltersByKindAndPersistsRepriceParams` verify job parameter persistence and `GET /v8/management/analytics/jobs?kind=reprice`.
 
-**Last updated:** 2026-12-11
+**Last updated:** 2027-01-02
 
 ### DL092 — Antigravity transient NOT_FOUND
 
@@ -4407,23 +4407,25 @@ Health is successes divided by successes plus failures caused by CPA or the prov
 
 ### DL098 — OpenCode Go session header
 
-OpenCode Go expects `x-opencode-session`. CPA sends it on every OpenCode Go request and on no other provider. A configured custom header wins, then the client's own header, then the session the client reported, then CPA's derived session, and last the request ID. Generated values are opaque UUIDs scoped to the caller, so raw session IDs and API keys never leave CPA.
+OpenCode Go expects `x-opencode-session`. CPA sends it on every OpenCode Go request (matched by provider name, `usage_probe: opencode-go`, or canonical `https://opencode.ai/zen/go` base URL) and on no other provider. A configured custom header wins, then the client's own header, then the session the client reported, then CPA's derived session, and last the request ID. Generated values are opaque UUIDs scoped to the caller, so raw session IDs and API keys never leave CPA.
 
 **Implementation evidence:** `internal/runtime/executor/helps/{derived_session.go,openai_compat_tool_results.go}`, `internal/runtime/executor/openai_compat_executor.go`, and their tests.
 
-**Recorded validation:** On 2026-12-26, executor tests pass, and a scripted upstream received a stable value per session on chat completions and Messages requests and none for another compatible provider. No request was made to the OpenCode Go service.
+**Recorded validation:** On 2027-01-02, `TestOpenAICompatOpenCodeSessionHeader*` passes, covering precedence, streaming/non-streaming formats, compaction, and generic OpenAI-compatible credentials targeting `https://opencode.ai/zen/go/v1`. No request was made to the OpenCode Go service.
 
-**Last updated:** 2026-12-26
+**Last updated:** 2027-01-02
 
 ### DL099 — Quota history survives restarts and failed probes
 
 The hourly quota-history collector waits for analytics to be ready, checking every 15 seconds, instead of losing the hour when a restart catches storage still starting. A credential whose probe or write failed is retried about 2, 5 and 12 minutes later. Rejected credentials and unsupported providers are not retried, and a 429 waits for the next hour. A credential that still fails logs one warning per hour with provider, credential index and reason. Without ClickHouse the collector stays idle.
 
-**Implementation evidence:** `internal/api/handlers/management/quota_history_collector.go` and its test, which injects the clock.
+The collector also samples Antigravity credentials in the background (`source: "cpa_auto"`), recording the weekly quota bar (`gemini-weekly` preferred over `3p-weekly`, `period_hours: 168`) and normalized plan ID (`free`, `pro`, `ultra-lite`, `ultra`) so Antigravity quota history stays continuous when no browser panel is open.
 
-**Recorded validation:** On 2026-12-26, the management handler suite passes.
+**Implementation evidence:** `internal/api/handlers/management/{quota_history_collector.go,quota_reserve_probe.go}` and `internal/api/handlers/management/quota_history_collector_test.go`.
 
-**Last updated:** 2026-12-26
+**Recorded validation:** On 2027-01-02, `TestQuotaHistoryCollector*` (including `TestQuotaHistoryCollectorAntigravitySamplesWeeklyAndPlan`) passes.
+
+**Last updated:** 2027-01-02
 
 ### DL101 — Timeline of launches, outages and changes
 

@@ -2,9 +2,12 @@ package backend
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"slices"
+	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
@@ -38,13 +41,124 @@ type RepriceDiff struct {
 	groups map[repriceChangeKey]*RepriceChange
 }
 
+// LockedPrice preserves an event's recorded pricing once it has been priced so
+// subsequent catalog updates or removals cannot alter or un-price paid tokens.
+func LockedPrice(event model.Event) (aggregate.PriceResult, bool) {
+	if event.KnownCost == nil {
+		return aggregate.PriceResult{}, false
+	}
+	return aggregate.PriceResult{
+		KnownCost:         event.KnownCost,
+		UnpricedTokens:    event.UnpricedTokens,
+		RuleID:            event.PriceRuleID,
+		Source:            event.PriceSource,
+		PriceUSDPerCredit: event.PriceUSDPerCredit,
+		Breakdown:         event.PricingBreakdown,
+	}, true
+}
+
+// LockedBreakdownCosts extracts component costs (uncached input, cache read,
+// cache creation, output) from a stored pricing_breakdown when its sum matches
+// the event's locked KnownCost. When per-component rates are recorded, each
+// component is rounded independently from its locked rate and reconciled to
+// knownCost in category order (matching live analysis display rounding).
+func LockedBreakdownCosts(knownCost *model.NanoUSD, raw string) ([4]model.NanoUSD, bool) {
+	if knownCost == nil || raw == "" {
+		return [4]model.NanoUSD{}, false
+	}
+	var saved model.PricingBreakdown
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return [4]model.NanoUSD{}, false
+	}
+	stored := [4]model.NanoUSD{saved.Input.Cost, saved.CacheRead.Cost, saved.CacheWrite.Cost, saved.Output.Cost}
+	if stored[0]+stored[1]+stored[2]+stored[3] != *knownCost {
+		return [4]model.NanoUSD{}, false
+	}
+	components := [4]model.PricingComponent{saved.Input, saved.CacheRead, saved.CacheWrite, saved.Output}
+	var rounded [4]model.NanoUSD
+	ratesComplete := true
+	for index, component := range components {
+		rateText := strings.TrimSpace(component.RatePerMillion)
+		if rateText == "" {
+			ratesComplete = false
+			break
+		}
+		rate, ok := new(big.Rat).SetString(rateText)
+		if !ok || rate.Sign() < 0 {
+			ratesComplete = false
+			break
+		}
+		// RatePerMillion is USD per 1M tokens; 1 USD / 1M tokens = 1,000 nano-USD per token.
+		exact := new(big.Rat).SetInt64(component.Tokens)
+		exact.Mul(exact, rate)
+		exact.Mul(exact, big.NewRat(1_000, 1))
+		cost, ok := roundBreakdownRat(exact)
+		if !ok {
+			ratesComplete = false
+			break
+		}
+		rounded[index] = cost
+	}
+	if !ratesComplete {
+		return stored, true
+	}
+	reconcileLockedBreakdownCosts(&rounded, components, *knownCost)
+	return rounded, true
+}
+
+func roundBreakdownRat(value *big.Rat) (model.NanoUSD, bool) {
+	numerator := new(big.Int).Set(value.Num())
+	denominator := new(big.Int).Set(value.Denom())
+	quotient, remainder := new(big.Int), new(big.Int)
+	quotient.QuoRem(numerator, denominator, remainder)
+	if new(big.Int).Lsh(new(big.Int).Abs(remainder), 1).Cmp(denominator) >= 0 {
+		if numerator.Sign() < 0 {
+			quotient.Sub(quotient, big.NewInt(1))
+		} else {
+			quotient.Add(quotient, big.NewInt(1))
+		}
+	}
+	if !quotient.IsInt64() {
+		return 0, false
+	}
+	return model.NanoUSD(quotient.Int64()), true
+}
+
+func reconcileLockedBreakdownCosts(costs *[4]model.NanoUSD, components [4]model.PricingComponent, eventTotal model.NanoUSD) {
+	total := costs[0] + costs[1] + costs[2] + costs[3]
+	residual := eventTotal - total
+	if residual >= 0 {
+		for index := range costs {
+			if components[index].Tokens > 0 {
+				costs[index] += residual
+				return
+			}
+		}
+		return
+	}
+	remaining := -residual
+	for index := range costs {
+		adjustment := min(costs[index], remaining)
+		costs[index] -= adjustment
+		remaining -= adjustment
+		if remaining == 0 {
+			return
+		}
+	}
+}
+
+// RepriceEventChanged reports whether reprocessing changed an event's model or pricing.
+func RepriceEventChanged(event, after model.Event, priced aggregate.PriceResult) bool {
+	return event.Model != after.Model || !equalString(event.ModelOriginal, after.ModelOriginal) ||
+		event.PriceRuleID != priced.RuleID || event.UnpricedTokens != priced.UnpricedTokens ||
+		!equalNanoUSD(event.KnownCost, priced.KnownCost)
+}
+
 // Observe records a stored event whose reprocessed form (after, priced) would
 // change its model, cost, rule, or unpriced tokens. Unchanged events are
 // ignored. Stores that do not alias models pass the same event twice.
 func (d *RepriceDiff) Observe(event, after model.Event, priced aggregate.PriceResult) error {
-	if event.Model == after.Model && equalString(event.ModelOriginal, after.ModelOriginal) &&
-		event.PriceRuleID == priced.RuleID && event.UnpricedTokens == priced.UnpricedTokens &&
-		equalNanoUSD(event.KnownCost, priced.KnownCost) {
+	if !RepriceEventChanged(event, after, priced) {
 		return nil
 	}
 	change := RepriceChange{

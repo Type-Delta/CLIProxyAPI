@@ -137,7 +137,7 @@ func TestC3RepriceMatchesSQLite(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	events := loadFixtureEvents(t)
-	ch := openTestStore(t)
+	ch := openTestStore(t, Config{Path: filepath.Join(t.TempDir(), "ch.db"), MaxStorageBytes: 64 << 20})
 	sqlite, err := store.Open(ctx, store.Config{Path: filepath.Join(t.TempDir(), "analytics.db"), MaxStorageBytes: 64 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -199,7 +199,7 @@ func TestC3RepriceMatchesSQLite(t *testing.T) {
 		}
 	}
 	again, err := ch.Reprice(ctx, options, nil)
-	if err != nil || again.Updated != a.Updated {
+	if err != nil || again.Updated != 0 {
 		t.Fatalf("repeat %+v %v", again, err)
 	}
 }

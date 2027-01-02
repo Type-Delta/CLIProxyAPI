@@ -94,6 +94,10 @@ func gsrRemainingFraction(auth *Auth, provider, model string, now time.Time) (fl
 			default:
 				continue
 			}
+		case "antigravity":
+			if !quotaReserveBarAppliesToModel("antigravity", id, model) {
+				continue
+			}
 		}
 		percent, reset, ok := strings.Cut(raw, ":")
 		value, errPercent := strconv.ParseFloat(percent, 64)

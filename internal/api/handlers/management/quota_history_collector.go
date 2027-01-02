@@ -393,6 +393,31 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 		}
 		samples = append(samples, backend.QuotaHistorySample{Provider: provider, CredentialID: *id, WindowID: window, RemainingPercent: remaining, ResetAt: reset, PeriodHours: hours, Capacity: capacity, PlanID: plan, Source: "cpa_auto"})
 	}
+	if provider == "antigravity" {
+		bars, _, errProbe := h.antigravityQuotaReserveProbeWithMode(ctx, auth, true)
+		if errProbe != nil {
+			return nil, errProbe
+		}
+		if resolved := normalizeAntigravityPlanID(h.antigravityPlanForAuthWithMode(ctx, auth, true)); resolved != "" {
+			plan = resolved
+		} else {
+			plan = normalizeAntigravityPlanID(plan)
+		}
+		if bar, ok := selectAntigravityQuotaHistoryBar(bars); ok {
+			var reset *time.Time
+			if !bar.ResetAt.IsZero() {
+				value := bar.ResetAt.UTC()
+				reset = &value
+			}
+			var period *float64
+			if strings.Contains(strings.ToLower(bar.ID), "weekly") {
+				hours := 168.0
+				period = &hours
+			}
+			appendWindow(bar.ID, bar.RemainingPercent, reset, period, nil)
+		}
+		return samples, nil
+	}
 	var endpoint, name string
 	switch provider {
 	case "claude":
@@ -562,4 +587,27 @@ func (h *Handler) collectQuotaHistoryCredential(ctx context.Context, auth *corea
 		return nil, nil
 	}, true)
 	return samples, err
+}
+
+func selectAntigravityQuotaHistoryBar(bars []coreauth.QuotaReserveBar) (coreauth.QuotaReserveBar, bool) {
+	if len(bars) == 0 {
+		return coreauth.QuotaReserveBar{}, false
+	}
+	matchers := []func(string) bool{
+		func(id string) bool { return id == "gemini-weekly" },
+		func(id string) bool { return strings.HasPrefix(id, "gemini-") && strings.Contains(id, "weekly") },
+		func(id string) bool {
+			return id == "weekly" || strings.HasSuffix(id, "-weekly") || strings.Contains(id, "weekly")
+		},
+		func(id string) bool { return strings.Contains(id, "monthly") },
+		func(id string) bool { return strings.Contains(id, "daily") },
+	}
+	for _, match := range matchers {
+		for _, bar := range bars {
+			if match(strings.ToLower(strings.TrimSpace(bar.ID))) {
+				return bar, true
+			}
+		}
+	}
+	return bars[0], true
 }

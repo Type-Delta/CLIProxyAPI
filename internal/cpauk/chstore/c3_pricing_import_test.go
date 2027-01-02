@@ -78,7 +78,7 @@ func TestNativeImportPreservesRecordedPricing(t *testing.T) {
 			if *intake.KnownCost == *before.KnownCost {
 				t.Fatal("ordinary intake trusted imported pricing")
 			}
-			// Explicit maintenance is still allowed to replace the recorded evidence.
+			// Already-priced imported evidence stays locked during reprice.
 			if _, err = db.Reprice(ctx, RepriceOptions{Range: model.Range{Start: start, End: start.Add(time.Hour), TimeZone: "UTC"}}, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -86,8 +86,8 @@ func TestNativeImportPreservesRecordedPricing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if *repriced.KnownCost != *intake.KnownCost || !reflect.DeepEqual(repriced.PricingBreakdown, intake.PricingBreakdown) || !reflect.DeepEqual(repriced.PriceUSDPerCredit, intake.PriceUSDPerCredit) {
-				t.Fatal("maintenance did not replace imported evidence consistently")
+			if *repriced.KnownCost != *before.KnownCost || !reflect.DeepEqual(repriced.PricingBreakdown, before.PricingBreakdown) || !reflect.DeepEqual(repriced.PriceUSDPerCredit, before.PriceUSDPerCredit) {
+				t.Fatal("reprice mutated locked imported evidence")
 			}
 		})
 	}

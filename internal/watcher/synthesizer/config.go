@@ -618,7 +618,7 @@ func addQuotaReserveToAttrs(reserves config.QuotaReserveConfig, attrs map[string
 			attrs[coreauth.AttributeQuotaReserveBypassKeys] = string(raw)
 		}
 	}
-	if reserves.LoadLimit.MaxConcurrent != nil {
+	if reserves.LoadLimit.MaxConcurrent != nil || reserves.LoadLimit.MaxRPM != nil {
 		if raw, err := json.Marshal(reserves.LoadLimit); err == nil {
 			attrs[coreauth.AttributeLoadLimit] = string(raw)
 		}

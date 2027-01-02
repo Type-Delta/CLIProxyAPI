@@ -837,6 +837,9 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 	// probed at, and parsed by, the provider that owns its quota window.
 	provider := coreauth.QuotaRecoveryProviderForAuth(auth)
 	ctx = h.authManager.CaptureQuotaObservationForAuth(ctx, auth)
+	if provider == "antigravity" {
+		return h.refreshAntigravityQuotaForRouting(ctx, auth, modelName)
+	}
 	var name, targetURL string
 	switch provider {
 	case "claude":
@@ -992,6 +995,63 @@ func (h *Handler) RefreshQuotaForRouting(ctx context.Context, auth *coreauth.Aut
 	quota.SetGSRQuotaWindows(provider, bars)
 	if plan != "" {
 		quota.Signals[provider+"_plan_type"] = plan
+	}
+	_, errUpdate := h.authManager.UpdateQuotaObservation(ctx, auth.ID, quota)
+	return errUpdate
+}
+
+func (h *Handler) refreshAntigravityQuotaForRouting(ctx context.Context, auth *coreauth.Auth, modelName string) error {
+	bars, observedAt, errProbe := h.antigravityQuotaReserveProbeWithObservedAt(ctx, auth)
+	if errProbe != nil {
+		return errProbe
+	}
+	now := time.Now()
+	quota := coreauth.QuotaState{ObservedAt: observedAt, ManualReset: auth.Quota.ManualReset, Signals: make(map[string]string)}
+	setSignal := func(name string, ids ...string) bool {
+		for _, id := range ids {
+			for _, bar := range bars {
+				if strings.EqualFold(bar.ID, id) && bar.ResetAt.After(now) {
+					quota.Signals[name] = bar.ResetAt.UTC().Format(time.RFC3339)
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasGemini := setSignal("gemini_weekly_reset_at", "gemini-weekly", "gemini-5h")
+	has3p := setSignal("3p_weekly_reset_at", "3p-weekly", "3p-5h")
+	// Populate the shared weekly_reset_at signal only from genuinely shared/unscoped
+	// buckets so one model family's reset never ranks another family's routing.
+	hasShared := setSignal("weekly_reset_at", "weekly", "5h")
+	if !hasShared {
+		for _, bar := range bars {
+			lowerID := strings.ToLower(strings.TrimSpace(bar.ID))
+			if strings.HasPrefix(lowerID, "gemini-") || strings.HasPrefix(lowerID, "3p-") {
+				continue
+			}
+			if bar.ResetAt.After(now) {
+				quota.Signals["weekly_reset_at"] = bar.ResetAt.UTC().Format(time.RFC3339)
+				hasShared = true
+				break
+			}
+		}
+	}
+	modelKey := strings.ToLower(strings.TrimSpace(modelName))
+	requestedHasSignal := hasShared
+	switch {
+	case strings.HasPrefix(modelKey, "claude") || strings.HasPrefix(modelKey, "gpt"):
+		requestedHasSignal = has3p || hasShared
+	case modelKey != "":
+		requestedHasSignal = hasGemini || hasShared
+	default:
+		requestedHasSignal = hasGemini || has3p || hasShared
+	}
+	if !requestedHasSignal {
+		return fmt.Errorf("provider %q returned no usable recovery timestamp for model %q", "antigravity", modelName)
+	}
+	quota.SetGSRQuotaWindows("antigravity", bars)
+	if plan := h.antigravityPlanForAuth(ctx, auth); plan != "" {
+		quota.Signals["antigravity_plan_type"] = plan
 	}
 	_, errUpdate := h.authManager.UpdateQuotaObservation(ctx, auth.ID, quota)
 	return errUpdate

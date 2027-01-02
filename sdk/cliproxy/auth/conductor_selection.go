@@ -241,6 +241,11 @@ func recoverySignalNames(provider, model string) []string {
 		}
 	case provider == "kiro":
 		return []string{"monthly_reset_at", "monthly_reset"}
+	case provider == "antigravity":
+		if strings.HasPrefix(model, "claude") || strings.HasPrefix(model, "gpt") {
+			return []string{"3p_weekly_reset_at", "3p_reset_at", "weekly_reset_at", "weekly_reset"}
+		}
+		return []string{"gemini_weekly_reset_at", "gemini_reset_at", "weekly_reset_at", "weekly_reset"}
 	default:
 		return []string{"weekly_reset_at", "weekly_reset", "monthly_reset_at", "monthly_reset"}
 	}
@@ -304,7 +309,7 @@ func (m *Manager) prepareQuotaRecoveryCandidates(ctx context.Context, candidates
 		manual := candidate.Quota.ManualReset
 		needsManualReset := (provider == "codex" || provider == "claude") &&
 			(manual.Provider != provider || manual.ObservedAt.After(now) || !manual.ObservedAt.After(now.Add(-quotaRecoveryRefreshInterval)))
-		probeOnly := provider == "zai" || provider == "opencode-go" || provider == "kiro" || provider == "opendesign"
+		probeOnly := provider == "zai" || provider == "opencode-go" || provider == "kiro" || provider == "opendesign" || provider == "antigravity"
 		observedAt := candidate.Quota.ObservedAt
 		needsUsage := probeOnly && (observedAt.After(now) || !observedAt.After(now.Add(-quotaRecoveryRefreshInterval)))
 		if RecoveryTimestampForAuth(candidate, model).IsZero() || needsManualReset || needsUsage {
@@ -1555,6 +1560,8 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 
 	availableByPriority := make(map[int][]*Auth)
 	loadLimitedCount := 0
+	var earliestRPMReset time.Time
+	checkRPM := !isCountTokensOperationContext(ctx)
 	cooldownCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
@@ -1563,8 +1570,11 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
 		if !blocked {
-			if m.loadLimitBlockedLocked(candidate) {
+			if blockedLoad, resetAt := m.loadLimitBlockedWithResetLocked(candidate, now, checkRPM); blockedLoad {
 				loadLimitedCount++
+				if !resetAt.IsZero() && (earliestRPMReset.IsZero() || resetAt.Before(earliestRPMReset)) {
+					earliestRPMReset = resetAt
+				}
 				continue
 			}
 			priority := authPriority(candidate)
@@ -1587,7 +1597,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 
 	if len(availableByPriority) == 0 {
 		if loadLimitedCount > 0 {
-			return nil, &Error{Code: ErrorCodeLoadLimit, Message: "all credentials are at their load limit", Retryable: true, HTTPStatus: http.StatusTooManyRequests}
+			return nil, newLoadLimitError(earliestRPMReset)
 		}
 		lastCandidateErr := latestCandidateErrorForModel(auths, func(candidate *Auth) string {
 			return m.selectionModelForAuth(candidate, routeModel)
@@ -3205,7 +3215,7 @@ func (m *Manager) hasLoadLimits() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, auth := range m.auths {
-		if _, explicit := loadLimitValue(auth); explicit || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign")) {
+		if hasExplicitLoadLimit(auth) || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "opendesign")) {
 			return true
 		}
 	}
@@ -3355,14 +3365,14 @@ func (m *Manager) rejectUnboundAntigravityKeepalive(providers []string, opts cli
 
 func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, opts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, error) {
 	_, _, maxWait := m.retrySettings()
-	deadline := time.Now().Add(maxWait)
+	deadline := timeNow().Add(maxWait)
 	for {
 		notify := m.loadLimitSignal()
 		selected, executor, errPick := m.pickNextLegacyOnce(ctx, provider, model, opts, tried)
 		if errPick == nil || !isLoadLimitError(errPick) {
 			return selected, executor, errPick
 		}
-		if errWait := m.waitForLoadLimit(ctx, time.Until(deadline).Nanoseconds(), notify); errWait != nil {
+		if errWait := m.waitForLoadLimitUntil(ctx, deadline.Sub(timeNow()).Nanoseconds(), loadLimitResetAtFromError(errPick), notify); errWait != nil {
 			return nil, nil, errWait
 		}
 	}
@@ -4057,7 +4067,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if errPick == nil || !isLoadLimitError(errPick) {
 			return selected, executor, provider, errPick
 		}
-		if errWait := m.waitForLoadLimit(ctx, m.loadLimitWaitBudget(ctx).Nanoseconds(), notify); errWait != nil {
+		if errWait := m.waitForLoadLimitUntil(ctx, m.loadLimitWaitBudget(ctx).Nanoseconds(), loadLimitResetAtFromError(errPick), notify); errWait != nil {
 			return nil, nil, "", errWait
 		}
 	}

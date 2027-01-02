@@ -1243,6 +1243,10 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 				abandonAttempt(nil)
 				return nil, errPolicy
 			}
+			if okRPM, resetAt := m.tryConsumeRPMLimit(auth); !okRPM {
+				abandonAttempt(nil)
+				return nil, newLoadLimitError(resetAt)
+			}
 			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 		}
 		syncActiveAuth()
@@ -1284,6 +1288,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 						abandonAttempt(nil)
 						return nil, errPolicy
 					}
+					m.recordRPMSend(auth)
 					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
@@ -1403,6 +1408,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context, 
 						abandonAttempt(nil)
 						return nil, errPolicy
 					}
+					m.recordRPMSend(auth)
 					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
 					syncActiveAuth()
 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)

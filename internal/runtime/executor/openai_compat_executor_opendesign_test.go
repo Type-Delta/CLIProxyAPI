@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -88,5 +89,20 @@ func TestOpenAICompatExecutor_OpenDesignWorkspaceHeader(t *testing.T) {
 		if k == "x-vela-workspace-id" || k == "X-Vela-Workspace-Id" {
 			t.Fatalf("legacy PrepareRequest kept workspace header %q = %v, want stripped", k, legacyReq.Header[k])
 		}
+	}
+}
+
+func TestOpenAICompatRetryAfter_OpenDesignTierLimitExceeded(t *testing.T) {
+	now := time.Date(2027, 1, 2, 18, 8, 25, 0, time.UTC)
+	body := []byte(`{"error":{"code":"tier_limit_exceeded","message":"membership rpm limit exceeded: 2/1 resets 2027-01-02T18:09:00Z","details":{"current":2,"limit":1,"limit_kind":"rpm","reset_after_sec":35,"reset_at":"2027-01-02T18:09:00Z"}}}`)
+	got := openAICompatRetryAfter(http.StatusTooManyRequests, nil, body, now)
+	if got == nil || *got != 35*time.Second {
+		t.Fatalf("openAICompatRetryAfter() = %v, want 35s", got)
+	}
+
+	fallbackBody := []byte(`{"error":{"code":"tier_limit_exceeded","message":"membership rpm limit exceeded","details":{"limit_kind":"rpm","reset_after_sec":18}}}`)
+	gotFallback := openAICompatRetryAfter(http.StatusTooManyRequests, nil, fallbackBody, now)
+	if gotFallback == nil || *gotFallback != 18*time.Second {
+		t.Fatalf("openAICompatRetryAfter(fallback) = %v, want 18s", gotFallback)
 	}
 }

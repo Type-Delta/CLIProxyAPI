@@ -55,6 +55,9 @@ func (viewerRouteMaintenance) Start(context.Context, cpauk.MaintenanceRequest) (
 func (viewerRouteMaintenance) Status(context.Context, string) (model.JobStatus, error) {
 	return model.JobStatus{}, cpauk.ErrUnavailable
 }
+func (viewerRouteMaintenance) List(context.Context, string) ([]model.JobStatus, error) {
+	return nil, cpauk.ErrUnavailable
+}
 func (viewerRouteMaintenance) Cancel(context.Context, string) error { return cpauk.ErrUnavailable }
 
 type viewerRouteService struct{ reader *viewerRouteReader }

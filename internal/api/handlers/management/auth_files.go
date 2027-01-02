@@ -738,12 +738,17 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if load, ok := h.authManager.LoadLimitStatus(auth.ID); quota.v8 && ok {
 			entry["load_in_flight"] = load.InFlight
 			entry["load_in_flight_self"] = load.InFlightSelf
-			if load.Explicit {
-				entry["load_limit"] = gin.H{"max_concurrent": load.MemberLimit}
+			if explicit := load.ExplicitConfigMap(); len(explicit) > 0 {
+				entry["load_limit"] = explicit
 			}
 			entry["load_limit_effective"] = load.EffectiveLimit
 			entry["load_limit_source"] = load.Source
 			entry["load_pool"] = load.Pool
+			entry["load_rpm_used"] = load.RPMUsed
+			entry["load_rpm_used_self"] = load.RPMUsedSelf
+			entry["load_rpm_limit_effective"] = load.RPMEffectiveLimit
+			entry["load_rpm_limit_source"] = load.RPMSource
+			entry["load_rpm_pool"] = load.RPMPool
 		}
 		if state, held := h.authManager.QuotaReserveState(auth.ID); held {
 			entry["quota_reserve_state"] = state

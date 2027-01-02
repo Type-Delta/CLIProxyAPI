@@ -256,7 +256,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 	ApplyAuthExcludedModelsMeta(a, perAccountExcluded, resolveSynthesizedFileAuthKind(a))
 	// OpenDesign uses separate control and runtime keys: management probes use the control key, while inference uses the runtime key.
 	if provider == "opendesign" {
-		for _, key := range []string{"base_url", "workspace_id", "workspace_name", "tier", "control_key", "runtime_key"} {
+		for _, key := range []string{"base_url", "workspace_id", "workspace_name", "tier", "user_id", "email", "control_key", "runtime_key"} {
 			if value, ok := metadata[key].(string); ok && strings.TrimSpace(value) != "" {
 				a.Attributes[key] = strings.TrimSpace(value)
 			}

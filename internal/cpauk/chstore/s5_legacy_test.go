@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/aggregate"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/backend"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cpauk/model"
 )
 
@@ -18,11 +19,11 @@ func (s *Store) s5LegacyAnalysisCosts(ctx context.Context, query model.Query) (m
 	if s.db == nil {
 		return model.AnalysisCostComponents{}, ErrClosed
 	}
-	selection, err := s.rawSelection(ctx, query, strings.Split(strings.ReplaceAll(analysisCostEventSelect, "\n", ""), ",")...)
+	selection, err := s.rawSelection(ctx, query, append(strings.Split(strings.ReplaceAll(analysisCostEventSelect, "\n", ""), ","), "pricing_breakdown")...)
 	if err != nil {
 		return model.AnalysisCostComponents{}, err
 	}
-	rows, err := s.db.Conn().Query(ctx, "SELECT "+analysisCostEventSelect+",toInt64(count()) FROM ("+selection.SQL+") GROUP BY "+analysisCostEventSelect, selection.Args...)
+	rows, err := s.db.Conn().Query(ctx, "SELECT "+analysisCostEventSelect+",pricing_breakdown,toInt64(count()) FROM ("+selection.SQL+") GROUP BY "+analysisCostEventSelect+",pricing_breakdown", selection.Args...)
 	if err != nil {
 		return model.AnalysisCostComponents{}, fmt.Errorf("query analysis costs: %w", err)
 	}
@@ -55,11 +56,11 @@ func (s *Store) s5LegacyAnalysisCosts(ctx context.Context, query model.Query) (m
 	for rows.Next() {
 		var event model.Event
 		var multiplicity int64
-		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource sql.NullString
+		var requestedAlias, requestedTier, usedTier, priceRuleID, priceSource, breakdown sql.NullString
 		var knownCost, creditRate sql.NullInt64
 		if err := rows.Scan(&event.Provider, &event.Model, &requestedAlias, &requestedTier, &usedTier,
 			&event.Tokens.Input, &event.Tokens.Output, &event.Tokens.CacheRead, &event.Tokens.CacheCreation, &event.Tokens.Total,
-			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate, &multiplicity); err != nil {
+			&knownCost, &event.UnpricedTokens, &priceRuleID, &priceSource, &creditRate, &breakdown, &multiplicity); err != nil {
 			return model.AnalysisCostComponents{}, fmt.Errorf("scan analysis costs: %w", err)
 		}
 		if requestedAlias.Valid {
@@ -91,6 +92,20 @@ func (s *Store) s5LegacyAnalysisCosts(ctx context.Context, query model.Query) (m
 		}
 		if event.KnownCost == nil || current.KnownCost == nil || *event.KnownCost != *current.KnownCost ||
 			event.UnpricedTokens != current.UnpricedTokens || event.PriceRuleID != current.RuleID || event.PriceSource != current.Source {
+			if costs, ok := backend.LockedBreakdownCosts(event.KnownCost, breakdown.String); ok {
+				if event.UnpricedTokens > 0 {
+					pricingIncomplete = true
+				}
+				pricedTokens += multiplicity * max(int64(0), event.Tokens.Total-event.UnpricedTokens)
+				if modelTotals[event.Model] == nil {
+					modelTotals[event.Model] = make([]model.NanoUSD, 5)
+				}
+				for index, cost := range costs {
+					modelTotals[event.Model][index] += cost * model.NanoUSD(multiplicity)
+					totals[index] += cost * model.NanoUSD(multiplicity)
+				}
+				continue
+			}
 			pricingIncomplete = true
 			continue
 		}

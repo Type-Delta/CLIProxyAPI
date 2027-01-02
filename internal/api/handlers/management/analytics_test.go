@@ -73,6 +73,9 @@ func (analyticsHandlerMaintenance) Start(context.Context, cpauk.MaintenanceReque
 func (analyticsHandlerMaintenance) Status(context.Context, string) (model.JobStatus, error) {
 	return model.JobStatus{}, cpauk.ErrUnavailable
 }
+func (analyticsHandlerMaintenance) List(context.Context, string) ([]model.JobStatus, error) {
+	return nil, cpauk.ErrUnavailable
+}
 func (analyticsHandlerMaintenance) Cancel(context.Context, string) error { return cpauk.ErrUnavailable }
 
 type analyticsHandlerService struct {
